@@ -2,34 +2,52 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowLeft,
+  BadgeCheck,
   Camera,
   Check,
   CheckCheck,
+  Copy,
+  Download,
+  FileText,
+  Flag,
+  Forward,
+  Hash,
   Headphones,
   HeadphoneOff,
+  Image as ImageIcon,
+  Lock,
   Megaphone,
   Mic,
   MicOff,
   Paperclip,
   Pencil,
   PhoneOff,
+  Pin,
   Radio,
   Reply,
   Search,
   Send,
   Settings,
+  Shield,
   Smile,
   SmilePlus,
   Square,
   Trash2,
   Users,
+  Volume2,
   X,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { isNativeAndroid, pickNativeImageAsFile } from '../lib/capacitorBridge';
 import { formatBytes, formatClockTime, formatDuration, isSafeMediaUrl } from '../lib/validation';
 import { extractApiErrorMessage } from '../services/flickApi';
-import type { Conversation, Message, Profile, VoiceParticipant } from '../types/flick';
+import type {
+  Conversation,
+  GroupChannel,
+  Message,
+  Profile,
+  VoiceParticipant,
+} from '../types/flick';
 
 const QUICK_REACTIONS = ['🔥', '❤️', '⚡', '🎮', '👑', '😂'];
 const COMPOSER_EMOJIS = ['🔥', '🎮', '⚡', '🏆', '❤️', '😂', '💀', '👀', 'GG', '💯'];
@@ -47,6 +65,9 @@ interface ChatThreadProps {
   isDeafened: boolean;
   isSpeaking: boolean;
   reducedMotion: boolean;
+  channels?: GroupChannel[];
+  activeChannelId?: string | null;
+  onSelectChannel?: (channelId: string) => void;
   onBack?: () => void;
   onLoadOlder: () => Promise<void>;
   onSendMessage: (params: {
@@ -55,10 +76,14 @@ interface ChatThreadProps {
     replyToId?: string | null;
     attachmentFile?: File | null;
     voiceBlob?: { file: File; durationSeconds: number } | null;
+    channelId?: string | null;
   }) => Promise<void>;
   onEditMessage: (messageId: string, newContent: string) => Promise<void>;
   onDeleteMessage: (messageId: string) => Promise<void>;
   onToggleReaction: (messageId: string, emoji: string) => Promise<void>;
+  onTogglePinMessage?: (messageId: string) => Promise<void>;
+  onForwardMessage?: (message: Message) => void;
+  onReportMessage?: (message: Message, reason: string) => Promise<void>;
   onTypingSignal: () => void;
   onOpenProfile: (profile: Profile) => void;
   onOpenGroupSettings: () => void;
@@ -67,6 +92,21 @@ interface ChatThreadProps {
   onToggleMute: () => void;
   onToggleDeafen: () => void;
   onPreviewMedia: (url: string, alt: string) => void;
+}
+
+function channelIcon(ch: GroupChannel) {
+  switch (ch.channel_type) {
+    case 'announcement':
+      return <Megaphone className="w-3.5 h-3.5 shrink-0" />;
+    case 'media':
+      return <ImageIcon className="w-3.5 h-3.5 shrink-0" />;
+    case 'staff':
+      return <Lock className="w-3.5 h-3.5 shrink-0" />;
+    case 'voice':
+      return <Volume2 className="w-3.5 h-3.5 shrink-0" />;
+    default:
+      return <Hash className="w-3.5 h-3.5 shrink-0" />;
+  }
 }
 
 export const ChatThread: React.FC<ChatThreadProps> = ({
@@ -82,12 +122,18 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   isDeafened,
   isSpeaking,
   reducedMotion,
+  channels = [],
+  activeChannelId = null,
+  onSelectChannel,
   onBack,
   onLoadOlder,
   onSendMessage,
   onEditMessage,
   onDeleteMessage,
   onToggleReaction,
+  onTogglePinMessage,
+  onForwardMessage,
+  onReportMessage,
   onTypingSignal,
   onOpenProfile,
   onOpenGroupSettings,
@@ -106,16 +152,24 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [pinsOpen, setPinsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [isAnnouncement, setIsAnnouncement] = useState(false);
   const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [reportingMsg, setReportingMsg] = useState<Message | null>(null);
+  const [reportReason, setReportReason] = useState('');
+  const [submittingReport, setSubmittingReport] = useState(false);
 
   // Voice Note Recorder
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
-  const [recordedVoice, setRecordedVoice] = useState<{ file: File; durationSeconds: number } | null>(null);
+  const [recordedVoice, setRecordedVoice] = useState<{
+    file: File;
+    durationSeconds: number;
+  } | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordTimerRef = useRef<number | null>(null);
   const recordSecondsRef = useRef(0);
@@ -129,24 +183,54 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const isStaff =
     myMember?.role === 'owner' ||
     myMember?.role === 'admin' ||
+    myMember?.role === 'moderator' ||
+    myMember?.role === 'staff';
+  const canDeleteOthers =
+    myMember?.role === 'owner' ||
+    myMember?.role === 'admin' ||
     myMember?.role === 'moderator';
-  const blockedByAnnouncementsOnly = isGroup && conversation.announcements_only && !isStaff;
+  const canPostAnnouncements = isStaff || Boolean(myMember?.can_post_announcements);
+
+  const groupChannels = isGroup ? channels : [];
+  const activeChannel =
+    groupChannels.find((c) => c.id === activeChannelId) ??
+    groupChannels.find((c) => c.channel_type !== 'voice') ??
+    null;
+
+  const isMutedMember = Boolean(
+    myMember?.muted_until && new Date(myMember.muted_until).getTime() > Date.now()
+  );
+  const blockedByAnnouncementsOnly =
+    isGroup &&
+    ((conversation.announcements_only && !canPostAnnouncements) ||
+      (Boolean(activeChannel?.is_readonly) && !canPostAnnouncements));
 
   const title = isGroup
     ? conversation.name || 'Squad Group'
     : conversation.peer?.display_name || 'Personal Chat';
   const onlineCount = isGroup
-    ? (conversation.members ?? []).filter((m) => m.profile?.status && m.profile.status !== 'offline').length
+    ? (conversation.members ?? []).filter(
+        (m) => m.profile?.status && m.profile.status !== 'offline'
+      ).length
     : 0;
   const subtitle = isGroup
-    ? `${conversation.members?.length ?? 1} members · ${onlineCount} online`
-    : conversation.peer?.flick_id || '';
+    ? `${conversation.members?.length ?? 1} members · ${onlineCount} online${
+        activeChannel ? ` · #${activeChannel.name}` : ''
+      }`
+    : conversation.peer?.username
+    ? `@${conversation.peer.username}`
+    : '';
+
+  const pinnedMessages = useMemo(
+    () => messages.filter((m) => Boolean(m.pinned_at) && !m.deleted_at),
+    [messages]
+  );
 
   useEffect(() => {
     if (!searchQuery) {
       bottomRef.current?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
     }
-  }, [messages.length, conversation.id, reducedMotion, searchQuery]);
+  }, [messages.length, conversation.id, activeChannelId, reducedMotion, searchQuery]);
 
   useEffect(() => {
     if (!attachment) {
@@ -173,7 +257,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     return messages.filter(
       (m) =>
         m.content.toLowerCase().includes(q) ||
-        m.sender?.display_name.toLowerCase().includes(q)
+        m.sender?.display_name.toLowerCase().includes(q) ||
+        (m.attachment_name || '').toLowerCase().includes(q)
     );
   }, [messages, searchQuery]);
 
@@ -227,16 +312,29 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if ((!draft.trim() && !attachment && !recordedVoice) || sending || blockedByAnnouncementsOnly) return;
+    if (
+      (!draft.trim() && !attachment && !recordedVoice) ||
+      sending ||
+      blockedByAnnouncementsOnly ||
+      isMutedMember
+    ) {
+      return;
+    }
     setSending(true);
     setSendError(null);
     try {
       await onSendMessage({
         content: draft,
-        messageType: isGroup && isAnnouncement && isStaff ? 'announcement' : 'text',
+        messageType:
+          isGroup &&
+          ((isAnnouncement && canPostAnnouncements) ||
+            activeChannel?.channel_type === 'announcement')
+            ? 'announcement'
+            : 'text',
         replyToId: replyTo?.id ?? null,
         attachmentFile: attachment,
         voiceBlob: recordedVoice,
+        channelId: activeChannel?.id ?? null,
       });
       setDraft('');
       setReplyTo(null);
@@ -267,6 +365,16 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   };
 
+  const handleCopyMessage = (msg: Message) => {
+    const text = msg.content || msg.attachment_name || '';
+    if (!text) return;
+    void navigator.clipboard?.writeText(text);
+    setCopiedMsgId(msg.id);
+    window.setTimeout(() => {
+      setCopiedMsgId((cur) => (cur === msg.id ? null : cur));
+    }, 1500);
+  };
+
   return (
     <div className="flex flex-col h-full bg-black relative">
       {isGroup && isSafeMediaUrl(conversation.banner_url) && (
@@ -282,14 +390,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       )}
 
       {/* Header */}
-      <header className="px-3 sm:px-5 py-3 border-b border-[#292929] bg-[#0A0A0A] flex items-center justify-between gap-3 shrink-0">
+      <header className="px-3 sm:px-5 py-3 border-b border-[#292929] bg-[#0A0A0A] flex items-center justify-between gap-2 sm:gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
           {onBack && (
             <button
               type="button"
               onClick={onBack}
               aria-label="Back to home"
-              className="lg:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#111111] border border-[#292929] text-white press-scale cursor-pointer"
+              className="lg:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#111111] border border-[#292929] text-white press-scale cursor-pointer shrink-0"
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
@@ -312,14 +420,22 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               ring={isGroup && voiceParticipants.length > 0}
             />
             <div className="min-w-0">
-              <h2 className="font-display text-base sm:text-lg font-bold text-white truncate group-hover:text-[#B3B3B3] transition-colors">
-                {title}
-              </h2>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <h2 className="font-display text-base sm:text-lg font-bold text-white truncate group-hover:text-[#B3B3B3] transition-colors">
+                  {title}
+                </h2>
+                {isGroup && conversation.is_verified && (
+                  <BadgeCheck
+                    aria-label="Verified community"
+                    className="w-4 h-4 text-[#FF3333] shrink-0"
+                  />
+                )}
+              </div>
               <p className="text-xs text-[#B3B3B3] font-mono-tabular truncate flex items-center gap-2">
-                <span>{subtitle}</span>
+                {subtitle && <span>{subtitle}</span>}
                 {!isGroup && conversation.peer?.status && (
                   <>
-                    <span aria-hidden="true">·</span>
+                    {subtitle && <span aria-hidden="true">·</span>}
                     <span className="capitalize">{conversation.peer.status}</span>
                   </>
                 )}
@@ -335,12 +451,30 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             aria-label="Search messages"
             className={`min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl border transition-colors cursor-pointer press-scale ${
               searchOpen
-                ? 'bg-white text-black border-white'
+                ? 'bg-[#DC2626] text-white border-[#DC2626]'
                 : 'bg-[#111111] text-[#B3B3B3] border-[#292929] hover:text-white'
             }`}
           >
             <Search className="w-4 h-4" />
           </button>
+
+          {isGroup && (
+            <button
+              type="button"
+              onClick={() => setPinsOpen((v) => !v)}
+              aria-label="Pinned messages"
+              className={`min-h-[42px] px-2.5 flex items-center justify-center gap-1 rounded-xl border text-xs font-semibold transition-colors cursor-pointer press-scale ${
+                pinsOpen
+                  ? 'bg-[#DC2626] text-white border-[#DC2626]'
+                  : 'bg-[#111111] text-[#B3B3B3] border-[#292929] hover:text-white'
+              }`}
+            >
+              <Pin className="w-4 h-4" />
+              {pinnedMessages.length > 0 && (
+                <span className="font-mono-tabular">{pinnedMessages.length}</span>
+              )}
+            </button>
+          )}
 
           {isGroup && conversation.voice_room_enabled && (
             <button
@@ -349,8 +483,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               aria-label="Toggle voice room"
               className={`min-h-[42px] px-3 rounded-xl border flex items-center gap-2 text-xs font-semibold transition-colors cursor-pointer press-scale whitespace-nowrap ${
                 inVoiceRoom || voiceOpen
-                  ? 'bg-white text-black border-white'
-                  : 'bg-[#111111] text-white border-[#292929] hover:border-white/45'
+                  ? 'bg-[#DC2626] text-white border-[#DC2626]'
+                  : 'bg-[#111111] text-white border-[#292929] hover:border-[#DC2626]'
               }`}
             >
               <Radio className="w-4 h-4" />
@@ -366,13 +500,50 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               type="button"
               onClick={onOpenGroupSettings}
               aria-label="Group info and settings"
-              className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl bg-[#111111] border border-[#292929] text-[#B3B3B3] hover:text-white cursor-pointer press-scale"
+              className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl bg-[#111111] border border-[#292929] text-[#B3B3B3] hover:text-white hover:border-[#DC2626]/60 cursor-pointer press-scale"
             >
               <Settings className="w-4 h-4" />
             </button>
           )}
         </div>
       </header>
+
+      {/* Discord-Style Channel Rail */}
+      {isGroup && groupChannels.length > 0 && (
+        <nav
+          aria-label="Group channels"
+          className="px-3 sm:px-5 py-2 bg-[#070708] border-b border-[#292929] flex items-center gap-1.5 smooth-scroll-x shrink-0"
+        >
+          {groupChannels.map((ch) => {
+            const isVoice = ch.channel_type === 'voice';
+            const isActive = isVoice
+              ? voiceOpen || inVoiceRoom
+              : activeChannel?.id === ch.id;
+            return (
+              <button
+                key={ch.id}
+                type="button"
+                onClick={() => {
+                  if (isVoice) {
+                    setVoiceOpen((v) => !v);
+                  } else {
+                    onSelectChannel?.(ch.id);
+                  }
+                }}
+                className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors press-scale ${
+                  isActive
+                    ? 'bg-[#DC2626] border-[#DC2626] text-white'
+                    : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white hover:border-white/30'
+                }`}
+              >
+                {channelIcon(ch)}
+                <span>{ch.name}</span>
+                {ch.is_private && !isActive && <Lock className="w-3 h-3 text-[#777777]" />}
+              </button>
+            );
+          })}
+        </nav>
+      )}
 
       {/* Search Bar */}
       <AnimatePresence>
@@ -405,6 +576,73 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         )}
       </AnimatePresence>
 
+      {/* Pinned Messages Drawer */}
+      <AnimatePresence>
+        {isGroup && pinsOpen && (
+          <motion.section
+            aria-label="Pinned messages"
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: reducedMotion ? 0 : 0.16 }}
+            className="px-4 py-3 bg-[#111111] border-b border-[#DC2626]/40 max-h-56 smooth-scroll-y space-y-2 shrink-0"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Pin className="w-4 h-4 text-[#FF3333]" />
+                <span className="font-display text-xs font-bold text-white">
+                  Pinned Messages ({pinnedMessages.length})
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPinsOpen(false)}
+                className="text-xs text-[#B3B3B3] hover:text-white cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+            {pinnedMessages.length === 0 ? (
+              <p className="text-xs text-[#777777]">
+                No pinned messages in this channel yet. Staff can pin important squad updates.
+              </p>
+            ) : (
+              pinnedMessages.map((pm) => (
+                <div
+                  key={pm.id}
+                  className="p-2.5 rounded-xl bg-black border border-[#292929] flex items-center justify-between gap-2"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      scrollToMessage(pm.id);
+                      setPinsOpen(false);
+                    }}
+                    className="min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <p className="text-xs font-semibold text-white truncate">
+                      {pm.sender?.display_name || 'Player'}
+                    </p>
+                    <p className="text-xs text-[#B3B3B3] truncate">
+                      {pm.content || pm.attachment_name || 'Attachment'}
+                    </p>
+                  </button>
+                  {isStaff && onTogglePinMessage && (
+                    <button
+                      type="button"
+                      onClick={() => void onTogglePinMessage(pm.id)}
+                      className="px-2.5 py-1 rounded-lg bg-[#181818] border border-[#292929] text-[11px] text-[#B3B3B3] hover:text-white cursor-pointer shrink-0"
+                    >
+                      Unpin
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+          </motion.section>
+        )}
+      </AnimatePresence>
+
       {/* Group Voice Room Panel */}
       <AnimatePresence>
         {isGroup && voiceOpen && (
@@ -418,7 +656,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <Users className="w-4 h-4 text-white" />
+                <Users className="w-4 h-4 text-[#FF3333]" />
                 <span className="font-display text-sm font-semibold text-white">
                   Group Voice Room
                 </span>
@@ -455,7 +693,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                           : 'bg-[#181818] text-white border-[#292929]'
                       }`}
                     >
-                      {isDeafened ? <HeadphoneOff className="w-3.5 h-3.5" /> : <Headphones className="w-3.5 h-3.5" />}
+                      {isDeafened ? (
+                        <HeadphoneOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Headphones className="w-3.5 h-3.5" />
+                      )}
                       {isDeafened ? 'Deafened' : 'Audio'}
                     </button>
                     <button
@@ -471,7 +713,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   <button
                     type="button"
                     onClick={() => void onJoinVoice()}
-                    className="min-h-[38px] px-4 rounded-xl fc-btn-primary text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[38px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer press-scale"
                   >
                     <Mic className="w-3.5 h-3.5" />
                     Join Voice
@@ -490,7 +732,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                       key={vp.user_id}
                       className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border shrink-0 transition-colors ${
                         speakingNow
-                          ? 'bg-[#181818] border-white/60'
+                          ? 'bg-[#181818] border-[#DC2626]'
                           : 'bg-[#181818] border-[#292929]'
                       }`}
                     >
@@ -536,12 +778,17 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         ) : filteredMessages.length === 0 ? (
           <div className="py-16 text-center space-y-2">
             <p className="font-display text-base font-semibold text-white">
-              {searchQuery ? 'No matching messages' : 'No messages yet'}
+              {searchQuery
+                ? 'No matching messages'
+                : activeChannel
+                ? `Welcome to #${activeChannel.name}`
+                : 'No messages yet'}
             </p>
             <p className="text-xs text-[#B3B3B3]">
               {searchQuery
                 ? 'Try a different keyword.'
-                : 'Send a text, voice note, photo, or video clip to get started.'}
+                : activeChannel?.description ||
+                  'Send a text, voice note, photo, video clip, or document to get started.'}
             </p>
           </div>
         ) : (
@@ -561,7 +808,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             const isOwn = msg.sender_id === currentUser.id;
             const isDeleted = Boolean(msg.deleted_at);
             const isAnnouncementMsg = msg.message_type === 'announcement';
-            const canDelete = isOwn || (isGroup && isStaff);
+            const canDelete = isOwn || (isGroup && canDeleteOthers);
 
             const groupedReactions = (msg.reactions ?? []).reduce<
               Record<string, { count: number; mine: boolean }>
@@ -604,21 +851,34 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     isOwn ? 'items-end' : 'items-start'
                   }`}
                 >
-                  <div className="flex items-center gap-2 mb-1 px-1 text-[11px] text-[#777777]">
+                  <div className="flex flex-wrap items-center gap-2 mb-1 px-1 text-[11px] text-[#777777]">
                     {!isOwn && (
                       <span className="font-semibold text-white">
                         {msg.sender?.display_name || 'Player'}
                       </span>
                     )}
                     {isAnnouncementMsg && (
-                      <span className="text-white font-semibold inline-flex items-center gap-1">
+                      <span className="text-[#FF3333] font-semibold inline-flex items-center gap-1">
                         <Megaphone className="w-3 h-3" />
                         Announcement
+                      </span>
+                    )}
+                    {msg.pinned_at && !isDeleted && (
+                      <span className="text-[#FF3333] font-semibold inline-flex items-center gap-1">
+                        <Pin className="w-3 h-3" />
+                        Pinned
                       </span>
                     )}
                     <span className="font-mono-tabular">{formatClockTime(msg.created_at)}</span>
                     {msg.edited_at && !isDeleted && <span>· edited</span>}
                   </div>
+
+                  {msg.forwarded_from_name && !isDeleted && (
+                    <div className="mb-1 px-2 text-[11px] text-[#B3B3B3] flex items-center gap-1">
+                      <Forward className="w-3 h-3 text-[#FF3333]" />
+                      <span>Forwarded from {msg.forwarded_from_name}</span>
+                    </div>
+                  )}
 
                   {msg.reply_to && !isDeleted && (
                     <button
@@ -639,7 +899,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   <div
                     className={`rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed border ${
                       isAnnouncementMsg
-                        ? 'bg-[#181818] border-white/50 text-white'
+                        ? 'bg-[#181818] border-[#DC2626]/60 text-white'
                         : isOwn
                         ? 'bg-[#181818] border-white/25 text-white'
                         : 'bg-[#111111] border-[#292929] text-white'
@@ -690,7 +950,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                               />
                             ) : msg.message_type === 'voice' ? (
                               <div className="flex items-center gap-2.5 bg-black border border-[#292929] rounded-xl p-2 min-w-[220px]">
-                                <Mic className="w-4 h-4 text-white shrink-0" />
+                                <Mic className="w-4 h-4 text-[#FF3333] shrink-0" />
                                 <audio
                                   src={msg.attachment_url}
                                   controls
@@ -703,6 +963,29 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                                   </span>
                                 )}
                               </div>
+                            ) : msg.message_type === 'file' ? (
+                              <a
+                                href={msg.attachment_url}
+                                download={msg.attachment_name || 'attachment'}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black border border-[#292929] hover:border-[#DC2626]/60 transition-colors min-w-[220px]"
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <div className="w-9 h-9 rounded-lg bg-[#DC2626]/15 border border-[#DC2626]/35 flex items-center justify-center shrink-0">
+                                    <FileText className="w-4 h-4 text-[#FF3333]" />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-white truncate">
+                                      {msg.attachment_name || 'Document'}
+                                    </p>
+                                    <p className="text-[11px] font-mono-tabular text-[#B3B3B3]">
+                                      {formatBytes(msg.attachment_size)}
+                                    </p>
+                                  </div>
+                                </div>
+                                <Download className="w-4 h-4 text-white shrink-0" />
+                              </a>
                             ) : (
                               <button
                                 type="button"
@@ -752,7 +1035,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                           onClick={() => void onToggleReaction(msg.id, emoji)}
                           className={`px-2 py-0.5 rounded-lg text-xs border flex items-center gap-1 cursor-pointer press-scale ${
                             info.mine
-                              ? 'bg-white border-white text-black font-semibold'
+                              ? 'bg-[#DC2626] border-[#DC2626] text-white font-semibold'
                               : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white'
                           }`}
                         >
@@ -780,6 +1063,44 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         >
                           <SmilePlus className="w-3.5 h-3.5" />
                         </button>
+                        {onForwardMessage && (
+                          <button
+                            type="button"
+                            aria-label="Forward message"
+                            onClick={() => onForwardMessage(msg)}
+                            className="p-1.5 rounded-lg text-[#777777] hover:text-white hover:bg-[#181818] cursor-pointer"
+                          >
+                            <Forward className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {msg.content && (
+                          <button
+                            type="button"
+                            aria-label="Copy message"
+                            onClick={() => handleCopyMessage(msg)}
+                            className="p-1.5 rounded-lg text-[#777777] hover:text-white hover:bg-[#181818] cursor-pointer"
+                          >
+                            {copiedMsgId === msg.id ? (
+                              <Check className="w-3.5 h-3.5 text-white" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        )}
+                        {isGroup && isStaff && onTogglePinMessage && (
+                          <button
+                            type="button"
+                            aria-label={msg.pinned_at ? 'Unpin message' : 'Pin message'}
+                            onClick={() => void onTogglePinMessage(msg.id)}
+                            className={`p-1.5 rounded-lg hover:bg-[#181818] cursor-pointer ${
+                              msg.pinned_at
+                                ? 'text-[#FF3333]'
+                                : 'text-[#777777] hover:text-white'
+                            }`}
+                          >
+                            <Pin className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         {isOwn && msg.content && (
                           <button
                             type="button"
@@ -791,6 +1112,19 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                             className="p-1.5 rounded-lg text-[#777777] hover:text-white hover:bg-[#181818] cursor-pointer"
                           >
                             <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {!isOwn && onReportMessage && (
+                          <button
+                            type="button"
+                            aria-label="Report message"
+                            onClick={() => {
+                              setReportingMsg(msg);
+                              setReportReason('');
+                            }}
+                            className="p-1.5 rounded-lg text-[#777777] hover:text-[#FF3333] hover:bg-[#181818] cursor-pointer"
+                          >
+                            <Flag className="w-3.5 h-3.5" />
                           </button>
                         )}
                         {canDelete && (
@@ -832,6 +1166,56 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         <div ref={bottomRef} />
       </div>
 
+      {/* Inline Report Modal Sheet */}
+      {reportingMsg && onReportMessage && (
+        <div className="px-4 py-3 bg-[#111111] border-t border-[#DC2626]/50 shrink-0">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (reportReason.trim().length < 4) return;
+              setSubmittingReport(true);
+              try {
+                await onReportMessage(reportingMsg, reportReason.trim());
+                setReportingMsg(null);
+                setReportReason('');
+              } finally {
+                setSubmittingReport(false);
+              }
+            }}
+            className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+          >
+            <span className="text-xs font-semibold text-[#FF3333] shrink-0">
+              Report {reportingMsg.sender?.display_name || 'message'}:
+            </span>
+            <input
+              type="text"
+              required
+              minLength={4}
+              value={reportReason}
+              onChange={(e) => setReportReason(e.target.value)}
+              placeholder="Explain the issue for group moderators..."
+              className="flex-1 min-h-[38px] px-3 rounded-xl bg-black border border-[#292929] text-xs text-white focus:outline-none focus:border-[#DC2626]"
+            />
+            <div className="flex items-center gap-1.5">
+              <button
+                type="submit"
+                disabled={submittingReport}
+                className="min-h-[38px] px-3.5 rounded-xl bg-[#DC2626] text-white text-xs font-semibold cursor-pointer"
+              >
+                {submittingReport ? 'Sending...' : 'Submit Report'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setReportingMsg(null)}
+                className="min-h-[38px] px-3 rounded-xl bg-black border border-[#292929] text-xs text-[#B3B3B3] hover:text-white cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Typing Indicator */}
       <AnimatePresence>
         {typingUsers.length > 0 && (
@@ -842,9 +1226,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             className="px-4 py-1.5 flex items-center gap-2 text-xs text-white bg-black shrink-0"
           >
             <div className="flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-white typing-dot" />
-              <span className="w-1.5 h-1.5 rounded-full bg-white typing-dot typing-dot-2" />
-              <span className="w-1.5 h-1.5 rounded-full bg-white typing-dot typing-dot-3" />
+              <span className="w-1.5 h-1.5 rounded-full bg-[#FF3333] typing-dot" />
+              <span className="w-1.5 h-1.5 rounded-full bg-[#FF3333] typing-dot typing-dot-2" />
+              <span className="w-1.5 h-1.5 rounded-full bg-[#FF3333] typing-dot typing-dot-3" />
             </div>
             <span className="text-[#B3B3B3]">
               {typingUsers.join(', ')} {typingUsers.length === 1 ? 'is' : 'are'} typing...
@@ -888,12 +1272,16 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         {attachment && (
           <div className="mb-2 p-2.5 rounded-xl bg-[#181818] border border-[#292929] flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              {attachmentPreview && attachment.type.startsWith('image/') && (
+              {attachmentPreview && attachment.type.startsWith('image/') ? (
                 <img
                   src={attachmentPreview}
                   alt={attachment.name}
                   className="w-12 h-12 rounded-lg object-cover"
                 />
+              ) : (
+                <div className="w-10 h-10 rounded-lg bg-[#DC2626]/15 border border-[#DC2626]/35 flex items-center justify-center shrink-0">
+                  <FileText className="w-4 h-4 text-[#FF3333]" />
+                </div>
               )}
               <div className="min-w-0">
                 <p className="text-xs font-medium text-white truncate">{attachment.name}</p>
@@ -916,7 +1304,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         {recordedVoice && (
           <div className="mb-2 p-2.5 rounded-xl bg-[#181818] border border-white/25 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 text-xs text-white">
-              <Mic className="w-4 h-4 text-white" />
+              <Mic className="w-4 h-4 text-[#FF3333]" />
               <span>Voice message ready · {formatDuration(recordedVoice.durationSeconds)}</span>
             </div>
             <button
@@ -951,16 +1339,26 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           )}
         </AnimatePresence>
 
-        {blockedByAnnouncementsOnly ? (
+        {isMutedMember ? (
+          <div className="min-h-[44px] px-4 rounded-xl bg-[#FF3333]/10 border border-[#FF3333]/40 flex items-center justify-center gap-2 text-xs text-[#FF3333]">
+            <Shield className="w-4 h-4 shrink-0" />
+            <span>
+              You are muted until {new Date(myMember!.muted_until!).toLocaleString()}
+              {myMember?.muted_reason ? ` · ${myMember.muted_reason}` : ''}
+            </span>
+          </div>
+        ) : blockedByAnnouncementsOnly ? (
           <div className="min-h-[44px] px-4 rounded-xl bg-[#111111] border border-[#292929] flex items-center justify-center text-xs text-[#B3B3B3]">
-            Announcements-only mode is active. Only admins and moderators can post.
+            {activeChannel?.is_readonly
+              ? `#${activeChannel.name} is read-only. Only group staff can post here.`
+              : 'Announcements-only mode is active. Only staff can post.'}
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="flex items-center gap-1.5 sm:gap-2">
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
+              accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,.pdf,.txt,.csv,.md,.json,.zip,.doc,.docx,.xls,.xlsx,.pptx"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -972,7 +1370,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              aria-label="Attach image or video"
+              aria-label="Attach media or file"
               className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#111111] border border-[#292929] text-[#B3B3B3] hover:text-white cursor-pointer press-scale shrink-0"
             >
               <Paperclip className="w-4 h-4" />
@@ -995,21 +1393,21 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               aria-label="Insert emoji"
               className={`min-h-[44px] min-w-[44px] hidden sm:flex items-center justify-center rounded-xl border cursor-pointer press-scale shrink-0 ${
                 emojiOpen
-                  ? 'bg-white border-white text-black'
+                  ? 'bg-[#DC2626] border-[#DC2626] text-white'
                   : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white'
               }`}
             >
               <Smile className="w-4 h-4" />
             </button>
 
-            {isGroup && isStaff && (
+            {isGroup && canPostAnnouncements && (
               <button
                 type="button"
                 title="Toggle Announcement Message"
                 onClick={() => setIsAnnouncement((v) => !v)}
                 className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border cursor-pointer press-scale shrink-0 ${
                   isAnnouncement
-                    ? 'bg-white border-white text-black'
+                    ? 'bg-[#DC2626] border-[#DC2626] text-white'
                     : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white'
                 }`}
               >
@@ -1041,17 +1439,17 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 recording
                   ? `Recording voice note (${formatDuration(recordSeconds)})...`
                   : isAnnouncement
-                  ? `Post announcement in ${title}...`
-                  : `Message ${title}...`
+                  ? `Post announcement in ${activeChannel ? `#${activeChannel.name}` : title}...`
+                  : `Message ${activeChannel ? `#${activeChannel.name}` : title}...`
               }
-              className="flex-1 min-h-[44px] px-4 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-white"
+              className="flex-1 min-h-[44px] px-4 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-[#DC2626]"
             />
 
             <button
               type="submit"
               disabled={sending || recording || (!draft.trim() && !attachment && !recordedVoice)}
               aria-label="Send message"
-              className="min-h-[44px] px-4 rounded-xl fc-btn-primary font-semibold text-sm flex items-center gap-2 disabled:opacity-45 cursor-pointer shrink-0"
+              className="min-h-[44px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white font-semibold text-sm flex items-center gap-2 disabled:opacity-45 cursor-pointer shrink-0 press-scale"
             >
               <Send className="w-4 h-4" />
               <span className="hidden sm:inline">{sending ? 'Sending' : 'Send'}</span>

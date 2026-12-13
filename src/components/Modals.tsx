@@ -1,26 +1,26 @@
 import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  BadgeCheck,
   Ban,
   CalendarPlus,
   Check,
   Copy,
-  Crown,
   Flag,
+  Forward,
+  Hash,
+  Lock,
   MessageSquare,
   Search,
-  Shield,
-  ShieldAlert,
-  Trash2,
+  Send,
   UserMinus,
   UserPlus,
-  Users,
   X,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { isSafeMediaUrl } from '../lib/validation';
 import { extractApiErrorMessage } from '../services/flickApi';
-import type { Conversation, Friendship, GroupRole, Profile } from '../types/flick';
+import type { Conversation, Friendship, Message, Profile } from '../types/flick';
 
 interface ModalShellProps {
   open: boolean;
@@ -116,7 +116,7 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({
       const others = found.filter((p) => p.id !== currentUserId);
       setResults(others);
       if (others.length === 0) {
-        setFeedback('No player found with that username or FLICK ID.');
+        setFeedback('No player found with that name or username.');
       }
     } catch (err) {
       setFeedback(extractApiErrorMessage(err, 'Search failed.'));
@@ -126,7 +126,7 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({
   };
 
   return (
-    <ModalShell open={open} onClose={onClose} title="Add Friend via FLICK ID" reducedMotion={reducedMotion}>
+    <ModalShell open={open} onClose={onClose} title="Add Friend" reducedMotion={reducedMotion}>
       <div className="space-y-5">
         <form onSubmit={handleSearch} className="flex gap-2">
           <div className="relative flex-1">
@@ -135,7 +135,7 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search username or FLICK-XXXX"
+              placeholder="Search by name or username"
               className="w-full min-h-[44px] pl-10 pr-3 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-white"
             />
           </div>
@@ -166,7 +166,9 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({
                     <Avatar src={player.avatar_url} name={player.display_name} status={player.status} showStatus />
                     <div className="min-w-0">
                       <p className="text-sm font-semibold text-white truncate">{player.display_name}</p>
-                      <p className="text-xs font-mono-tabular text-[#B3B3B3]">@{player.flick_id}</p>
+                      <p className="text-xs font-mono-tabular text-[#B3B3B3]">
+                        {player.username ? `@${player.username}` : player.status}
+                      </p>
                     </div>
                   </div>
 
@@ -203,7 +205,9 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({
                   <Avatar src={req.peer?.avatar_url} name={req.peer?.display_name || 'Player'} />
                   <div className="min-w-0">
                     <p className="text-sm font-semibold text-white truncate">{req.peer?.display_name}</p>
-                    <p className="text-xs font-mono-tabular text-[#B3B3B3]">@{req.peer?.flick_id}</p>
+                    {req.peer?.username && (
+                      <p className="text-xs font-mono-tabular text-[#B3B3B3]">@{req.peer.username}</p>
+                    )}
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -294,18 +298,20 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
               <h4 className="font-display text-xl font-bold text-white truncate">
                 {profile.display_name}
               </h4>
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(profile.flick_id);
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1500);
-                }}
-                className="mt-1 inline-flex items-center gap-1.5 font-mono-tabular text-xs text-[#B3B3B3] hover:text-white cursor-pointer"
-              >
-                <span>@{profile.flick_id}</span>
-                {copied ? <Check className="w-3.5 h-3.5 text-white" /> : <Copy className="w-3.5 h-3.5" />}
-              </button>
+              {profile.username && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(profile.username!);
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 1500);
+                  }}
+                  className="mt-1 inline-flex items-center gap-1.5 font-mono-tabular text-xs text-[#B3B3B3] hover:text-white cursor-pointer"
+                >
+                  <span>@{profile.username}</span>
+                  {copied ? <Check className="w-3.5 h-3.5 text-white" /> : <Copy className="w-3.5 h-3.5" />}
+                </button>
+              )}
               <p className="text-xs text-[#777777] mt-1">
                 Joined {new Date(profile.created_at).toLocaleDateString()}
               </p>
@@ -416,6 +422,19 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
   );
 };
 
+const GROUP_CREATE_CATEGORIES = [
+  'Gaming',
+  'Esports',
+  'FPS',
+  'MOBA',
+  'RPG',
+  'Battle Royale',
+  'Streaming',
+  'Community',
+] as const;
+
+const GROUP_ACCENT_SWATCHES = ['#DC2626', '#FF3333', '#FFFFFF', '#F59E0B', '#10B981', '#38BDF8'];
+
 interface CreateGroupModalProps {
   open: boolean;
   onClose: () => void;
@@ -427,6 +446,9 @@ interface CreateGroupModalProps {
     iconFile?: File | null;
     bannerFile?: File | null;
     presetBanner?: string | null;
+    category?: string;
+    requireApproval?: boolean;
+    accentColor?: string;
   }) => Promise<void>;
 }
 
@@ -438,7 +460,10 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
 }) => {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [category, setCategory] = useState<string>('Gaming');
+  const [accentColor, setAccentColor] = useState('#DC2626');
   const [isPublic, setIsPublic] = useState(true);
+  const [requireApproval, setRequireApproval] = useState(false);
   const [iconFile, setIconFile] = useState<File | null>(null);
   const [bannerFile, setBannerFile] = useState<File | null>(null);
   const [presetBanner, setPresetBanner] = useState(
@@ -485,9 +510,14 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
         iconFile,
         bannerFile,
         presetBanner: bannerFile ? null : presetBanner,
+        category,
+        requireApproval,
+        accentColor,
       });
       setName('');
       setDescription('');
+      setCategory('Gaming');
+      setRequireApproval(false);
       setIconFile(null);
       setBannerFile(null);
       onClose();
@@ -499,7 +529,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
   };
 
   return (
-    <ModalShell open={open} onClose={onClose} title="Create Group" reducedMotion={reducedMotion}>
+    <ModalShell open={open} onClose={onClose} title="Create Community Group" reducedMotion={reducedMotion}>
       <form onSubmit={handleSubmit} className="space-y-4">
         {error && (
           <div className="p-3 rounded-xl bg-[#FF3333]/10 border border-[#FF3333]/50 text-xs text-[#FF3333]">
@@ -517,8 +547,42 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="e.g. Obsidian Scrim Unit"
-            className="w-full min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-white"
+            className="w-full min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-[#DC2626]"
           />
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs text-[#B3B3B3] mb-1.5">Community Category</label>
+            <select
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+              className="w-full min-h-[42px] px-3 rounded-xl bg-black border border-[#292929] text-xs text-white focus:outline-none focus:border-[#DC2626]"
+            >
+              {GROUP_CREATE_CATEGORIES.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs text-[#B3B3B3] mb-1.5">Accent Theme</label>
+            <div className="min-h-[42px] px-2.5 rounded-xl bg-black border border-[#292929] flex items-center gap-2">
+              {GROUP_ACCENT_SWATCHES.map((swatch) => (
+                <button
+                  key={swatch}
+                  type="button"
+                  aria-label={`Select accent ${swatch}`}
+                  onClick={() => setAccentColor(swatch)}
+                  className={`w-6 h-6 rounded-full cursor-pointer border-2 transition-transform ${
+                    accentColor === swatch ? 'border-white scale-110' : 'border-transparent opacity-75'
+                  }`}
+                  style={{ backgroundColor: swatch }}
+                />
+              ))}
+            </div>
+          </div>
         </div>
 
         <div>
@@ -529,7 +593,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
             value={description}
             onChange={(e) => setDescription(e.target.value)}
             placeholder="Squad schedule, rank goals, voice rules"
-            className="w-full p-3 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-white"
+            className="w-full p-3 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-[#DC2626]"
           />
         </div>
 
@@ -596,7 +660,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
                 type="button"
                 onClick={() => setPresetBanner(preset.url)}
                 className={`relative h-16 rounded-xl overflow-hidden border cursor-pointer ${
-                  presetBanner === preset.url ? 'border-white ring-1 ring-white/40' : 'border-[#292929] opacity-65'
+                  presetBanner === preset.url ? 'border-[#DC2626] ring-1 ring-[#DC2626]/50' : 'border-[#292929] opacity-65'
                 }`}
               >
                 <img
@@ -613,25 +677,40 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
           </div>
         )}
 
-        <label className="flex items-center justify-between p-3 rounded-xl bg-black border border-[#292929] cursor-pointer">
-          <div>
-            <p className="text-sm font-medium text-white">Discoverable Public Group</p>
-            <p className="text-xs text-[#B3B3B3]">Show in Discover gaming groups</p>
-          </div>
-          <input
-            type="checkbox"
-            checked={isPublic}
-            onChange={(e) => setIsPublic(e.target.checked)}
-            className="w-5 h-5 accent-white"
-          />
-        </label>
+        <div className="space-y-2">
+          <label className="flex items-center justify-between p-3 rounded-xl bg-black border border-[#292929] cursor-pointer">
+            <div>
+              <p className="text-sm font-medium text-white">Discoverable Public Group</p>
+              <p className="text-xs text-[#B3B3B3]">Show in Discover gaming communities</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={isPublic}
+              onChange={(e) => setIsPublic(e.target.checked)}
+              className="w-5 h-5 accent-[#DC2626]"
+            />
+          </label>
+
+          <label className="flex items-center justify-between p-3 rounded-xl bg-black border border-[#292929] cursor-pointer">
+            <div>
+              <p className="text-sm font-medium text-white">Require Moderator Approval</p>
+              <p className="text-xs text-[#B3B3B3]">Review new join requests before granting access</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={requireApproval}
+              onChange={(e) => setRequireApproval(e.target.checked)}
+              className="w-5 h-5 accent-[#DC2626]"
+            />
+          </label>
+        </div>
 
         <button
           type="submit"
           disabled={submitting}
-          className="w-full min-h-[46px] rounded-xl fc-btn-primary font-semibold text-sm cursor-pointer"
+          className="w-full min-h-[46px] rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white font-semibold text-sm cursor-pointer press-scale disabled:opacity-50"
         >
-          {submitting ? 'Creating Group...' : 'Create Group'}
+          {submitting ? 'Creating Community...' : 'Create Group'}
         </button>
       </form>
     </ModalShell>
@@ -643,7 +722,9 @@ interface JoinGroupModalProps {
   onClose: () => void;
   reducedMotion: boolean;
   publicGroups: Conversation[];
-  onJoinByCode: (codeOrId: string) => Promise<void>;
+  onJoinByCode: (
+    codeOrId: string
+  ) => Promise<void | { pending?: boolean; message?: string }>;
 }
 
 export const JoinGroupModal: React.FC<JoinGroupModalProps> = ({
@@ -656,14 +737,19 @@ export const JoinGroupModal: React.FC<JoinGroupModalProps> = ({
   const [code, setCode] = useState('');
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  const handleJoin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!code.trim()) return;
+  const attemptJoin = async (target: string) => {
     setJoining(true);
     setError(null);
+    setNotice(null);
     try {
-      await onJoinByCode(code.trim());
+      const result = await onJoinByCode(target);
+      if (result && result.pending) {
+        setNotice(result.message || 'Join request sent! Waiting for moderator approval.');
+        setCode('');
+        return;
+      }
       setCode('');
       onClose();
     } catch (err) {
@@ -671,6 +757,12 @@ export const JoinGroupModal: React.FC<JoinGroupModalProps> = ({
     } finally {
       setJoining(false);
     }
+  };
+
+  const handleJoin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!code.trim()) return;
+    await attemptJoin(code.trim());
   };
 
   return (
@@ -682,22 +774,31 @@ export const JoinGroupModal: React.FC<JoinGroupModalProps> = ({
             value={code}
             onChange={(e) => setCode(e.target.value.toUpperCase())}
             placeholder="Invite Code (e.g. FLK-XXXXXX)"
-            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm font-mono-tabular text-white placeholder:font-sans placeholder:text-[#777777] focus:outline-none focus:border-white"
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm font-mono-tabular text-white placeholder:font-sans placeholder:text-[#777777] focus:outline-none focus:border-[#DC2626]"
           />
           <button
             type="submit"
             disabled={joining}
-            className="min-h-[44px] px-4 rounded-xl fc-btn-primary text-xs font-semibold cursor-pointer"
+            className="min-h-[44px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-semibold cursor-pointer press-scale disabled:opacity-50"
           >
             {joining ? 'Joining...' : 'Join'}
           </button>
         </form>
 
-        {error && <p className="text-xs text-[#FF3333]">{error}</p>}
+        {error && (
+          <div className="p-3 rounded-xl bg-[#FF3333]/10 border border-[#FF3333]/40 text-xs text-[#FF3333]">
+            {error}
+          </div>
+        )}
+        {notice && (
+          <div className="p-3 rounded-xl bg-[#10B981]/10 border border-[#10B981]/40 text-xs text-[#6EE7B7]">
+            {notice}
+          </div>
+        )}
 
         {publicGroups.length > 0 && (
           <div className="space-y-2.5 pt-2 border-t border-[#292929]">
-            <p className="text-xs font-semibold text-[#B3B3B3]">Public Gaming Groups</p>
+            <p className="text-xs font-semibold text-[#B3B3B3]">Public Gaming Communities</p>
             {publicGroups.map((g) => (
               <div
                 key={g.id}
@@ -706,19 +807,25 @@ export const JoinGroupModal: React.FC<JoinGroupModalProps> = ({
                 <div className="flex items-center gap-3 min-w-0">
                   <Avatar src={g.icon_url} name={g.name || 'Group'} />
                   <div className="min-w-0">
-                    <p className="text-sm font-semibold text-white truncate">{g.name}</p>
-                    <p className="text-xs text-[#B3B3B3] truncate">{g.description || 'Public group'}</p>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <p className="text-sm font-semibold text-white truncate">{g.name}</p>
+                      {g.is_verified && (
+                        <BadgeCheck className="w-3.5 h-3.5 text-[#DC2626] shrink-0" />
+                      )}
+                    </div>
+                    <p className="text-xs text-[#B3B3B3] truncate">
+                      {g.category ? `${g.category} · ` : ''}
+                      {g.description || 'Public group'}
+                    </p>
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={async () => {
-                    await onJoinByCode(g.invite_code || g.id);
-                    onClose();
-                  }}
-                  className="min-h-[36px] px-3 rounded-xl bg-white text-black hover:bg-[#E5E5E5] text-xs font-semibold cursor-pointer press-scale"
+                  disabled={joining}
+                  onClick={() => void attemptJoin(g.invite_code || g.id)}
+                  className="min-h-[36px] px-3 rounded-xl bg-white text-black hover:bg-[#E5E5E5] text-xs font-semibold cursor-pointer press-scale shrink-0"
                 >
-                  Join
+                  {g.require_approval ? 'Request' : 'Join'}
                 </button>
               </div>
             ))}
@@ -729,299 +836,11 @@ export const JoinGroupModal: React.FC<JoinGroupModalProps> = ({
   );
 };
 
-interface GroupSettingsModalProps {
-  open: boolean;
-  onClose: () => void;
-  reducedMotion: boolean;
-  group: Conversation | null;
-  currentUserId: string;
-  friends: Friendship[];
-  onInviteFriend: (groupId: string, friendUserId: string) => Promise<void>;
-  onUpdateGroup: (
-    groupId: string,
-    updates: {
-      name: string;
-      description: string;
-      is_public: boolean;
-      voice_room_enabled: boolean;
-      announcements_only: boolean;
-    }
-  ) => Promise<void>;
-  onChangeRole: (groupId: string, userId: string, role: GroupRole) => Promise<void>;
-  onKickMember: (groupId: string, userId: string) => Promise<void>;
-  onLeaveGroup: (groupId: string) => Promise<void>;
-}
-
-export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
-  open,
-  onClose,
-  reducedMotion,
-  group,
-  currentUserId,
-  friends,
-  onInviteFriend,
-  onUpdateGroup,
-  onChangeRole,
-  onKickMember,
-  onLeaveGroup,
-}) => {
-  const myMember = group?.members?.find((m) => m.user_id === currentUserId);
-  const canManage = myMember?.role === 'owner' || myMember?.role === 'admin';
-  const canModerate = canManage || myMember?.role === 'moderator';
-
-  const [name, setName] = useState(group?.name || '');
-  const [description, setDescription] = useState(group?.description || '');
-  const [isPublic, setIsPublic] = useState(Boolean(group?.is_public));
-  const [voiceEnabled, setVoiceEnabled] = useState(group?.voice_room_enabled ?? true);
-  const [announcementsOnly, setAnnouncementsOnly] = useState(Boolean(group?.announcements_only));
-  const [copiedCode, setCopiedCode] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [inviteFriendId, setInviteFriendId] = useState('');
-  const [inviteFeedback, setInviteFeedback] = useState<string | null>(null);
-
-  React.useEffect(() => {
-    if (group) {
-      setName(group.name || '');
-      setDescription(group.description || '');
-      setIsPublic(group.is_public);
-      setVoiceEnabled(group.voice_room_enabled);
-      setAnnouncementsOnly(group.announcements_only);
-    }
-  }, [group]);
-
-  const memberIds = new Set((group?.members ?? []).map((m) => m.user_id));
-  const invitableFriends = friends.filter(
-    (f) => f.status === 'accepted' && f.peer && !memberIds.has(f.peer.id)
-  );
-
-  return (
-    <ModalShell
-      open={open && Boolean(group)}
-      onClose={onClose}
-      title="Group Information & Permissions"
-      reducedMotion={reducedMotion}
-    >
-      {group && (
-        <div className="space-y-5">
-          {isSafeMediaUrl(group.banner_url) && (
-            <div className="h-24 rounded-xl overflow-hidden border border-[#292929]">
-              <img
-                src={group.banner_url!}
-                alt={group.name || 'Group banner'}
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
-              />
-            </div>
-          )}
-
-          {group.invite_code && (
-            <div className="p-3 rounded-xl bg-black border border-[#292929] flex items-center justify-between">
-              <div>
-                <p className="text-[11px] text-[#777777]">Group Invite Code</p>
-                <p className="font-mono-tabular text-sm font-semibold text-white">
-                  {group.invite_code}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(group.invite_code!);
-                  setCopiedCode(true);
-                  setTimeout(() => setCopiedCode(false), 1500);
-                }}
-                className="min-h-[36px] px-3 rounded-xl bg-[#181818] border border-[#292929] text-xs text-white flex items-center gap-1.5 cursor-pointer"
-              >
-                {copiedCode ? <Check className="w-3.5 h-3.5 text-white" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedCode ? 'Copied' : 'Copy'}
-              </button>
-            </div>
-          )}
-
-          {invitableFriends.length > 0 && (
-            <div className="space-y-2 pt-2 border-t border-[#292929]">
-              <p className="text-xs font-semibold text-[#B3B3B3]">Invite Friends</p>
-              <div className="flex gap-2">
-                <select
-                  value={inviteFriendId}
-                  onChange={(e) => setInviteFriendId(e.target.value)}
-                  className="flex-1 min-h-[40px] px-3 rounded-xl bg-black border border-[#292929] text-xs text-white"
-                >
-                  <option value="">Select a friend to invite...</option>
-                  {invitableFriends.map((f) => (
-                    <option key={f.peer!.id} value={f.peer!.id}>
-                      {f.peer!.display_name} ({f.peer!.flick_id})
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  disabled={!inviteFriendId}
-                  onClick={async () => {
-                    if (!inviteFriendId) return;
-                    await onInviteFriend(group.id, inviteFriendId);
-                    setInviteFriendId('');
-                    setInviteFeedback('Invitation sent and member added.');
-                  }}
-                  className="min-h-[40px] px-4 rounded-xl fc-btn-primary text-xs font-semibold disabled:opacity-45 cursor-pointer"
-                >
-                  Invite
-                </button>
-              </div>
-              {inviteFeedback && <p className="text-xs text-[#B3B3B3]">{inviteFeedback}</p>}
-            </div>
-          )}
-
-          {canManage && (
-            <div className="space-y-3 pt-3 border-t border-[#292929]">
-              <p className="text-xs font-semibold text-white">Group Settings & Permissions</p>
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                className="w-full min-h-[42px] px-3 rounded-xl bg-black border border-[#292929] text-sm text-white focus:outline-none focus:border-white"
-              />
-              <textarea
-                rows={2}
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                className="w-full p-3 rounded-xl bg-black border border-[#292929] text-sm text-white focus:outline-none focus:border-white"
-              />
-              <div className="space-y-2 text-xs text-[#B3B3B3]">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={isPublic}
-                    onChange={(e) => setIsPublic(e.target.checked)}
-                    className="accent-white"
-                  />
-                  Public Group (listed in Discover)
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={voiceEnabled}
-                    onChange={(e) => setVoiceEnabled(e.target.checked)}
-                    className="accent-white"
-                  />
-                  Enable Group Voice Room
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={announcementsOnly}
-                    onChange={(e) => setAnnouncementsOnly(e.target.checked)}
-                    className="accent-white"
-                  />
-                  Announcements Only (only Owner/Admin/Moderator can send)
-                </label>
-              </div>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={async () => {
-                  setSaving(true);
-                  await onUpdateGroup(group.id, {
-                    name,
-                    description,
-                    is_public: isPublic,
-                    voice_room_enabled: voiceEnabled,
-                    announcements_only: announcementsOnly,
-                  });
-                  setSaving(false);
-                }}
-                className="min-h-[42px] px-4 rounded-xl fc-btn-primary text-xs font-semibold cursor-pointer"
-              >
-                {saving ? 'Saving...' : 'Save Group Settings'}
-              </button>
-            </div>
-          )}
-
-          <div className="space-y-2.5 pt-3 border-t border-[#292929]">
-            <div className="flex items-center gap-2">
-              <Users className="w-4 h-4 text-white" />
-              <p className="text-xs font-semibold text-white">
-                Members ({group.members?.length ?? 0})
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              {(group.members ?? []).map((member) => {
-                const isSelf = member.user_id === currentUserId;
-                return (
-                  <div
-                    key={member.user_id}
-                    className="p-2.5 rounded-xl bg-[#181818] border border-[#292929] flex items-center justify-between gap-2"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Avatar
-                        src={member.profile?.avatar_url}
-                        name={member.profile?.display_name || 'Player'}
-                        size="sm"
-                        status={member.profile?.status}
-                        showStatus
-                      />
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-white truncate">
-                          {member.profile?.display_name || 'Player'}
-                        </p>
-                        <p className="text-[11px] text-[#B3B3B3] flex items-center gap-1 capitalize">
-                          {member.role === 'owner' && <Crown className="w-3 h-3 text-white" />}
-                          {member.role === 'admin' && <ShieldAlert className="w-3 h-3 text-[#E5E5E5]" />}
-                          {member.role === 'moderator' && <Shield className="w-3 h-3 text-[#B3B3B3]" />}
-                          <span>{member.role}</span>
-                        </p>
-                      </div>
-                    </div>
-
-                    {!isSelf && member.role !== 'owner' && canModerate && (
-                      <div className="flex items-center gap-1.5">
-                        {canManage && (
-                          <select
-                            aria-label={`Role for ${member.profile?.display_name}`}
-                            value={member.role}
-                            onChange={(e) =>
-                              void onChangeRole(group.id, member.user_id, e.target.value as GroupRole)
-                            }
-                            className="h-8 px-2 rounded-lg bg-black border border-[#292929] text-xs text-white"
-                          >
-                            <option value="member">Member</option>
-                            <option value="moderator">Moderator</option>
-                            <option value="admin">Admin</option>
-                          </select>
-                        )}
-                        <button
-                          type="button"
-                          aria-label={`Remove ${member.profile?.display_name}`}
-                          onClick={() => void onKickMember(group.id, member.user_id)}
-                          className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg bg-[#FF3333]/10 text-[#FF3333] hover:bg-[#FF3333]/20 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="pt-3 border-t border-[#292929]">
-            <button
-              type="button"
-              onClick={async () => {
-                await onLeaveGroup(group.id);
-                onClose();
-              }}
-              className="w-full min-h-[42px] rounded-xl bg-[#181818] border border-[#FF3333]/40 hover:bg-[#FF3333]/10 text-[#FF3333] text-xs font-semibold cursor-pointer press-scale"
-            >
-              Leave Group
-            </button>
-          </div>
-        </div>
-      )}
-    </ModalShell>
-  );
-};
+export {
+  GroupSettingsModal,
+  type GroupSettingsModalProps,
+  type GroupSettingsSectionId,
+} from './GroupSettingsModal';
 
 interface DiscoverCreateModalProps {
   open: boolean;
@@ -1223,5 +1042,188 @@ export const MediaLightboxModal: React.FC<{
         className="max-w-full max-h-[88vh] rounded-2xl object-contain"
       />
     </div>
+  );
+};
+
+interface ForwardMessageModalProps {
+  open: boolean;
+  message: Message | null;
+  conversations: Conversation[];
+  onClose: () => void;
+  onForward: (targetConversationId: string, targetChannelId?: string | null) => Promise<void>;
+  reducedMotion: boolean;
+}
+
+export const ForwardMessageModal: React.FC<ForwardMessageModalProps> = ({
+  open,
+  message,
+  conversations,
+  onClose,
+  onForward,
+  reducedMotion,
+}) => {
+  const [search, setSearch] = useState('');
+  const [selectedConvId, setSelectedConvId] = useState<string>('');
+  const [selectedChannelId, setSelectedChannelId] = useState<string>('');
+  const [forwarding, setForwarding] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const filteredConversations = conversations.filter((conv) => {
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    const label =
+      conv.type === 'group' ? conv.name || 'Group' : conv.peer?.display_name || 'Player';
+    return label.toLowerCase().includes(q);
+  });
+
+  const selectedConv = conversations.find((c) => c.id === selectedConvId) ?? null;
+  const targetChannels = (selectedConv?.channels ?? []).filter(
+    (ch) => ch.channel_type !== 'voice' && !ch.is_readonly
+  );
+
+  useEffect(() => {
+    if (!open) {
+      setSearch('');
+      setSelectedConvId('');
+      setSelectedChannelId('');
+      setError(null);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!selectedConv || selectedConv.type !== 'group') {
+      setSelectedChannelId('');
+      return;
+    }
+    const first = (selectedConv.channels ?? []).find(
+      (ch) => ch.channel_type !== 'voice' && !ch.is_readonly
+    );
+    setSelectedChannelId(first?.id ?? '');
+  }, [selectedConv]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedConvId) return;
+    setForwarding(true);
+    setError(null);
+    try {
+      await onForward(selectedConvId, selectedChannelId || null);
+      onClose();
+    } catch (err) {
+      setError(extractApiErrorMessage(err, 'Unable to forward message.'));
+    } finally {
+      setForwarding(false);
+    }
+  };
+
+  return (
+    <ModalShell
+      open={open && Boolean(message)}
+      onClose={onClose}
+      title="Forward Message"
+      reducedMotion={reducedMotion}
+    >
+      {message && (
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="p-3 rounded-xl bg-black border border-[#292929]">
+            <p className="text-[11px] font-semibold text-[#DC2626] flex items-center gap-1.5 mb-1">
+              <Forward className="w-3.5 h-3.5" />
+              Message Preview
+            </p>
+            <p className="text-xs text-white line-clamp-3">
+              {message.content ||
+                message.attachment_name ||
+                (message.attachment_url ? 'Media attachment' : 'Message')}
+            </p>
+          </div>
+
+          <div className="relative">
+            <Search className="w-4 h-4 text-[#777777] absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search chats or communities..."
+              className="w-full min-h-[40px] pl-10 pr-3 rounded-xl bg-black border border-[#292929] text-xs text-white placeholder:text-[#777777] focus:outline-none focus:border-[#DC2626]"
+            />
+          </div>
+
+          <div className="max-h-56 smooth-scroll-y space-y-1.5">
+            {filteredConversations.length === 0 ? (
+              <p className="text-xs text-[#777777] py-4 text-center">No matching conversations.</p>
+            ) : (
+              filteredConversations.map((conv) => {
+                const isSelected = conv.id === selectedConvId;
+                const title =
+                  conv.type === 'group'
+                    ? conv.name || 'Community'
+                    : conv.peer?.display_name || 'Friend';
+                return (
+                  <button
+                    key={conv.id}
+                    type="button"
+                    onClick={() => setSelectedConvId(conv.id)}
+                    className={`w-full p-2.5 rounded-xl border flex items-center justify-between gap-2.5 text-left cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'bg-[#DC2626]/15 border-[#DC2626] text-white'
+                        : 'bg-[#181818] border-[#292929] text-white hover:border-white/30'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Avatar
+                        src={conv.type === 'group' ? conv.icon_url : conv.peer?.avatar_url}
+                        name={title}
+                        size="sm"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white truncate">{title}</p>
+                        <p className="text-[10px] text-[#777777] uppercase">
+                          {conv.type === 'group' ? `${conv.members?.length ?? 1} members` : 'Direct Message'}
+                        </p>
+                      </div>
+                    </div>
+                    {isSelected && <Check className="w-4 h-4 text-[#DC2626] shrink-0" />}
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          {selectedConv?.type === 'group' && targetChannels.length > 0 && (
+            <div>
+              <label className="block text-xs text-[#B3B3B3] mb-1.5">Target Channel</label>
+              <div className="flex flex-wrap gap-1.5">
+                {targetChannels.map((ch) => (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    onClick={() => setSelectedChannelId(ch.id)}
+                    className={`min-h-[32px] px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
+                      selectedChannelId === ch.id
+                        ? 'bg-[#DC2626] border-[#DC2626] text-white'
+                        : 'bg-black border-[#292929] text-[#B3B3B3] hover:text-white'
+                    }`}
+                  >
+                    {ch.is_private ? <Lock className="w-3 h-3" /> : <Hash className="w-3 h-3" />}
+                    <span>{ch.name}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {error && <p className="text-xs text-[#FF3333]">{error}</p>}
+
+          <button
+            type="submit"
+            disabled={!selectedConvId || forwarding}
+            className="w-full min-h-[44px] rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45"
+          >
+            <Send className="w-4 h-4" />
+            {forwarding ? 'Forwarding...' : 'Forward Message'}
+          </button>
+        </form>
+      )}
+    </ModalShell>
   );
 };

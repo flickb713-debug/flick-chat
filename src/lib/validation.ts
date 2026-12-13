@@ -1,5 +1,6 @@
 export const FLICK_ID_REGEX = /^FLICK-[A-Z0-9]{4,12}$/;
 export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export const USERNAME_REGEX = /^[A-Za-z0-9_]{3,24}$/;
 
 export function normalizeFlickId(raw: string): string {
   return raw.trim().toUpperCase();
@@ -7,6 +8,61 @@ export function normalizeFlickId(raw: string): string {
 
 export function isValidFlickId(raw: string): boolean {
   return FLICK_ID_REGEX.test(normalizeFlickId(raw));
+}
+
+export function sanitizeUsernameInput(raw: string): {
+  value: string;
+  hadSpaces: boolean;
+  hadInvalidChars: boolean;
+} {
+  const hadSpaces = /\s/.test(raw);
+  const withoutSpaces = raw.replace(/\s+/g, '');
+  const hadInvalidChars = /[^A-Za-z0-9_]/.test(withoutSpaces);
+  const value = withoutSpaces.slice(0, 24);
+  return { value, hadSpaces, hadInvalidChars };
+}
+
+export function validateUsername(raw: string): string | null {
+  if (!raw) {
+    return 'Enter a username (3-24 characters).';
+  }
+  if (/\s/.test(raw)) {
+    return 'Spaces are not allowed in usernames.';
+  }
+  if (!/^[A-Za-z0-9_]+$/.test(raw)) {
+    return 'Use only English letters, numbers, and underscores.';
+  }
+  if (raw.length < 3 || raw.length > 24) {
+    return 'Username must be between 3 and 24 characters.';
+  }
+  return null;
+}
+
+export function isValidUsername(raw: string): boolean {
+  return validateUsername(raw) === null;
+}
+
+export function generateUsernameCandidates(rawBase: string, count = 12): string[] {
+  const cleaned = rawBase.replace(/[^A-Za-z0-9_]/g, '');
+  const strippedTrailingDigits = cleaned.replace(/_?\d+$/, '');
+  const stemSource = strippedTrailingDigits.length >= 2 ? strippedTrailingDigits : cleaned || 'player';
+  const stem = stemSource.slice(0, 17).replace(/_+$/, '') || 'player';
+
+  const seen = new Set<string>([cleaned.toLowerCase()]);
+  const out: string[] = [];
+  let attempts = 0;
+
+  while (out.length < count && attempts < count * 8) {
+    attempts += 1;
+    const randNum = Math.floor(10000 + Math.random() * 89999);
+    const candidate = `${stem}_${randNum}`.slice(0, 24);
+    const lower = candidate.toLowerCase();
+    if (!seen.has(lower) && USERNAME_REGEX.test(candidate)) {
+      seen.add(lower);
+      out.push(candidate);
+    }
+  }
+  return out;
 }
 
 export function isValidEmail(email: string): boolean {
@@ -100,15 +156,48 @@ export const ALLOWED_VOICE_MIMES = new Set([
   'audio/wav',
 ]);
 
+export const ALLOWED_DOCUMENT_MIMES = new Set([
+  'application/pdf',
+  'text/plain',
+  'text/csv',
+  'text/markdown',
+  'application/json',
+  'application/zip',
+  'application/x-zip-compressed',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
+
+const DOCUMENT_EXT_TO_MIME: Record<string, string> = {
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  csv: 'text/csv',
+  md: 'text/markdown',
+  json: 'application/json',
+  zip: 'application/zip',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+
 export function validateAttachmentFile(
   file: File,
   kind: 'avatar' | 'banner' | 'group' | 'chat' | 'voice'
-): { ok: true; mediaType: 'image' | 'video' | 'voice' } | { ok: false; error: string } {
+): { ok: true; mediaType: 'image' | 'video' | 'voice' | 'file' } | { ok: false; error: string } {
   const normalizedType = (file.type || '').trim().toLowerCase();
+  const rawExt = (file.name.split('.').pop() || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
   const resolvedImage = resolveSafeImageContentType(file);
   const isImage = ALLOWED_IMAGE_MIMES.has(resolvedImage.mime);
   const isVideo = ALLOWED_VIDEO_MIMES.has(normalizedType);
   const isVoice = ALLOWED_VOICE_MIMES.has(normalizedType) || normalizedType.startsWith('audio/');
+  const inferredDocMime = !normalizedType && rawExt ? DOCUMENT_EXT_TO_MIME[rawExt] || '' : '';
+  const isDocument =
+    ALLOWED_DOCUMENT_MIMES.has(normalizedType) || ALLOWED_DOCUMENT_MIMES.has(inferredDocMime);
 
   if (kind === 'avatar' || kind === 'banner' || kind === 'group') {
     if (!isImage) {
@@ -134,16 +223,19 @@ export function validateAttachmentFile(
     return { ok: true, mediaType: 'voice' };
   }
 
-  if (!isImage && !isVideo && !isVoice) {
+  if (!isImage && !isVideo && !isVoice && !isDocument) {
     return {
       ok: false,
-      error: 'Unsupported attachment. Use JPEG, PNG, WEBP, GIF, MP4, WebM, or Audio.',
+      error: 'Unsupported attachment. Use JPEG, PNG, WEBP, GIF, MP4, WebM, Audio, PDF, ZIP, TXT, CSV, or Office docs.',
     };
   }
   if (file.size > 50 * 1024 * 1024) {
     return { ok: false, error: 'Attachment size limit is 50 MB.' };
   }
-  return { ok: true, mediaType: isVideo ? 'video' : isVoice ? 'voice' : 'image' };
+  return {
+    ok: true,
+    mediaType: isVideo ? 'video' : isVoice ? 'voice' : isDocument ? 'file' : 'image',
+  };
 }
 
 export function formatBytes(bytes: number | null | undefined): string {

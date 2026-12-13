@@ -9,6 +9,7 @@ import {
   AddFriendModal,
   CreateGroupModal,
   DiscoverCreateModal,
+  ForwardMessageModal,
   FriendProfileModal,
   GroupSettingsModal,
   JoinGroupModal,
@@ -88,6 +89,8 @@ export default function App() {
   const [communityAnnouncements, setCommunityAnnouncements] = useState<CommunityAnnouncement[]>([]);
 
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [activeChannelByConv, setActiveChannelByConv] = useState<Record<string, string | null>>({});
+  const activeChannelByConvRef = useRef<Record<string, string | null>>({});
   const [messagesByConv, setMessagesByConv] = useState<Record<string, Message[]>>({});
   const [hasMoreByConv, setHasMoreByConv] = useState<Record<string, boolean>>({});
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -111,6 +114,7 @@ export default function App() {
   >(null);
   const [inspectedProfile, setInspectedProfile] = useState<Profile | null>(null);
   const [settingsGroupId, setSettingsGroupId] = useState<string | null>(null);
+  const [forwardingMessage, setForwardingMessage] = useState<Message | null>(null);
   const [lightboxMedia, setLightboxMedia] = useState<{ url: string; alt: string } | null>(null);
 
   const [globalNotice, setGlobalNotice] = useState<string | null>(null);
@@ -118,6 +122,10 @@ export default function App() {
     section: SettingsSectionId;
     nonce: number;
   } | null>(null);
+
+  useEffect(() => {
+    activeChannelByConvRef.current = activeChannelByConv;
+  }, [activeChannelByConv]);
 
   // Motion & Battery Preferences
   const [motionPrefs, setMotionPrefs] = useState<MotionPreferences>(() => {
@@ -214,6 +222,10 @@ export default function App() {
         setLightboxMedia(null);
         return true;
       }
+      if (forwardingMessage) {
+        setForwardingMessage(null);
+        return true;
+      }
       if (discoverCreateKind) {
         setDiscoverCreateKind(null);
         return true;
@@ -253,6 +265,7 @@ export default function App() {
     return () => cleanup();
   }, [
     lightboxMedia,
+    forwardingMessage,
     discoverCreateKind,
     settingsGroupId,
     inspectedProfile,
@@ -264,18 +277,46 @@ export default function App() {
     navigateToTab,
   ]);
 
+  const conversationsRef = useRef<Conversation[]>([]);
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
+  const resolveActiveChannelId = useCallback(
+    (convId: string, convList?: Conversation[]): string | null => {
+      const explicit = activeChannelByConvRef.current[convId];
+      const list = convList ?? conversationsRef.current;
+      const conv = list.find((c) => c.id === convId);
+      if (!conv || conv.type !== 'group') return null;
+      if (explicit && conv.channels?.some((ch) => ch.id === explicit)) return explicit;
+      return (
+        conv.channels?.find((ch) => ch.channel_type !== 'voice')?.id ??
+        conv.channels?.[0]?.id ??
+        null
+      );
+    },
+    []
+  );
+
   const loadWorkspaceData = useCallback(async (uid: string) => {
-    const [myProf, friends, convRes, notifs, discover] = await Promise.all([
+    const [myProf, friends, convRes, notifs, discover, discoverGroups] = await Promise.all([
       api.fetchMyProfile(uid),
       api.fetchFriendships(uid),
       api.fetchConversations(uid),
       api.fetchNotifications(uid),
       api.fetchDiscoverFeed(uid),
+      firebaseAuth?.currentUser
+        ? api.fetchDiscoverCommunities().catch(() => null)
+        : Promise.resolve(null),
     ]);
     if (myProf) setProfile(myProf);
     setFriendships(friends);
     setConversations(convRes.memberConversations);
-    setPublicGroups(convRes.discoverPublicGroups);
+    setPublicGroups(
+      Array.isArray(discoverGroups)
+        ? discoverGroups.filter((g) => !g.is_member)
+        : convRes.discoverPublicGroups
+    );
     setNotifications(notifs);
     setRecommendedPlayers(discover.recommendedPlayers);
     setGamingEvents(discover.events);
@@ -341,17 +382,20 @@ export default function App() {
           return;
         }
 
+        let claimErrorNotice: string | null = null;
         try {
           const synced = await api.syncFirebaseSessionWithBackend(fbUser);
           if (!mounted) return;
           setProfile(synced.profile);
           setSessionUserId(synced.profile.id);
+          if (!synced.hasAuthenticatedRoleClaim && synced.claimError) {
+            claimErrorNotice = synced.claimError;
+            setGlobalNotice(synced.claimError);
+          }
           await loadWorkspaceData(synced.profile.id);
         } catch (err) {
           if (mounted) {
-            setGlobalNotice(
-              err instanceof Error ? err.message : 'Unable to verify session with backend.'
-            );
+            setGlobalNotice(api.formatWorkspaceAuthError(err, claimErrorNotice));
           }
         } finally {
           if (mounted) setAuthReady(true);
@@ -374,9 +418,14 @@ export default function App() {
       setActiveConversationId(convId);
       if (!convId || !sessionUserId) return;
 
+      const channelId = resolveActiveChannelId(convId);
+      if (channelId) {
+        setActiveChannelByConv((prev) => ({ ...prev, [convId]: channelId }));
+      }
+
       setLoadingMessages(true);
       try {
-        const msgs = await api.fetchMessages(convId, 40);
+        const msgs = await api.fetchMessages(convId, 40, undefined, channelId);
         setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
         setHasMoreByConv((prev) => ({ ...prev, [convId]: msgs.length === 40 }));
 
@@ -393,8 +442,41 @@ export default function App() {
             prev.map((c) => (c.id === convId ? { ...c, unread_count: 0 } : c))
           );
         }
+        if (channelId) {
+          void api.markChannelRead(channelId, sessionUserId);
+        }
       } catch (err) {
-        setGlobalNotice(err instanceof Error ? err.message : 'Failed to load messages.');
+        setGlobalNotice(api.extractApiErrorMessage(err, 'Failed to load messages.'));
+      } finally {
+        setLoadingMessages(false);
+      }
+    },
+    [sessionUserId, resolveActiveChannelId]
+  );
+
+  const handleSelectChannel = useCallback(
+    async (convId: string, channelId: string) => {
+      if (!sessionUserId) return;
+      setActiveChannelByConv((prev) => ({ ...prev, [convId]: channelId }));
+      activeChannelByConvRef.current = { ...activeChannelByConvRef.current, [convId]: channelId };
+      setLoadingMessages(true);
+      try {
+        const msgs = await api.fetchMessages(convId, 40, undefined, channelId);
+        setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
+        setHasMoreByConv((prev) => ({ ...prev, [convId]: msgs.length === 40 }));
+        const unreadIds = msgs
+          .filter(
+            (m) =>
+              m.sender_id !== sessionUserId &&
+              !(m.reads ?? []).some((r) => r.user_id === sessionUserId)
+          )
+          .map((m) => m.id);
+        if (unreadIds.length > 0) {
+          await api.markMessagesRead(convId, unreadIds, sessionUserId);
+        }
+        void api.markChannelRead(channelId, sessionUserId);
+      } catch (err) {
+        setGlobalNotice(api.extractApiErrorMessage(err, 'Failed to load channel messages.'));
       } finally {
         setLoadingMessages(false);
       }
@@ -446,6 +528,13 @@ export default function App() {
     if (!supabase || !sessionUserId || !activeConversationId) return;
 
     const convId = activeConversationId;
+    const refetchCurrentChannelMessages = () => {
+      const channelId = resolveActiveChannelId(convId);
+      void api.fetchMessages(convId, 40, undefined, channelId).then((msgs) => {
+        setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
+      });
+    };
+
     const channel = supabase
       .channel(`conv:${convId}`)
       .on(
@@ -456,22 +545,24 @@ export default function App() {
           table: 'messages',
           filter: `conversation_id=eq.${convId}`,
         },
+        refetchCurrentChannelMessages
+      )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reactions' }, refetchCurrentChannelMessages)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reads' }, refetchCurrentChannelMessages)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'group_channels',
+          filter: `conversation_id=eq.${convId}`,
+        },
         () => {
-          void api.fetchMessages(convId, 40).then((msgs) => {
-            setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
+          void api.fetchConversations(sessionUserId).then((res) => {
+            setConversations(res.memberConversations);
           });
         }
       )
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reactions' }, () => {
-        void api.fetchMessages(convId, 40).then((msgs) => {
-          setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
-        });
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reads' }, () => {
-        void api.fetchMessages(convId, 40).then((msgs) => {
-          setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
-        });
-      })
       .on(
         'postgres_changes',
         {
@@ -514,7 +605,7 @@ export default function App() {
       activeChannelRef.current = null;
       void channel.unsubscribe();
     };
-  }, [sessionUserId, activeConversationId]);
+  }, [sessionUserId, activeConversationId, resolveActiveChannelId]);
 
   const handleTypingSignal = useCallback(
     (convId: string) => {
@@ -540,9 +631,11 @@ export default function App() {
       replyToId?: string | null;
       attachmentFile?: File | null;
       voiceBlob?: { file: File; durationSeconds: number } | null;
+      channelId?: string | null;
     }
   ) => {
     if (!profile) return;
+    const targetChannelId = params.channelId ?? resolveActiveChannelId(convId);
     const created = await api.sendMessage({
       conversationId: convId,
       senderId: profile.id,
@@ -551,6 +644,7 @@ export default function App() {
       replyToId: params.replyToId,
       attachmentFile: params.attachmentFile,
       voiceBlob: params.voiceBlob,
+      channelId: targetChannelId,
     });
     setMessagesByConv((prev) => {
       const list = prev[convId] ?? [];
@@ -620,6 +714,12 @@ export default function App() {
     [friendships, profile?.id]
   );
 
+  const isPlatformAdmin = Boolean(
+    profile &&
+      (profile.app_role === 'admin' ||
+        profile.email?.toLowerCase() === 'flickblaze7@gmail.com')
+  );
+
   // Show cinematic 2-second splash until both splash timer and initial auth check settle
   if (!splashDone || !authReady) {
     return <LoadingSplash reducedMotion={motionPrefs.reducedMotion} />;
@@ -642,20 +742,27 @@ export default function App() {
           if (confirmedProfile) {
             setProfile(confirmedProfile);
             setSessionUserId(confirmedProfile.id);
-            void loadWorkspaceData(confirmedProfile.id);
+            try {
+              await loadWorkspaceData(confirmedProfile.id);
+            } catch (err) {
+              setGlobalNotice(api.formatWorkspaceAuthError(err));
+            }
             return;
           }
 
           if (firebaseAuth?.currentUser && isSupabaseConfigured) {
+            let claimErrorNotice: string | null = null;
             try {
               const synced = await api.syncFirebaseSessionWithBackend(firebaseAuth.currentUser);
               setProfile(synced.profile);
               setSessionUserId(synced.profile.id);
+              if (!synced.hasAuthenticatedRoleClaim && synced.claimError) {
+                claimErrorNotice = synced.claimError;
+                setGlobalNotice(synced.claimError);
+              }
               await loadWorkspaceData(synced.profile.id);
             } catch (err) {
-              setGlobalNotice(
-                err instanceof Error ? err.message : 'Failed to synchronize verified account.'
-              );
+              setGlobalNotice(api.formatWorkspaceAuthError(err, claimErrorNotice));
             }
           }
         }}
@@ -729,6 +836,7 @@ export default function App() {
                   communityAnnouncements={communityAnnouncements}
                   unreadNotifications={unreadNotificationsCount}
                   activeConversationId={activeConversationId}
+                  activeChannelByConv={activeChannelByConv}
                   messagesByConv={messagesByConv}
                   loadingMessages={loadingMessages}
                   hasMoreByConv={hasMoreByConv}
@@ -741,6 +849,7 @@ export default function App() {
                   reducedMotion={motionPrefs.reducedMotion}
                   redGlowBorders={motionPrefs.redGlowBorders}
                   onSelectConversation={(id) => void handleSelectConversation(id)}
+                  onSelectChannel={(convId, chId) => void handleSelectChannel(convId, chId)}
                   onJumpToNotifications={() => navigateToTab('notification')}
                   onJumpToProfile={() => navigateToTab('profile')}
                   onOpenAddFriend={() => setAddFriendOpen(true)}
@@ -765,7 +874,8 @@ export default function App() {
                     const current = messagesByConv[convId] ?? [];
                     const oldest = current[0]?.created_at;
                     if (!oldest) return;
-                    const older = await api.fetchMessages(convId, 40, oldest);
+                    const channelId = resolveActiveChannelId(convId);
+                    const older = await api.fetchMessages(convId, 40, oldest, channelId);
                     setMessagesByConv((prev) => ({
                       ...prev,
                       [convId]: [...older, ...(prev[convId] ?? [])],
@@ -775,18 +885,38 @@ export default function App() {
                   onSendMessage={handleSendMessage}
                   onEditMessage={async (convId, msgId, newContent) => {
                     await api.editMessage(msgId, newContent);
-                    const refreshed = await api.fetchMessages(convId, 40);
+                    const channelId = resolveActiveChannelId(convId);
+                    const refreshed = await api.fetchMessages(convId, 40, undefined, channelId);
                     setMessagesByConv((prev) => ({ ...prev, [convId]: refreshed }));
                   }}
                   onDeleteMessage={async (convId, msgId) => {
                     await api.deleteMessage(msgId);
-                    const refreshed = await api.fetchMessages(convId, 40);
+                    const channelId = resolveActiveChannelId(convId);
+                    const refreshed = await api.fetchMessages(convId, 40, undefined, channelId);
                     setMessagesByConv((prev) => ({ ...prev, [convId]: refreshed }));
                   }}
                   onToggleReaction={async (convId, msgId, emoji) => {
                     await api.toggleReaction(msgId, profile.id, emoji);
-                    const refreshed = await api.fetchMessages(convId, 40);
+                    const channelId = resolveActiveChannelId(convId);
+                    const refreshed = await api.fetchMessages(convId, 40, undefined, channelId);
                     setMessagesByConv((prev) => ({ ...prev, [convId]: refreshed }));
+                  }}
+                  onTogglePinMessage={async (convId, msgId) => {
+                    await api.togglePinMessage(convId, msgId);
+                    const channelId = resolveActiveChannelId(convId);
+                    const refreshed = await api.fetchMessages(convId, 40, undefined, channelId);
+                    setMessagesByConv((prev) => ({ ...prev, [convId]: refreshed }));
+                  }}
+                  onForwardMessage={(msg) => setForwardingMessage(msg)}
+                  onReportMessage={async (convId, msg, reason) => {
+                    await api.submitReport({
+                      reporterId: profile.id,
+                      targetUserId: msg.sender_id,
+                      targetMessageId: msg.id,
+                      conversationId: convId,
+                      reason,
+                    });
+                    setGlobalNotice('Message reported to community moderation queue.');
                   }}
                   onTypingSignal={handleTypingSignal}
                   onOpenGroupSettings={(grp) => setSettingsGroupId(grp.id)}
@@ -804,9 +934,12 @@ export default function App() {
                   }}
                   onPreviewMedia={(url, alt) => setLightboxMedia({ url, alt })}
                   onJoinPublicGroup={async (codeOrId) => {
-                    const convId = await api.joinGroupChat(codeOrId);
+                    const res = await api.joinGroupCommunity(codeOrId);
                     await loadWorkspaceData(profile.id);
-                    await handleSelectConversation(convId);
+                    if (res.status === 'pending_approval') {
+                      return { pending: true, message: res.message };
+                    }
+                    await handleSelectConversation(res.conversationId);
                   }}
                 />
               </motion.div>
@@ -1009,7 +1142,17 @@ export default function App() {
         open={createGroupOpen}
         onClose={() => setCreateGroupOpen(false)}
         reducedMotion={motionPrefs.reducedMotion}
-        onCreateGroup={async ({ name, description, isPublic, iconFile, bannerFile, presetBanner }) => {
+        onCreateGroup={async ({
+          name,
+          description,
+          isPublic,
+          iconFile,
+          bannerFile,
+          presetBanner,
+          category,
+          requireApproval,
+          accentColor,
+        }) => {
           let iconUrl: string | null = null;
           let bannerUrl: string | null = presetBanner ?? null;
           if (iconFile) iconUrl = await api.uploadPublicAsset('group-assets', profile.id, iconFile);
@@ -1022,6 +1165,9 @@ export default function App() {
             isPublic,
             iconUrl,
             bannerUrl,
+            category,
+            requireApproval,
+            accentColor,
           });
           await loadWorkspaceData(profile.id);
           await handleSelectConversation(convId);
@@ -1034,9 +1180,12 @@ export default function App() {
         reducedMotion={motionPrefs.reducedMotion}
         publicGroups={publicGroups}
         onJoinByCode={async (codeOrId) => {
-          const convId = await api.joinGroupChat(codeOrId);
+          const res = await api.joinGroupCommunity(codeOrId);
           await loadWorkspaceData(profile.id);
-          await handleSelectConversation(convId);
+          if (res.status === 'pending_approval') {
+            return { pending: true, message: res.message };
+          }
+          await handleSelectConversation(res.conversationId);
         }}
       />
 
@@ -1047,6 +1196,8 @@ export default function App() {
         group={settingsGroup}
         currentUserId={profile.id}
         friends={friendships}
+        isPlatformAdmin={isPlatformAdmin}
+        onWorkspaceUpdated={() => loadWorkspaceData(profile.id)}
         onInviteFriend={async (groupId, friendUserId) => {
           await api.inviteFriendToGroup(groupId, friendUserId);
           await loadWorkspaceData(profile.id);
@@ -1064,9 +1215,40 @@ export default function App() {
           await loadWorkspaceData(profile.id);
         }}
         onLeaveGroup={async (groupId) => {
-          await api.removeGroupMember(groupId, profile.id);
+          try {
+            await api.leaveGroupCommunity(groupId);
+          } catch {
+            await api.removeGroupMember(groupId, profile.id);
+          }
           if (activeConversationId === groupId) setActiveConversationId(null);
           await loadWorkspaceData(profile.id);
+        }}
+        onDeleteGroup={async (groupId) => {
+          if (activeConversationId === groupId) setActiveConversationId(null);
+          setSettingsGroupId(null);
+          await loadWorkspaceData(profile.id);
+        }}
+      />
+
+      <ForwardMessageModal
+        open={Boolean(forwardingMessage)}
+        message={forwardingMessage}
+        conversations={conversations}
+        onClose={() => setForwardingMessage(null)}
+        reducedMotion={motionPrefs.reducedMotion}
+        onForward={async (targetConvId, targetChannelId) => {
+          if (!forwardingMessage) return;
+          await api.forwardMessageToTarget(forwardingMessage.id, targetConvId, targetChannelId);
+          setGlobalNotice('Message forwarded.');
+          if (targetConvId === activeConversationId) {
+            const refreshed = await api.fetchMessages(
+              targetConvId,
+              40,
+              undefined,
+              resolveActiveChannelId(targetConvId)
+            );
+            setMessagesByConv((prev) => ({ ...prev, [targetConvId]: refreshed }));
+          }
         }}
       />
 

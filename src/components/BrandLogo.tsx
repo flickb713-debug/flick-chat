@@ -48,51 +48,17 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
         isStacked ? 'flex-col gap-3 text-center' : 'flex-row gap-2.5 sm:gap-3'
       } ${className}`}
     >
-      {/* Monochrome Black & White Gaming Emblem */}
+      {/* Cinematic Aesthetic Shark Emblem */}
       <div
-        className={`relative ${EMBLEM_SIZE[size]} bg-[#111111] border border-[#292929] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center justify-center shrink-0 overflow-hidden`}
+        className={`relative ${EMBLEM_SIZE[size]} bg-gradient-to-br from-[#18181C] to-[#0A0A0C] border border-[#292932] shadow-[0_4px_16px_rgba(220,38,38,0.25)] flex items-center justify-center shrink-0 overflow-hidden`}
       >
-        <svg
-          viewBox="0 0 64 64"
-          fill="none"
-          aria-label="FLICK CHAT Logo"
-          className="relative z-10 w-[84%] h-[84%]"
+        <span
+          className="select-none filter drop-shadow-[0_2px_4px_rgba(0,0,0,0.8)] text-lg sm:text-xl transform hover:scale-110 transition-transform duration-200"
+          role="img"
+          aria-label="Shark Emblem"
         >
-          <defs>
-            <linearGradient id="fcMonoGrad" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#FFFFFF" />
-              <stop offset="100%" stopColor="#B3B3B3" />
-            </linearGradient>
-          </defs>
-
-          {/* Precision chamfered shield frame */}
-          <path
-            d="M14 9H50L55 14V44L44 55H14L9 50V14L14 9Z"
-            stroke="url(#fcMonoGrad)"
-            strokeOpacity="0.38"
-            strokeWidth="1.6"
-          />
-
-          {/* Crisp White Geometric 'F' with angled speed cut */}
-          <path
-            d="M15.5 18.5H33.5L31 24H22V29.5H30L27.8 34.8H22V45.5H15.5V18.5Z"
-            fill="#FFFFFF"
-          />
-
-          {/* Monochrome Flick Spark Bolt dividing F & C */}
-          <path
-            d="M34.5 17.5L28.5 32.5H33.5L30.2 46.5L38.8 29.8H33.4L34.5 17.5Z"
-            fill="url(#fcMonoGrad)"
-          />
-
-          {/* Sharp White/Silver 'C' Arc */}
-          <path
-            d="M49.5 24.4C47.8 20.8 44.6 18.5 40.4 18.5C38.7 18.5 37.2 19 35.9 19.8L37.8 25.1C38.6 24.4 39.5 24.1 40.5 24.1C43.2 24.1 44.9 26.8 44.9 32C44.9 37.2 43.2 39.9 40.5 39.9C38.9 39.9 37.6 39 36.7 37.4L33.4 42.3C35.2 44.4 37.6 45.5 40.5 45.5C44.7 45.5 47.9 43.2 49.6 39.5L45.1 37.1C44.4 38.8 43.4 39.8 41.9 40.1L49.5 24.4Z"
-            fill="#FFFFFF"
-            fillOpacity="0.92"
-          />
-          <circle cx="47.5" cy="32" r="2.6" fill="#FFFFFF" />
-        </svg>
+          🦈
+        </span>
       </div>
 
       {showWordmark && (

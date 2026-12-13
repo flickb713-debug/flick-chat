@@ -176,9 +176,44 @@ export function logSafeFirebaseTokenDiagnostics(
   });
 }
 
+let lastRoleRefreshAttemptByUid = new Map<string, number>();
+
+function decodeJwtSubject(token: string | null | undefined): string | null {
+  if (!token) return null;
+  const claims = decodeFirebaseJwtClaims(token.trim());
+  return claims && typeof claims.sub === 'string' && claims.sub.trim() ? claims.sub.trim() : null;
+}
+
 export function setSupabaseBridgeToken(token: string | null, _expiresAt = 0): void {
+  if (!token) {
+    bridgeToken = null;
+    if (supabase) {
+      void supabase.realtime.setAuth(null);
+    }
+    return;
+  }
+
+  // Never overwrite a valid bridgeToken that already carries role="authenticated"
+  // with an older cached token for the same user that lacks role="authenticated".
+  if (bridgeToken && bridgeToken !== token) {
+    const curDiag = inspectFirebaseIdTokenClaims(bridgeToken, 15_000);
+    const nextDiag = inspectFirebaseIdTokenClaims(token, 5_000);
+    const curSub = decodeJwtSubject(bridgeToken);
+    const nextSub = decodeJwtSubject(token);
+    if (
+      curSub &&
+      nextSub &&
+      curSub === nextSub &&
+      curDiag.expValid &&
+      curDiag.hasAuthenticatedRoleClaim &&
+      !nextDiag.hasAuthenticatedRoleClaim
+    ) {
+      return;
+    }
+  }
+
   bridgeToken = token;
-  if (supabase && token) {
+  if (supabase) {
     void supabase.realtime.setAuth(token);
   }
 }
@@ -186,6 +221,7 @@ export function setSupabaseBridgeToken(token: string | null, _expiresAt = 0): vo
 export function clearSupabaseBridgeToken(): void {
   bridgeToken = null;
   inFlightForceRefresh = null;
+  lastRoleRefreshAttemptByUid.clear();
   if (supabase) {
     void supabase.realtime.setAuth(null);
   }
@@ -218,11 +254,42 @@ export async function getFreshFirebaseIdToken(forceRefresh = false): Promise<str
   if (!forceRefresh) {
     try {
       const cachedToken = await fbUser.getIdToken(false);
-      if (isFirebaseIdTokenValid(cachedToken, 60_000)) {
+      const cachedDiag = inspectFirebaseIdTokenClaims(cachedToken, 60_000);
+      const baseValid =
+        cachedDiag.hasToken &&
+        cachedDiag.isJwtFormat &&
+        cachedDiag.issValid &&
+        cachedDiag.audValid &&
+        cachedDiag.subValid &&
+        cachedDiag.expValid;
+
+      if (baseValid && cachedDiag.hasAuthenticatedRoleClaim) {
         if (bridgeToken !== cachedToken) {
           setSupabaseBridgeToken(cachedToken);
         }
         return cachedToken;
+      }
+
+      // If we already hold a fresh bridgeToken for this user WITH role="authenticated", never downgrade
+      if (bridgeToken && decodeJwtSubject(bridgeToken) === fbUser.uid) {
+        const bridgeDiag = inspectFirebaseIdTokenClaims(bridgeToken, 15_000);
+        if (
+          bridgeDiag.issValid &&
+          bridgeDiag.audValid &&
+          bridgeDiag.subValid &&
+          bridgeDiag.expValid &&
+          bridgeDiag.hasAuthenticatedRoleClaim
+        ) {
+          return bridgeToken;
+        }
+      }
+
+      // Cached token lacks role="authenticated": attempt a rate-limited forced refresh once
+      if (baseValid && !cachedDiag.hasAuthenticatedRoleClaim) {
+        const lastAttempt = lastRoleRefreshAttemptByUid.get(fbUser.uid) ?? 0;
+        if (Date.now() - lastAttempt < 15_000) {
+          return cachedToken;
+        }
       }
     } catch {
       // Fall through to forced refresh below
@@ -233,6 +300,7 @@ export async function getFreshFirebaseIdToken(forceRefresh = false): Promise<str
     return inFlightForceRefresh.promise;
   }
 
+  lastRoleRefreshAttemptByUid.set(fbUser.uid, Date.now());
   const refreshPromise = (async (): Promise<string | null> => {
     try {
       const refreshedToken = await fbUser.getIdToken(true);

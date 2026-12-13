@@ -1,13 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowLeft,
+  ArrowRight,
   Ban,
   Bell,
   BellRing,
   Camera,
-  Check,
-  Copy,
+  Coins,
+  Gamepad2,
+  Gem,
   ImagePlus,
   Inbox,
   KeyRound,
@@ -20,6 +22,7 @@ import {
   Settings,
   Shield,
   ShieldCheck,
+  ShoppingBag,
   Smartphone,
   Sparkles,
   Trash2,
@@ -49,6 +52,9 @@ import type {
   UserStatus,
 } from '../types/flick';
 
+const DEFAULT_PROFILE_BANNER =
+  '/src/assets/images/profile_default_banner_1797166912790.jpg';
+
 export type ProfileSubView =
   | 'overview'
   | 'edit'
@@ -57,7 +63,12 @@ export type ProfileSubView =
   | 'requests'
   | 'add_friends'
   | 'find_friends';
-export type SettingsSectionId = 'account' | 'privacy' | 'notifications' | 'appearance' | 'security';
+export type SettingsSectionId =
+  | 'account'
+  | 'privacy'
+  | 'notifications'
+  | 'appearance'
+  | 'security';
 
 interface ProfileViewProps {
   profile: Profile;
@@ -89,7 +100,10 @@ interface ProfileViewProps {
   onDeleteAccount: () => Promise<void>;
   onSearchUsers?: (query: string) => Promise<Profile[]>;
   onSendFriendRequest?: (targetUserId: string) => Promise<void>;
-  onRespondFriendRequest?: (friendshipId: string, action: 'accepted' | 'declined' | 'blocked') => Promise<void>;
+  onRespondFriendRequest?: (
+    friendshipId: string,
+    action: 'accepted' | 'declined' | 'blocked'
+  ) => Promise<void>;
   onCancelFriendRequest?: (friendshipId: string) => Promise<void>;
   onStartDm?: (targetUserId: string) => Promise<void>;
   onOpenFriendProfile?: (profile: Profile) => void;
@@ -104,7 +118,7 @@ const SETTINGS_SECTIONS: Array<{
   {
     id: 'account',
     title: 'Account Settings',
-    subtitle: 'Username, FLICK ID, status, gender and games',
+    subtitle: 'Display name, status, gender and games',
     Icon: UserCog,
   },
   {
@@ -132,6 +146,20 @@ const SETTINGS_SECTIONS: Array<{
     Icon: KeyRound,
   },
 ];
+
+const STATUS_LABEL: Record<UserStatus, string> = {
+  online: 'Online',
+  away: 'Away',
+  dnd: 'Do Not Disturb',
+  offline: 'Offline',
+};
+
+const STATUS_DOT_COLOR: Record<UserStatus, string> = {
+  online: 'bg-emerald-400',
+  away: 'bg-amber-400',
+  dnd: 'bg-[#EF4444]',
+  offline: 'bg-[#71717A]',
+};
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
   profile,
@@ -170,7 +198,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [friendError, setFriendError] = useState<string | null>(null);
 
   const [displayName, setDisplayName] = useState(profile.display_name);
-  const [flickId, setFlickId] = useState(profile.flick_id);
   const [bio, setBio] = useState(profile.bio ?? '');
   const [gender, setGender] = useState<GenderOption>(profile.gender ?? 'prefer_not_to_say');
   const [status, setStatus] = useState<UserStatus>(profile.status);
@@ -193,7 +220,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadingBanner, setUploadingBanner] = useState(false);
   const [bannerLoadFailed, setBannerLoadFailed] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [defaultBannerFailed, setDefaultBannerFailed] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [newPassword, setNewPassword] = useState('');
@@ -201,11 +228,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [deleteConfirm, setDeleteConfirm] = useState('');
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [comingSoonFeature, setComingSoonFeature] = useState<'Coins' | 'Shop' | 'Shards' | null>(null);
+  const [isScrolledDown, setIsScrolledDown] = useState(false);
 
-  // Keep local form states synchronized when profile reloads or updates
+  useEffect(() => {
+    const handleScroll = () => {
+      if (window.scrollY > 15) {
+        setIsScrolledDown(true);
+      } else {
+        setIsScrolledDown(false);
+      }
+    };
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, []);
+
   useEffect(() => {
     setDisplayName(profile.display_name);
-    setFlickId(profile.flick_id);
     setBio(profile.bio ?? '');
     setGender(profile.gender ?? 'prefer_not_to_say');
     setStatus(profile.status);
@@ -243,6 +282,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [logoutConfirmOpen, loggingOut]);
 
+  useEffect(() => {
+    if (!comingSoonFeature) return;
+    const timer = window.setTimeout(() => setComingSoonFeature(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [comingSoonFeature]);
+
   const reduced = motionPrefs.reducedMotion;
   const trimmedBio = (profile.bio ?? '').trim();
 
@@ -263,13 +308,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     (p) => p.id !== profile.id && !connectedPeerIds.has(p.id)
   );
 
-  const copyFlickId = () => {
-    void navigator.clipboard?.writeText(profile.flick_id);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
-  };
-
-  const openFriendsDestination = (nextView: 'friends' | 'requests' | 'add_friends' | 'find_friends') => {
+  const openFriendsDestination = (
+    nextView: 'friends' | 'requests' | 'add_friends' | 'find_friends'
+  ) => {
     setFriendError(null);
     setFriendFeedback(null);
     setFriendSearchQuery('');
@@ -377,7 +418,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         .filter(Boolean);
       await onSaveProfile({
         display_name: displayName.trim(),
-        flick_id: flickId.trim().toUpperCase(),
+        flick_id: profile.flick_id,
         bio: bio.trim(),
         gender,
         status,
@@ -425,25 +466,43 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
-  const renderBannerBackground = () =>
-    !bannerLoadFailed && isSafeMediaUrl(profile.banner_url) ? (
-      <img
-        src={profile.banner_url!}
-        alt="Profile banner"
-        decoding="async"
-        referrerPolicy="no-referrer"
-        onError={() => setBannerLoadFailed(true)}
-        className="w-full h-full object-cover object-center"
-      />
-    ) : (
+  const renderBannerBackground = () => {
+    if (!bannerLoadFailed && isSafeMediaUrl(profile.banner_url)) {
+      return (
+        <img
+          src={profile.banner_url!}
+          alt="Profile banner"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => setBannerLoadFailed(true)}
+          className="w-full h-full object-cover object-center"
+        />
+      );
+    }
+
+    if (!defaultBannerFailed) {
+      return (
+        <img
+          src={DEFAULT_PROFILE_BANNER}
+          alt="Profile banner"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => setDefaultBannerFailed(true)}
+          className="w-full h-full object-cover object-center"
+        />
+      );
+    }
+
+    return (
       <div
         className="w-full h-full"
         style={{
           background:
-            'linear-gradient(180deg, #181818 0%, #0A0A0A 60%, #000000 100%)',
+            'radial-gradient(circle at 80% 20%, rgba(220, 38, 38, 0.25), transparent 55%), linear-gradient(135deg, #18181B 0%, #09090B 65%, #000000 100%)',
         }}
       />
     );
+  };
 
   const renderSettingsDetail = (tab: SettingsSectionId) => {
     if (tab === 'account') {
@@ -453,18 +512,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             e.preventDefault();
             void persistProfile();
           }}
-          className="rounded-[22px] bg-[#111111] border border-[#292929] p-5 sm:p-6 space-y-4"
+          className="rounded-2xl bg-[#111113] border border-[#242429] p-5 sm:p-6 space-y-4"
         >
-          <div className="border-b border-[#292929] pb-3.5">
+          <div className="border-b border-[#242429] pb-3.5">
             <h2 className="font-display text-lg font-bold text-white">Account Settings</h2>
-            <p className="text-xs text-[#777777] mt-0.5">
-              Manage your public identity, unique FLICK ID, and gaming profile.
+            <p className="text-xs text-[#9E9EA8] mt-0.5">
+              Update your display name, presence status, and gaming profile.
             </p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs text-[#B3B3B3] mb-1.5">Username</label>
+              <label className="block text-xs text-[#C4C4CC] mb-1.5">Display Name</label>
               <input
                 type="text"
                 required
@@ -472,29 +531,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 maxLength={32}
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
-                className="w-full min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white focus:outline-none focus:border-white"
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white focus:outline-none focus:border-[#DC2626]"
               />
             </div>
 
             <div>
-              <label className="block text-xs text-[#B3B3B3] mb-1.5">FLICK ID</label>
-              <input
-                type="text"
-                required
-                value={flickId}
-                onChange={(e) => setFlickId(e.target.value.toUpperCase())}
-                className="w-full min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm font-mono-tabular text-white focus:outline-none focus:border-white"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div>
-              <label className="block text-xs text-[#B3B3B3] mb-1.5">Online Status</label>
+              <label className="block text-xs text-[#C4C4CC] mb-1.5">Online Status</label>
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as UserStatus)}
-                className="w-full min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white focus:outline-none focus:border-white"
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white focus:outline-none focus:border-[#DC2626]"
               >
                 <option value="online">Online</option>
                 <option value="away">Away</option>
@@ -502,13 +548,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <option value="offline">Offline</option>
               </select>
             </div>
+          </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs text-[#B3B3B3] mb-1.5">Gender</label>
+              <label className="block text-xs text-[#C4C4CC] mb-1.5">Gender</label>
               <select
                 value={gender}
                 onChange={(e) => setGender(e.target.value as GenderOption)}
-                className="w-full min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white focus:outline-none focus:border-white"
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white focus:outline-none focus:border-[#DC2626]"
               >
                 <option value="male">Male</option>
                 <option value="female">Female</option>
@@ -517,32 +565,32 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs text-[#B3B3B3] mb-1.5">Favorite Games</label>
+              <label className="block text-xs text-[#C4C4CC] mb-1.5">Favorite Games</label>
               <input
                 type="text"
                 value={gamesText}
                 onChange={(e) => setGamesText(e.target.value)}
                 placeholder="Valorant, CS2, Apex"
-                className="w-full min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-white"
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] focus:outline-none focus:border-[#DC2626]"
               />
             </div>
           </div>
 
           <div>
-            <label className="block text-xs text-[#B3B3B3] mb-1.5">Bio</label>
+            <label className="block text-xs text-[#C4C4CC] mb-1.5">Bio</label>
             <textarea
               rows={3}
               maxLength={240}
               value={bio}
               onChange={(e) => setBio(e.target.value)}
-              className="w-full p-3 rounded-xl bg-black border border-[#292929] text-sm text-white focus:outline-none focus:border-white"
+              className="w-full p-3 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white focus:outline-none focus:border-[#DC2626]"
             />
           </div>
 
           <button
             type="submit"
             disabled={saving}
-            className="min-h-[44px] px-5 rounded-xl fc-btn-primary text-sm font-semibold flex items-center gap-2 cursor-pointer"
+            className="min-h-[44px] px-5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-sm font-semibold flex items-center gap-2 cursor-pointer press-scale"
           >
             <Save className="w-4 h-4" />
             {saving ? 'Saving...' : 'Save Account Settings'}
@@ -554,31 +602,31 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     if (tab === 'privacy') {
       return (
         <div className="space-y-4">
-          <div className="rounded-[22px] bg-[#111111] border border-[#292929] p-5 sm:p-6 space-y-4">
-            <div className="border-b border-[#292929] pb-3.5">
+          <div className="rounded-2xl bg-[#111113] border border-[#242429] p-5 sm:p-6 space-y-4">
+            <div className="border-b border-[#242429] pb-3.5">
               <h2 className="font-display text-lg font-bold text-white">Privacy Settings</h2>
-              <p className="text-xs text-[#777777] mt-0.5">
-                Control who can inspect your profile details and online activity.
+              <p className="text-xs text-[#9E9EA8] mt-0.5">
+                Control who can view your profile details and online activity.
               </p>
             </div>
 
             <div>
-              <label className="block text-xs text-[#B3B3B3] mb-1.5">Profile Visibility</label>
+              <label className="block text-xs text-[#C4C4CC] mb-1.5">Profile Visibility</label>
               <select
                 value={privacyProfile}
                 onChange={(e) => setPrivacyProfile(e.target.value as PrivacyVisibility)}
-                className="w-full min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white focus:outline-none focus:border-white"
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white focus:outline-none focus:border-[#DC2626]"
               >
                 <option value="public">Public (Anyone on FLICK CHAT)</option>
                 <option value="friends">Friends Only</option>
-                <option value="private">Private (Hidden bio & games)</option>
+                <option value="private">Private (Hidden bio &amp; games)</option>
               </select>
             </div>
 
             <label className="flex items-center justify-between gap-4 py-2 cursor-pointer">
               <div>
                 <p className="text-sm font-medium text-white">Show Online Presence</p>
-                <p className="text-xs text-[#777777]">
+                <p className="text-xs text-[#9E9EA8]">
                   Allow friends to see when you are online or recently active
                 </p>
               </div>
@@ -586,7 +634,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 type="checkbox"
                 checked={showOnlineStatus}
                 onChange={(e) => setShowOnlineStatus(e.target.checked)}
-                className="w-5 h-5 accent-white"
+                className="w-5 h-5 accent-[#DC2626]"
               />
             </label>
 
@@ -594,32 +642,30 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               type="button"
               disabled={saving}
               onClick={() => void persistProfile()}
-              className="min-h-[44px] px-5 rounded-xl fc-btn-primary text-xs font-semibold cursor-pointer"
+              className="min-h-[44px] px-5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold cursor-pointer press-scale"
             >
               {saving ? 'Saving...' : 'Save Privacy Settings'}
             </button>
           </div>
 
-          <div className="rounded-[22px] bg-[#111111] border border-[#292929] p-5 sm:p-6 space-y-3">
+          <div className="rounded-2xl bg-[#111113] border border-[#242429] p-5 sm:p-6 space-y-3">
             <h2 className="font-display text-base font-bold text-white flex items-center gap-2">
-              <Ban className="w-4 h-4 text-[#FF3333]" />
+              <Ban className="w-4 h-4 text-[#EF4444]" />
               Blocked Users ({blockedFriendships.length})
             </h2>
             {blockedFriendships.length === 0 ? (
-              <p className="text-xs text-[#777777]">You have not blocked any users.</p>
+              <p className="text-xs text-[#9E9EA8]">You have not blocked any users.</p>
             ) : (
               blockedFriendships.map((bf) => (
                 <div
                   key={bf.id}
-                  className="p-3 rounded-xl bg-[#181818] border border-[#292929] flex items-center justify-between"
+                  className="p-3 rounded-xl bg-[#18181C] border border-[#242429] flex items-center justify-between"
                 >
-                  <span className="text-sm text-white">
-                    {bf.peer?.display_name} ({bf.peer?.flick_id})
-                  </span>
+                  <span className="text-sm text-white">{bf.peer?.display_name}</span>
                   <button
                     type="button"
                     onClick={() => void onUnblockUser(bf.id)}
-                    className="min-h-[36px] px-3 rounded-lg bg-black border border-[#292929] hover:border-white text-xs text-white cursor-pointer"
+                    className="min-h-[36px] px-3 rounded-lg bg-[#09090B] border border-[#27272D] hover:border-white text-xs text-white cursor-pointer"
                   >
                     Unblock
                   </button>
@@ -633,16 +679,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
     if (tab === 'notifications') {
       return (
-        <div className="rounded-[22px] bg-[#111111] border border-[#292929] p-5 sm:p-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#292929] pb-4">
+        <div className="rounded-2xl bg-[#111113] border border-[#242429] p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#242429] pb-4">
             <div className="flex items-start gap-3">
               <BellRing className="w-5 h-5 text-white shrink-0 mt-0.5" />
               <div>
                 <h2 className="font-display text-base font-bold text-white">Push Notifications</h2>
-                <p className="text-xs text-[#777777]">
-                  Enable Android FCM or browser push alerts
+                <p className="text-xs text-[#9E9EA8]">
+                  Enable Android or browser push alerts
                 </p>
-                {pushStatus && <p className="text-xs text-[#B3B3B3] mt-1">{pushStatus}</p>}
+                {pushStatus && <p className="text-xs text-[#C4C4CC] mt-1">{pushStatus}</p>}
               </div>
             </div>
             <button
@@ -655,7 +701,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     : 'Permission denied or unsupported.'
                 );
               }}
-              className="min-h-[40px] px-4 rounded-xl fc-btn-primary text-xs font-semibold cursor-pointer"
+              className="min-h-[40px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold cursor-pointer"
             >
               Enable Push
             </button>
@@ -679,7 +725,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   const next = { ...notifPrefs, [item.key]: e.target.checked };
                   setNotifPrefs(next);
                 }}
-                className="w-5 h-5 accent-white"
+                className="w-5 h-5 accent-[#DC2626]"
               />
             </label>
           ))}
@@ -688,7 +734,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             type="button"
             disabled={saving}
             onClick={() => void persistProfile()}
-            className="min-h-[44px] px-5 rounded-xl fc-btn-primary text-xs font-semibold cursor-pointer"
+            className="min-h-[44px] px-5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold cursor-pointer"
           >
             {saving ? 'Saving...' : 'Save Notification Preferences'}
           </button>
@@ -698,13 +744,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
     if (tab === 'appearance') {
       return (
-        <div className="rounded-[22px] bg-[#111111] border border-[#292929] p-5 sm:p-6 space-y-4">
-          <div className="border-b border-[#292929] pb-3.5">
+        <div className="rounded-2xl bg-[#111113] border border-[#242429] p-5 sm:p-6 space-y-4">
+          <div className="border-b border-[#242429] pb-3.5">
             <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-white" />
               Appearance &amp; Motion Settings
             </h2>
-            <p className="text-xs text-[#777777] mt-0.5">
+            <p className="text-xs text-[#9E9EA8] mt-0.5">
               Tune visual effects and battery optimization.
             </p>
           </div>
@@ -712,7 +758,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <label className="flex items-center justify-between gap-4 py-2 cursor-pointer">
             <div>
               <p className="text-sm font-medium text-white">Reduced Motion Mode</p>
-              <p className="text-xs text-[#777777]">
+              <p className="text-xs text-[#9E9EA8]">
                 Simplifies page transitions and pauses border sweeps for battery savings
               </p>
             </div>
@@ -722,15 +768,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               onChange={(e) =>
                 onUpdateMotionPrefs({ ...motionPrefs, reducedMotion: e.target.checked })
               }
-              className="w-5 h-5 accent-white"
+              className="w-5 h-5 accent-[#DC2626]"
             />
           </label>
 
-          <label className="flex items-center justify-between gap-4 py-2 border-t border-[#292929] cursor-pointer">
+          <label className="flex items-center justify-between gap-4 py-2 border-t border-[#242429] cursor-pointer">
             <div>
               <p className="text-sm font-medium text-white">High-Contrast Active Borders</p>
-              <p className="text-xs text-[#777777]">
-                Subtle monochrome border highlight on active focus cards
+              <p className="text-xs text-[#9E9EA8]">
+                Subtle border highlight on active focus cards
               </p>
             </div>
             <input
@@ -739,7 +785,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               onChange={(e) =>
                 onUpdateMotionPrefs({ ...motionPrefs, redGlowBorders: e.target.checked })
               }
-              className="w-5 h-5 accent-white"
+              className="w-5 h-5 accent-[#DC2626]"
             />
           </label>
         </div>
@@ -761,7 +807,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               setError(extractApiErrorMessage(err, 'Password update failed.'));
             }
           }}
-          className="rounded-[22px] bg-[#111111] border border-[#292929] p-5 sm:p-6 space-y-3"
+          className="rounded-2xl bg-[#111113] border border-[#242429] p-5 sm:p-6 space-y-3"
         >
           <h2 className="font-display text-base font-bold text-white flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-white" />
@@ -774,24 +820,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               placeholder="New password (8+ chars, letter & number)"
-              className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-white"
+              className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] focus:outline-none focus:border-[#DC2626]"
             />
             <button
               type="submit"
               disabled={newPassword.length < 8}
-              className="min-h-[44px] px-5 rounded-xl fc-btn-primary text-xs font-semibold disabled:opacity-45 cursor-pointer"
+              className="min-h-[44px] px-5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold disabled:opacity-45 cursor-pointer"
             >
               Change Password
             </button>
           </div>
         </form>
 
-        <div className="rounded-[22px] bg-[#111111] border border-[#FF3333]/40 p-5 sm:p-6 space-y-3">
-          <h2 className="font-display text-base font-bold text-[#FF3333] flex items-center gap-2">
+        <div className="rounded-2xl bg-[#111113] border border-[#EF4444]/40 p-5 sm:p-6 space-y-3">
+          <h2 className="font-display text-base font-bold text-[#EF4444] flex items-center gap-2">
             <Trash2 className="w-4 h-4" />
             Delete Account
           </h2>
-          <p className="text-xs text-[#B3B3B3]">
+          <p className="text-xs text-[#C4C4CC]">
             Permanently deletes your account, profile, friendships, and messages. Type{' '}
             <code className="font-mono-tabular text-white">DELETE</code> to confirm.
           </p>
@@ -801,27 +847,27 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               value={deleteConfirm}
               onChange={(e) => setDeleteConfirm(e.target.value)}
               placeholder="Type DELETE"
-              className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-[#FF3333]"
+              className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] focus:outline-none focus:border-[#EF4444]"
             />
             <button
               type="button"
               disabled={deleteConfirm !== 'DELETE'}
               onClick={() => void onDeleteAccount()}
-              className="min-h-[44px] px-5 rounded-xl bg-[#FF3333] hover:bg-[#DC2626] text-white text-xs font-bold disabled:opacity-35 cursor-pointer"
+              className="min-h-[44px] px-5 rounded-xl bg-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-bold disabled:opacity-35 cursor-pointer"
             >
               Permanently Delete
             </button>
           </div>
         </div>
 
-        <div className="rounded-[22px] bg-[#111111] border border-[#292929] p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[#B3B3B3]">
+        <div className="rounded-2xl bg-[#111113] border border-[#242429] p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[#C4C4CC]">
           <span className="flex items-center gap-1.5">
             <ShieldCheck className="w-4 h-4 text-white" />
-            Firebase Auth &amp; Supabase RLS Active
+            Account protection active
           </span>
           <span className="flex items-center gap-1.5">
             <Smartphone className="w-4 h-4 text-white" />
-            {isNativeAndroid() ? 'Capacitor Android Runtime' : 'Responsive Web Runtime'}
+            {isNativeAndroid() ? 'Android App' : 'Responsive Web'}
           </span>
         </div>
       </div>
@@ -840,7 +886,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     return (
       <div
         key={player.id}
-        className="p-3.5 rounded-[20px] bg-[#111111] border border-[#292929] flex items-center justify-between gap-3"
+        className="p-3.5 rounded-2xl bg-[#111113] border border-[#242429] flex items-center justify-between gap-3"
       >
         <button
           type="button"
@@ -850,13 +896,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <Avatar
             src={player.avatar_url}
             name={player.display_name}
+            shape="circle"
             status={player.status}
             showStatus
           />
           <div className="min-w-0">
             <p className="text-sm font-semibold text-white truncate">{player.display_name}</p>
-            <p className="text-xs font-mono-tabular text-[#B3B3B3] truncate">
-              @{player.flick_id}
+            <p className="text-xs text-[#9E9EA8] truncate">
+              {player.username ? `@${player.username}` : STATUS_LABEL[player.status]}
             </p>
           </div>
         </button>
@@ -867,7 +914,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               type="button"
               disabled={friendBusyId === player.id}
               onClick={() => void onStartDm?.(player.id)}
-              className="min-h-[38px] px-3.5 rounded-xl bg-[#181818] hover:bg-[#222222] border border-[#292929] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer press-scale"
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#18181C] hover:bg-[#222229] border border-[#2C2C35] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer press-scale"
             >
               <MessageSquare className="w-3.5 h-3.5 text-white" />
               <span>Message</span>
@@ -878,7 +925,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               type="button"
               disabled={friendBusyId === existing.id}
               onClick={() => void handleRequestAction(existing.id, 'accepted')}
-              className="min-h-[38px] px-3.5 rounded-xl fc-btn-primary text-xs font-semibold cursor-pointer"
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold cursor-pointer"
             >
               Accept
             </button>
@@ -888,18 +935,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               type="button"
               disabled={friendBusyId === existing.id}
               onClick={() => void handleRequestAction(existing.id, 'cancel')}
-              className="min-h-[38px] px-3 rounded-xl bg-[#181818] border border-[#292929] hover:border-white/50 text-xs text-[#B3B3B3] hover:text-white cursor-pointer"
+              className="min-h-[40px] px-3 rounded-xl bg-[#18181C] border border-[#2C2C35] hover:border-white/40 text-xs text-[#B3B3B3] hover:text-white cursor-pointer"
             >
               Pending
             </button>
           )}
-          {isBlocked && <span className="text-xs text-[#777777] px-2">Blocked</span>}
+          {isBlocked && <span className="text-xs text-[#71717A] px-2">Blocked</span>}
           {!existing && (
             <button
               type="button"
               disabled={friendBusyId === player.id || !onSendFriendRequest}
               onClick={() => void handleSendFriendInvite(player)}
-              className="min-h-[38px] px-3.5 rounded-xl fc-btn-primary text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               {friendBusyId === player.id ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -915,10 +962,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   return (
-    <div className="h-full smooth-scroll-y bg-black pb-28 lg:pb-10 relative">
+    <div className="h-full smooth-scroll-y bg-[#060607] pb-28 lg:pb-10 relative">
       <AnimatePresence mode="wait">
         {/* ================================================================
-            VIEW 1: MINIMAL PREMIUM PROFILE OVERVIEW + FRIENDS NAVIGATION BOX
+            VIEW 1: REBUILT DISCORD-INSPIRED PROFILE OVERVIEW
             ================================================================ */}
         {view === 'overview' && (
           <motion.div
@@ -929,144 +976,297 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
             className="w-full"
           >
-            {/* Top Profile Banner */}
-            <div className="relative w-full h-40 sm:h-48 bg-[#0A0A0A] overflow-hidden">
-              {renderBannerBackground()}
-              <div className="absolute inset-0 bg-gradient-to-t from-black via-black/30 to-black/50" />
-
-              {/* Subtle Top-Right Settings Gear Icon */}
-              <div className="absolute top-3.5 right-3.5 sm:top-5 sm:right-6 z-20">
-                <button
-                  type="button"
-                  onClick={() =>
-                    openSettings(
-                      typeof window !== 'undefined' && window.innerWidth < 1024 ? null : 'account'
-                    )
-                  }
-                  aria-label="Settings"
-                  title="Settings"
-                  className="min-w-[44px] min-h-[44px] rounded-full bg-black/75 backdrop-blur-md border border-white/20 hover:border-white text-white flex items-center justify-center cursor-pointer press-scale"
-                >
-                  <Settings className="w-[18px] h-[18px]" />
-                </button>
-              </div>
-            </div>
-
-            {/* Centered Profile Header: Avatar + FLICK CHAT Logo + Display Name + Username + Edit Profile */}
-            <div className="max-w-xl mx-auto px-4 sm:px-6 pb-8">
-              <div className="flex flex-col items-center text-center -mt-[56px] sm:-mt-[64px] relative z-10">
-                <div className="rounded-full p-1 bg-black ring-2 ring-white/80">
-                  <Avatar
-                    src={profile.avatar_url}
-                    name={profile.display_name}
-                    size="2xl"
-                    shape="circle"
-                  />
-                </div>
-
-                {/* Centered FLICK CHAT Logo in Profile Header */}
-                <div className="mt-4 flex justify-center">
-                  <BrandLogo size="sm" />
-                </div>
-
-                {/* Centered Display Name */}
-                <h1 className="mt-3 font-display text-2xl sm:text-3xl font-bold tracking-tight text-white max-w-md break-words">
-                  {profile.display_name}
-                </h1>
-
-                {/* Username below Display Name */}
-                <button
-                  type="button"
-                  onClick={copyFlickId}
-                  aria-label="Copy username handle"
-                  className="mt-1 inline-flex items-center justify-center gap-1.5 font-mono-tabular text-sm font-medium text-[#B3B3B3] hover:text-white transition-colors cursor-pointer py-1 px-2.5 rounded-lg"
-                >
-                  <span>@{profile.flick_id}</span>
-                  {copied ? (
-                    <Check className="w-3.5 h-3.5 text-white" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5 opacity-70" />
-                  )}
-                </button>
-
-                {/* Clean Edit Profile Button */}
-                <button
-                  type="button"
-                  onClick={() => openEditProfile('overview')}
-                  aria-label="Edit Profile"
-                  className="mt-4 min-h-[44px] px-5 rounded-2xl bg-[#111111] hover:bg-[#181818] border border-[#292929] hover:border-white/50 text-sm font-semibold text-white inline-flex items-center justify-center gap-2 cursor-pointer press-scale transition-colors"
-                >
-                  <Pencil className="w-4 h-4 text-white" />
-                  <span>Edit Profile</span>
-                </button>
-
-                {/* Conditional Bio — Completely Hidden When Empty */}
-                {trimmedBio.length > 0 && (
-                  <div className="mt-4 w-full rounded-[20px] bg-[#111111] border border-[#292929] px-5 py-3.5 text-center">
-                    <p className="text-sm text-[#B3B3B3] leading-relaxed whitespace-pre-wrap break-words">
-                      {trimmedBio}
-                    </p>
-                  </div>
-                )}
-              </div>
-
-              {/* PROFILE NAVIGATION BOX: Friends | Friend Requests | Add Friends | Find Friends */}
+            <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6 pb-8 space-y-5">
+              {/* Profile Header: Wide Banner + Overlapping Circular Avatar + Centered FLICK CHAT Logo + Name + Smaller Username */}
               <section
-                aria-label="Friends Navigation"
-                className="mt-6 rounded-[26px] bg-[#0A0A0A] border border-[#292929] p-2.5 space-y-2"
+                aria-label="Profile header"
+                className="rounded-3xl bg-[#111113] border border-[#242429] overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.65)]"
               >
-                <NavBoxCard
-                  icon={<Users className="w-5 h-5" />}
-                  title="Friends"
-                  subtitle={
-                    acceptedCount === 1 ? '1 connected friend' : `${acceptedCount} connected friends`
-                  }
-                  onClick={() => openFriendsDestination('friends')}
-                />
+                <div className="relative w-full h-44 sm:h-56 lg:h-64 bg-[#0A0A0C] overflow-hidden">
+                  {renderBannerBackground()}
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#111113] via-black/30 to-transparent" />
 
-                <NavBoxCard
-                  icon={<Inbox className="w-5 h-5" />}
-                  title="Friend Requests"
-                  subtitle={
-                    totalRequestsCount === 0
-                      ? 'No pending incoming or outgoing requests'
-                      : `${incomingRequests.length} incoming · ${outgoingRequests.length} outgoing`
-                  }
-                  rightSlot={
-                    incomingRequests.length > 0 ? (
-                      <span className="min-w-[24px] h-6 px-2 rounded-full bg-white text-black font-mono-tabular text-[11px] font-bold flex items-center justify-center">
-                        {incomingRequests.length}
-                      </span>
-                    ) : undefined
-                  }
-                  onClick={() => openFriendsDestination('requests')}
-                />
+                  <button
+                    type="button"
+                    onClick={() => openEditProfile('overview')}
+                    aria-label="Edit banner and avatar"
+                    className="absolute top-3.5 right-3.5 min-h-[40px] px-3.5 rounded-xl bg-black/75 backdrop-blur-md border border-white/20 hover:border-white text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Edit</span>
+                  </button>
+                </div>
 
-                <NavBoxCard
-                  icon={<UserPlus className="w-5 h-5" />}
-                  title="Add Friends"
-                  subtitle="Send friend requests by username or FLICK ID"
-                  onClick={() => openFriendsDestination('add_friends')}
-                />
+                <div className="px-5 sm:px-8 pb-6 flex flex-col items-center text-center">
+                  {/* Circular Avatar Overlapping Bottom of Banner */}
+                  <div className="-mt-14 sm:-mt-16 relative z-10 inline-flex">
+                    <div className="rounded-full p-1.5 bg-[#111113] shadow-2xl">
+                      <Avatar
+                        src={profile.avatar_url}
+                        name={profile.display_name}
+                        size="2xl"
+                        shape="circle"
+                        status={profile.status}
+                        showStatus
+                      />
+                    </div>
+                  </div>
 
-                <NavBoxCard
-                  icon={<Search className="w-5 h-5" />}
-                  title="Find Friends"
-                  subtitle="Search players across FLICK CHAT by username"
-                  onClick={() => openFriendsDestination('find_friends')}
-                />
+                  {/* Prominent Display Name Directly Below Logo */}
+                  <h1 className="mt-2.5 font-display text-2xl sm:text-3xl font-bold tracking-tight text-white break-words max-w-full">
+                    {profile.display_name}
+                  </h1>
+
+                  {/* Smaller Subtle Username Directly Underneath Name */}
+                  {profile.username && (
+                    <p className="mt-0.5 text-xs sm:text-[13px] font-mono-tabular text-[#9E9EA8] tracking-tight">
+                      @{profile.username}
+                    </p>
+                  )}
+
+                  {/* Clean Unboxed Status & Joined Date Metadata (No FLICK-ID, No Pills) */}
+                  <div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-xs text-[#9E9EA8]">
+                    <span className="inline-flex items-center gap-1.5 text-[#E4E4E7] font-medium">
+                      <span
+                        aria-hidden="true"
+                        className={`w-2 h-2 rounded-full ${STATUS_DOT_COLOR[profile.status]}`}
+                      />
+                      <span>{STATUS_LABEL[profile.status]}</span>
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Joined{' '}
+                      {new Date(profile.created_at || Date.now()).toLocaleDateString(undefined, {
+                        month: 'short',
+                        year: 'numeric',
+                      })}
+                    </span>
+                  </div>
+                </div>
               </section>
 
+              {/* Main Content Grid: Compact Bio (+ Favorite Games) | Friends + Navigation */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                {/* Left Column: Compact Bio & Favorite Games */}
+                <div className="lg:col-span-5 space-y-4">
+                  <section
+                    aria-label="Bio"
+                    className="rounded-2xl bg-[#111113] border border-[#242429] p-4 sm:p-5 space-y-1.5"
+                  >
+                    <h2 className="font-display text-sm font-bold text-white tracking-tight">
+                      Bio
+                    </h2>
+                    {trimmedBio.length > 0 ? (
+                      <p className="text-sm text-[#E4E4E7] leading-relaxed whitespace-pre-wrap break-words">
+                        {trimmedBio}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-[#71717A]">No bio added</p>
+                    )}
+                  </section>
+
+                  {profile.favorite_games && profile.favorite_games.length > 0 && (
+                    <section
+                      aria-label="Favorite Games"
+                      className="rounded-2xl bg-[#111113] border border-[#242429] p-4 sm:p-5 space-y-2"
+                    >
+                      <h2 className="font-display text-sm font-bold text-white tracking-tight flex items-center gap-2">
+                        <Gamepad2 className="w-4 h-4 text-[#EF4444]" />
+                        <span>Favorite Games</span>
+                      </h2>
+                      <p className="text-sm text-[#D4D4D8] leading-relaxed">
+                        {profile.favorite_games.join(' · ')}
+                      </p>
+                    </section>
+                  )}
+                </div>
+
+                {/* Right Column: Dedicated Friends Section + Friend Navigation Boxes */}
+                <div className="lg:col-span-7 space-y-3">
+                  {/* Dedicated Friends Section (Circular Avatars + Right Arrow -> Opens Friends Page) */}
+                  <button
+                    type="button"
+                    aria-label="Friends section"
+                    onClick={() => openFriendsDestination('friends')}
+                    className="group w-full text-left rounded-2xl bg-[#111113] hover:bg-[#16161A] border border-[#242429] hover:border-[#DC2626]/60 p-4 sm:p-5 transition-colors duration-150 cursor-pointer press-scale"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-9 h-9 rounded-xl bg-[#DC2626]/15 border border-[#DC2626]/35 text-white flex items-center justify-center shrink-0">
+                          <Users className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <h2 className="font-display text-base font-bold text-white leading-tight">
+                            Friends
+                          </h2>
+                          <p className="text-xs text-[#9E9EA8] font-mono-tabular">
+                            {acceptedCount === 1
+                              ? '1 friend connected'
+                              : `${acceptedCount} friends connected`}
+                          </p>
+                        </div>
+                      </div>
+
+                      <span
+                        aria-hidden="true"
+                        className="w-9 h-9 rounded-xl bg-[#18181C] border border-[#292930] group-hover:border-[#DC2626]/70 text-[#B3B3B3] group-hover:text-white flex items-center justify-center transition-colors shrink-0"
+                      >
+                        <ArrowRight className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5" />
+                      </span>
+                    </div>
+
+                    <div className="mt-3.5 pt-3.5 border-t border-[#1F1F25]">
+                      {acceptedFriends.length > 0 ? (
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center -space-x-2 overflow-hidden">
+                            {acceptedFriends.slice(0, 7).map((f) => {
+                              const friend = f.peer!;
+                              return (
+                                <div
+                                  key={f.id}
+                                  className="rounded-full ring-2 ring-[#111113] shrink-0"
+                                  title={friend.display_name}
+                                >
+                                  <Avatar
+                                    src={friend.avatar_url}
+                                    name={friend.display_name}
+                                    size="sm"
+                                    shape="circle"
+                                    status={friend.status}
+                                    showStatus
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <span className="text-xs text-[#B3B3B3] truncate">
+                            {acceptedFriends.length === 1
+                              ? acceptedFriends[0].peer!.display_name
+                              : `${acceptedFriends[0].peer!.display_name} + ${acceptedFriends.length - 1} more`}
+                          </span>
+                        </div>
+                      ) : (
+                        <p className="text-xs text-[#71717A]">
+                          No friends yet — tap to view or add friends
+                        </p>
+                      )}
+                    </div>
+                  </button>
+
+                  {/* Rounded Navigation Boxes */}
+                  <div aria-label="Friends and Navigation" className="space-y-3">
+                    <NavBoxCard
+                      icon={<UserPlus className="w-5 h-5" />}
+                      title="Add Friends"
+                      subtitle="Connect with teammates by username"
+                      onClick={() => openFriendsDestination('add_friends')}
+                    />
+                  </div>
+                </div>
+              </div>
+
               {feedback && (
-                <div className="mt-5 p-3.5 rounded-2xl bg-[#181818] border border-white/25 text-xs text-white text-center">
+                <div className="p-3.5 rounded-2xl bg-[#18181C] border border-white/20 text-xs text-white text-center">
                   {feedback}
                 </div>
               )}
               {error && (
-                <div className="mt-5 p-3.5 rounded-2xl bg-[#FF3333]/10 border border-[#FF3333]/50 text-xs text-[#FF3333] text-center">
+                <div className="p-3.5 rounded-2xl bg-[#EF4444]/10 border border-[#EF4444]/50 text-xs text-[#EF4444] text-center">
                   {error}
                 </div>
               )}
+            </div>
+
+            {/* Compact Discord-Inspired Floating Navigation Bar (Coins, Shop, Shards, Settings) */}
+            <div className={`fixed bottom-[calc(4.85rem+env(safe-area-inset-bottom))] lg:bottom-6 left-0 right-0 z-30 max-w-md mx-auto px-4 pointer-events-none transition-all duration-300 ${
+              isScrolledDown ? 'opacity-0 translate-y-6 pointer-events-none' : 'opacity-100 translate-y-0'
+            }`}>
+              <AnimatePresence>
+                {comingSoonFeature && (
+                  <motion.div
+                    key={comingSoonFeature}
+                    role="status"
+                    initial={reduced ? false : { opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={reduced ? undefined : { opacity: 0, y: 4 }}
+                    transition={{ duration: reduced ? 0 : 0.16, ease: [0.16, 1, 0.3, 1] }}
+                    className="pointer-events-auto mb-2 px-3.5 py-2 rounded-xl bg-[#141418]/95 backdrop-blur-xl border border-[#DC2626]/50 text-xs text-white flex items-center justify-between gap-2 shadow-xl"
+                  >
+                    <span className="font-medium">
+                      {comingSoonFeature} — Coming Soon
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setComingSoonFeature(null)}
+                      aria-label="Close Coming Soon notice"
+                      className="text-[#9E9EA8] hover:text-white cursor-pointer p-0.5"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              <nav
+                aria-label="Profile floating navigation"
+                className="pointer-events-auto rounded-2xl bg-[#111113]/95 backdrop-blur-xl border border-[#292932] shadow-[0_16px_40px_rgba(0,0,0,0.8)] p-1.5"
+              >
+                <div className="grid grid-cols-4 gap-1 items-center">
+                  <button
+                    type="button"
+                    onClick={() => setComingSoonFeature('Coins')}
+                    className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors duration-150 press-scale cursor-pointer ${
+                      comingSoonFeature === 'Coins'
+                        ? 'bg-[#DC2626]/15 border border-[#DC2626]/50 text-white'
+                        : 'text-[#B3B3B3] hover:text-white hover:bg-[#1A1A20]'
+                    }`}
+                  >
+                    <Coins className="w-[18px] h-[18px] text-amber-400" />
+                    <span>Coins</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setComingSoonFeature('Shop')}
+                    className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors duration-150 press-scale cursor-pointer ${
+                      comingSoonFeature === 'Shop'
+                        ? 'bg-[#DC2626]/15 border border-[#DC2626]/50 text-white'
+                        : 'text-[#B3B3B3] hover:text-white hover:bg-[#1A1A20]'
+                    }`}
+                  >
+                    <ShoppingBag className="w-[18px] h-[18px] text-white" />
+                    <span>Shop</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setComingSoonFeature('Shards')}
+                    className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors duration-150 press-scale cursor-pointer ${
+                      comingSoonFeature === 'Shards'
+                        ? 'bg-[#DC2626]/15 border border-[#DC2626]/50 text-white'
+                        : 'text-[#B3B3B3] hover:text-white hover:bg-[#1A1A20]'
+                    }`}
+                  >
+                    <Gem className="w-[18px] h-[18px] text-[#EF4444]" />
+                    <span>Shards</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openSettings(
+                        typeof window !== 'undefined' && window.innerWidth < 1024
+                          ? null
+                          : 'account'
+                      )
+                    }
+                    className="min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 px-1.5 text-[11px] font-medium text-[#B3B3B3] hover:text-white hover:bg-[#1A1A20] whitespace-nowrap transition-colors duration-150 press-scale cursor-pointer"
+                  >
+                    <Settings className="w-[18px] h-[18px]" />
+                    <span>Settings</span>
+                  </button>
+                </div>
+              </nav>
             </div>
           </motion.div>
         )}
@@ -1081,13 +1281,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             animate={{ opacity: 1, x: 0 }}
             exit={reduced ? undefined : { opacity: 0, x: -18 }}
             transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="max-w-xl mx-auto px-4 sm:px-6 py-5 space-y-5"
+            className="max-w-2xl mx-auto px-4 sm:px-6 py-5 space-y-5"
           >
             <div className="flex items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() => setView('overview')}
-                className="min-h-[44px] px-3.5 rounded-xl bg-[#111111] border border-[#292929] hover:border-white/50 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale"
+                className="min-h-[44px] px-3.5 rounded-xl bg-[#111113] border border-[#242429] hover:border-white/40 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale"
               >
                 <ArrowLeft className="w-4 h-4 text-white" />
                 <span>Profile</span>
@@ -1101,26 +1301,26 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
 
             {friendError && (
-              <div className="p-3.5 rounded-2xl bg-[#FF3333]/10 border border-[#FF3333]/50 text-xs text-[#FF3333]">
+              <div className="p-3.5 rounded-2xl bg-[#EF4444]/10 border border-[#EF4444]/50 text-xs text-[#EF4444]">
                 {friendError}
               </div>
             )}
 
             {acceptedFriends.length === 0 ? (
-              <div className="rounded-[24px] bg-[#111111] border border-[#292929] p-7 text-center space-y-4">
-                <div className="w-12 h-12 rounded-2xl bg-[#181818] border border-[#292929] text-white flex items-center justify-center mx-auto">
+              <div className="rounded-2xl bg-[#111113] border border-[#242429] p-8 text-center space-y-4">
+                <div className="w-12 h-12 rounded-2xl bg-[#18181C] border border-[#2A2A32] text-white flex items-center justify-center mx-auto">
                   <Users className="w-6 h-6" />
                 </div>
                 <div>
                   <p className="font-display text-base font-bold text-white">No friends yet</p>
-                  <p className="text-xs text-[#777777] mt-1">
-                    Add teammates by username or FLICK ID to start chatting.
+                  <p className="text-xs text-[#9E9EA8] mt-1">
+                    Find players by username or display name to start chatting.
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => openFriendsDestination('add_friends')}
-                  className="min-h-[42px] px-5 rounded-xl fc-btn-primary text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
+                  className="min-h-[44px] px-5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer press-scale"
                 >
                   <UserPlus className="w-4 h-4" />
                   <span>Add Friends</span>
@@ -1133,7 +1333,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   return (
                     <div
                       key={f.id}
-                      className="p-3.5 rounded-[20px] bg-[#111111] border border-[#292929] flex items-center justify-between gap-3"
+                      className="p-3.5 rounded-2xl bg-[#111113] border border-[#242429] flex items-center justify-between gap-3"
                     >
                       <button
                         type="button"
@@ -1143,6 +1343,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         <Avatar
                           src={friend.avatar_url}
                           name={friend.display_name}
+                          shape="circle"
                           status={friend.status}
                           showStatus
                         />
@@ -1150,8 +1351,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           <p className="text-sm font-semibold text-white truncate">
                             {friend.display_name}
                           </p>
-                          <p className="text-xs font-mono-tabular text-[#B3B3B3] truncate">
-                            @{friend.flick_id}
+                          <p className="text-xs text-[#9E9EA8] truncate">
+                            {friend.username ? `@${friend.username}` : STATUS_LABEL[friend.status]}
                           </p>
                         </div>
                       </button>
@@ -1159,7 +1360,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       <button
                         type="button"
                         onClick={() => void onStartDm?.(friend.id)}
-                        className="min-h-[40px] px-3.5 rounded-xl bg-[#181818] hover:bg-[#222222] border border-[#292929] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer press-scale shrink-0"
+                        className="min-h-[40px] px-3.5 rounded-xl bg-[#18181C] hover:bg-[#222229] border border-[#2C2C35] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer press-scale shrink-0"
                       >
                         <MessageSquare className="w-3.5 h-3.5 text-white" />
                         <span>Message</span>
@@ -1173,7 +1374,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         )}
 
         {/* ================================================================
-            SUB-VIEW: FRIEND REQUESTS (Incoming & Outgoing)
+            SUB-VIEW: FRIEND REQUESTS
             ================================================================ */}
         {view === 'requests' && (
           <motion.div
@@ -1182,13 +1383,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             animate={{ opacity: 1, x: 0 }}
             exit={reduced ? undefined : { opacity: 0, x: -18 }}
             transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="max-w-xl mx-auto px-4 sm:px-6 py-5 space-y-5"
+            className="max-w-2xl mx-auto px-4 sm:px-6 py-5 space-y-5"
           >
             <div className="flex items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() => setView('overview')}
-                className="min-h-[44px] px-3.5 rounded-xl bg-[#111111] border border-[#292929] hover:border-white/50 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale"
+                className="min-h-[44px] px-3.5 rounded-xl bg-[#111113] border border-[#242429] hover:border-white/40 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale"
               >
                 <ArrowLeft className="w-4 h-4 text-white" />
                 <span>Profile</span>
@@ -1200,40 +1401,46 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
 
             {friendFeedback && (
-              <div className="p-3.5 rounded-2xl bg-[#181818] border border-white/25 text-xs text-white">
+              <div className="p-3.5 rounded-2xl bg-[#18181C] border border-white/20 text-xs text-white">
                 {friendFeedback}
               </div>
             )}
             {friendError && (
-              <div className="p-3.5 rounded-2xl bg-[#FF3333]/10 border border-[#FF3333]/50 text-xs text-[#FF3333]">
+              <div className="p-3.5 rounded-2xl bg-[#EF4444]/10 border border-[#EF4444]/50 text-xs text-[#EF4444]">
                 {friendError}
               </div>
             )}
 
             <div className="space-y-4">
               <div className="space-y-2.5">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#777777]">
+                <h2 className="text-xs font-semibold text-[#9E9EA8]">
                   Incoming ({incomingRequests.length})
                 </h2>
                 {incomingRequests.length === 0 ? (
-                  <p className="text-xs text-[#777777] p-4 rounded-2xl bg-[#111111] border border-[#292929]">
+                  <p className="text-xs text-[#71717A] p-4 rounded-2xl bg-[#111113] border border-[#242429]">
                     No incoming friend requests.
                   </p>
                 ) : (
                   incomingRequests.map((req) => (
                     <div
                       key={req.id}
-                      className="p-3.5 rounded-[20px] bg-[#111111] border border-[#292929] flex items-center justify-between gap-3"
+                      className="p-3.5 rounded-2xl bg-[#111113] border border-[#242429] flex items-center justify-between gap-3"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <Avatar src={req.peer?.avatar_url} name={req.peer?.display_name || 'Player'} />
+                        <Avatar
+                          src={req.peer?.avatar_url}
+                          name={req.peer?.display_name || 'Player'}
+                          shape="circle"
+                        />
                         <div className="min-w-0">
                           <p className="text-sm font-semibold text-white truncate">
                             {req.peer?.display_name}
                           </p>
-                          <p className="text-xs font-mono-tabular text-[#B3B3B3] truncate">
-                            @{req.peer?.flick_id}
-                          </p>
+                          {req.peer?.username && (
+                            <p className="text-xs font-mono-tabular text-[#9E9EA8] truncate">
+                              @{req.peer.username}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
@@ -1241,7 +1448,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           type="button"
                           disabled={friendBusyId === req.id}
                           onClick={() => void handleRequestAction(req.id, 'accepted')}
-                          className="min-h-[38px] px-3.5 rounded-xl fc-btn-primary text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                          className="min-h-[40px] px-3.5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold flex items-center gap-1 cursor-pointer"
                         >
                           <UserCheck className="w-3.5 h-3.5" />
                           <span>Accept</span>
@@ -1251,7 +1458,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           disabled={friendBusyId === req.id}
                           onClick={() => void handleRequestAction(req.id, 'declined')}
                           aria-label="Decline request"
-                          className="min-h-[38px] min-w-[38px] rounded-xl bg-[#181818] border border-[#292929] hover:border-white/50 text-[#B3B3B3] hover:text-white flex items-center justify-center cursor-pointer"
+                          className="min-h-[40px] min-w-[40px] rounded-xl bg-[#18181C] border border-[#2C2C35] hover:border-white/40 text-[#B3B3B3] hover:text-white flex items-center justify-center cursor-pointer"
                         >
                           <X className="w-4 h-4" />
                         </button>
@@ -1262,35 +1469,41 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </div>
 
               <div className="space-y-2.5">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#777777]">
+                <h2 className="text-xs font-semibold text-[#9E9EA8]">
                   Outgoing ({outgoingRequests.length})
                 </h2>
                 {outgoingRequests.length === 0 ? (
-                  <p className="text-xs text-[#777777] p-4 rounded-2xl bg-[#111111] border border-[#292929]">
+                  <p className="text-xs text-[#71717A] p-4 rounded-2xl bg-[#111113] border border-[#242429]">
                     No pending outgoing friend requests.
                   </p>
                 ) : (
                   outgoingRequests.map((req) => (
                     <div
                       key={req.id}
-                      className="p-3.5 rounded-[20px] bg-[#111111] border border-[#292929] flex items-center justify-between gap-3"
+                      className="p-3.5 rounded-2xl bg-[#111113] border border-[#242429] flex items-center justify-between gap-3"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <Avatar src={req.peer?.avatar_url} name={req.peer?.display_name || 'Player'} />
+                        <Avatar
+                          src={req.peer?.avatar_url}
+                          name={req.peer?.display_name || 'Player'}
+                          shape="circle"
+                        />
                         <div className="min-w-0">
                           <p className="text-sm font-semibold text-white truncate">
                             {req.peer?.display_name}
                           </p>
-                          <p className="text-xs font-mono-tabular text-[#B3B3B3] truncate">
-                            @{req.peer?.flick_id}
-                          </p>
+                          {req.peer?.username && (
+                            <p className="text-xs font-mono-tabular text-[#9E9EA8] truncate">
+                              @{req.peer.username}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <button
                         type="button"
                         disabled={friendBusyId === req.id}
                         onClick={() => void handleRequestAction(req.id, 'cancel')}
-                        className="min-h-[38px] px-3.5 rounded-xl bg-[#181818] border border-[#292929] hover:border-white/50 text-xs font-semibold text-[#B3B3B3] hover:text-white cursor-pointer shrink-0"
+                        className="min-h-[40px] px-3.5 rounded-xl bg-[#18181C] border border-[#2C2C35] hover:border-white/40 text-xs font-semibold text-[#B3B3B3] hover:text-white cursor-pointer shrink-0"
                       >
                         Cancel
                       </button>
@@ -1312,13 +1525,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             animate={{ opacity: 1, x: 0 }}
             exit={reduced ? undefined : { opacity: 0, x: -18 }}
             transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="max-w-xl mx-auto px-4 sm:px-6 py-5 space-y-5"
+            className="max-w-2xl mx-auto px-4 sm:px-6 py-5 space-y-5"
           >
             <div className="flex items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() => setView('overview')}
-                className="min-h-[44px] px-3.5 rounded-xl bg-[#111111] border border-[#292929] hover:border-white/50 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale"
+                className="min-h-[44px] px-3.5 rounded-xl bg-[#111113] border border-[#242429] hover:border-white/40 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale"
               >
                 <ArrowLeft className="w-4 h-4 text-white" />
                 <span>Profile</span>
@@ -1333,42 +1546,38 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
             <form onSubmit={handleSearchPlayers} className="flex gap-2">
               <div className="relative flex-1 min-w-0">
-                <Search className="w-4 h-4 text-[#777777] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <Search className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={friendSearchQuery}
                   onChange={(e) => setFriendSearchQuery(e.target.value)}
-                  placeholder={
-                    view === 'find_friends'
-                      ? 'Search by username...'
-                      : 'Enter username or FLICK-XXXX...'
-                  }
-                  className="w-full min-h-[46px] pl-10 pr-3.5 rounded-2xl bg-[#111111] border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-white"
+                  placeholder="Search by name or username..."
+                  className="w-full min-h-[46px] pl-10 pr-3.5 rounded-2xl bg-[#111113] border border-[#242429] text-sm text-white placeholder:text-[#63636B] focus:outline-none focus:border-[#DC2626]"
                 />
               </div>
               <button
                 type="submit"
                 disabled={friendSearching || !friendSearchQuery.trim()}
-                className="min-h-[46px] px-5 rounded-2xl fc-btn-primary text-xs font-semibold disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                className="min-h-[46px] px-5 rounded-2xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold disabled:opacity-45 cursor-pointer whitespace-nowrap"
               >
                 {friendSearching ? 'Searching...' : 'Search'}
               </button>
             </form>
 
             {friendFeedback && (
-              <div className="p-3.5 rounded-2xl bg-[#181818] border border-white/25 text-xs text-white">
+              <div className="p-3.5 rounded-2xl bg-[#18181C] border border-white/20 text-xs text-white">
                 {friendFeedback}
               </div>
             )}
             {friendError && (
-              <div className="p-3.5 rounded-2xl bg-[#FF3333]/10 border border-[#FF3333]/50 text-xs text-[#FF3333]">
+              <div className="p-3.5 rounded-2xl bg-[#EF4444]/10 border border-[#EF4444]/50 text-xs text-[#EF4444]">
                 {friendError}
               </div>
             )}
 
             {friendSearchResults.length > 0 && (
               <div className="space-y-2.5">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#777777]">
+                <h2 className="text-xs font-semibold text-[#9E9EA8]">
                   Search Results ({friendSearchResults.length})
                 </h2>
                 {friendSearchResults.map(renderPlayerSearchRow)}
@@ -1377,7 +1586,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
             {view === 'add_friends' && discoverablePlayers.length > 0 && (
               <div className="space-y-2.5 pt-2">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#777777]">
+                <h2 className="text-xs font-semibold text-[#9E9EA8]">
                   Players on FLICK CHAT
                 </h2>
                 {discoverablePlayers.slice(0, 8).map(renderPlayerSearchRow)}
@@ -1387,7 +1596,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         )}
 
         {/* ================================================================
-            VIEW 2: EDIT PROFILE SCREEN (Opened via Header Pencil or Settings)
+            VIEW 2: EDIT PROFILE (NO username field, NO FLICK-ID)
             ================================================================ */}
         {view === 'edit' && (
           <motion.div
@@ -1406,7 +1615,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   setFeedback(null);
                   setView(editReturnTo);
                 }}
-                className="min-h-[44px] px-3.5 rounded-xl bg-[#111111] border border-[#292929] hover:border-white/50 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale"
+                className="min-h-[44px] px-3.5 rounded-xl bg-[#111113] border border-[#242429] hover:border-white/40 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale"
               >
                 <ArrowLeft className="w-4 h-4 text-white" />
                 {editReturnTo === 'settings' ? 'Back to Settings' : 'Back to Profile'}
@@ -1418,19 +1627,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
 
             {feedback && (
-              <div className="p-3.5 rounded-2xl bg-[#181818] border border-white/25 text-xs text-white">
+              <div className="p-3.5 rounded-2xl bg-[#18181C] border border-white/20 text-xs text-white">
                 {feedback}
               </div>
             )}
             {error && (
-              <div className="p-3.5 rounded-2xl bg-[#FF3333]/10 border border-[#FF3333]/50 text-xs text-[#FF3333]">
+              <div className="p-3.5 rounded-2xl bg-[#EF4444]/10 border border-[#EF4444]/50 text-xs text-[#EF4444]">
                 {error}
               </div>
             )}
 
-            {/* Banner & Centered Avatar Upload Preview */}
-            <div className="rounded-[24px] bg-[#111111] border border-[#292929] overflow-hidden pb-6">
-              <div className="relative h-36 sm:h-44 bg-[#0A0A0A] overflow-hidden">
+            {/* Banner & Overlapping Circular Avatar Upload */}
+            <div className="rounded-3xl bg-[#111113] border border-[#242429] overflow-hidden pb-6">
+              <div className="relative h-36 sm:h-44 bg-[#0A0A0C] overflow-hidden">
                 {renderBannerBackground()}
                 <div className="absolute inset-0 bg-black/30" />
 
@@ -1455,9 +1664,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </label>
               </div>
 
-              <div className="flex flex-col items-center -mt-[60px] sm:-mt-[68px] relative z-10 px-4">
+              <div className="flex flex-col items-center -mt-[56px] sm:-mt-[64px] relative z-10 px-4">
                 <div className="relative inline-flex">
-                  <div className="rounded-full p-1 bg-[#111111] ring-2 ring-white/80">
+                  <div className="rounded-full p-1 bg-[#111113]">
                     <Avatar
                       src={profile.avatar_url}
                       name={displayName || profile.display_name}
@@ -1467,7 +1676,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </div>
                   <label
                     aria-label="Change Avatar"
-                    className="absolute bottom-1 right-1 w-11 h-11 rounded-full bg-white hover:bg-[#E5E5E5] text-black border-[3px] border-[#111111] flex items-center justify-center cursor-pointer shadow-lg press-scale"
+                    className="absolute bottom-1 right-1 w-11 h-11 rounded-full bg-white hover:bg-[#E5E5E5] text-black border-[3px] border-[#111113] flex items-center justify-center cursor-pointer shadow-lg press-scale"
                   >
                     {uploadingAvatar ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
@@ -1503,37 +1712,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </div>
             </div>
 
-            {/* Profile Info Edit Form */}
+            {/* Edit Profile Form (strictly NO username field & NO FLICK-ID) */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 void persistProfile({ returnTo: editReturnTo });
               }}
-              className="rounded-[24px] bg-[#111111] border border-[#292929] p-5 sm:p-6 space-y-4"
+              className="rounded-3xl bg-[#111113] border border-[#242429] p-5 sm:p-6 space-y-4"
             >
               <div>
-                <span className="block text-xs text-[#B3B3B3] mb-1.5">Username Handle</span>
-                <div className="min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] flex items-center justify-between gap-2">
-                  <span className="font-mono-tabular text-sm font-semibold text-white">
-                    @{profile.flick_id}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={copyFlickId}
-                    className="text-xs text-[#B3B3B3] hover:text-white flex items-center gap-1 cursor-pointer"
-                  >
-                    {copied ? <Check className="w-3.5 h-3.5 text-white" /> : <Copy className="w-3.5 h-3.5" />}
-                    {copied ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label htmlFor="edit-username" className="block text-xs text-[#B3B3B3] mb-1.5">
+                <label htmlFor="edit-display-name" className="block text-xs text-[#C4C4CC] mb-1.5">
                   Display Name
                 </label>
                 <input
-                  id="edit-username"
+                  id="edit-display-name"
                   type="text"
                   required
                   minLength={2}
@@ -1541,16 +1733,49 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder="Enter your display name"
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-white"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] focus:outline-none focus:border-[#DC2626]"
                 />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="edit-status" className="block text-xs text-[#C4C4CC] mb-1.5">
+                    Online Status
+                  </label>
+                  <select
+                    id="edit-status"
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value as UserStatus)}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white focus:outline-none focus:border-[#DC2626]"
+                  >
+                    <option value="online">Online</option>
+                    <option value="away">Away</option>
+                    <option value="dnd">Do Not Disturb</option>
+                    <option value="offline">Offline</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="edit-games" className="block text-xs text-[#C4C4CC] mb-1.5">
+                    Favorite Games
+                  </label>
+                  <input
+                    id="edit-games"
+                    type="text"
+                    value={gamesText}
+                    onChange={(e) => setGamesText(e.target.value)}
+                    placeholder="Valorant, CS2, Apex"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] focus:outline-none focus:border-[#DC2626]"
+                  />
+                </div>
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label htmlFor="edit-bio" className="text-xs text-[#B3B3B3]">
+                  <label htmlFor="edit-bio" className="text-xs text-[#C4C4CC]">
                     Bio
                   </label>
-                  <span className="font-mono-tabular text-[11px] text-[#777777]">
+                  <span className="font-mono-tabular text-[11px] text-[#71717A]">
                     {bio.length}/240
                   </span>
                 </div>
@@ -1560,8 +1785,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   maxLength={240}
                   value={bio}
                   onChange={(e) => setBio(e.target.value)}
-                  placeholder="Tell players what games you play or your squad goals..."
-                  className="w-full p-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-white"
+                  placeholder="Write a short bio..."
+                  className="w-full p-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] focus:outline-none focus:border-[#DC2626]"
                 />
               </div>
 
@@ -1569,14 +1794,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setView(editReturnTo)}
-                  className="min-h-[44px] px-5 rounded-xl bg-[#181818] border border-[#292929] text-xs font-semibold text-[#B3B3B3] hover:text-white cursor-pointer press-scale"
+                  className="min-h-[44px] px-5 rounded-xl bg-[#18181C] border border-[#2C2C35] text-xs font-semibold text-[#C4C4CC] hover:text-white cursor-pointer press-scale"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={saving || displayName.trim().length < 2}
-                  className="min-h-[44px] px-6 rounded-xl fc-btn-primary text-sm font-semibold flex items-center gap-2 disabled:opacity-50 cursor-pointer"
+                  className="min-h-[44px] px-6 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-sm font-semibold flex items-center gap-2 disabled:opacity-50 cursor-pointer press-scale"
                 >
                   <Save className="w-4 h-4" />
                   {saving ? 'Saving...' : 'Save Changes'}
@@ -1587,7 +1812,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         )}
 
         {/* ================================================================
-            VIEW 3: SETTINGS SCREEN (All 7 Upgraded Navigation Cards + Panels)
+            VIEW 3: SETTINGS SCREEN
             ================================================================ */}
         {view === 'settings' && (
           <motion.div
@@ -1598,7 +1823,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
             className="max-w-5xl mx-auto px-4 sm:px-6 py-5 space-y-5"
           >
-            {/* Top Navigation Bar with BrandLogo */}
             <div className="flex items-center justify-between gap-3">
               <button
                 type="button"
@@ -1609,7 +1833,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     setView('overview');
                   }
                 }}
-                className="min-h-[44px] px-3.5 rounded-xl bg-[#111111] border border-[#292929] hover:border-white/50 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale"
+                className="min-h-[44px] px-3.5 rounded-xl bg-[#111113] border border-[#242429] hover:border-white/40 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale"
               >
                 <ArrowLeft className="w-4 h-4 text-white" />
                 {settingsTab ? (
@@ -1630,30 +1854,29 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <button
                 type="button"
                 onClick={() => setView('overview')}
-                className="min-h-[44px] px-3 rounded-xl text-xs font-medium text-[#B3B3B3] hover:text-white cursor-pointer"
+                className="min-h-[44px] px-3 rounded-xl text-xs font-medium text-[#C4C4CC] hover:text-white cursor-pointer"
               >
                 Done
               </button>
             </div>
 
             {feedback && (
-              <div className="p-3.5 rounded-2xl bg-[#181818] border border-white/25 text-xs text-white">
+              <div className="p-3.5 rounded-2xl bg-[#18181C] border border-white/20 text-xs text-white">
                 {feedback}
               </div>
             )}
             {error && (
-              <div className="p-3.5 rounded-2xl bg-[#FF3333]/10 border border-[#FF3333]/50 text-xs text-[#FF3333]">
+              <div className="p-3.5 rounded-2xl bg-[#EF4444]/10 border border-[#EF4444]/50 text-xs text-[#EF4444]">
                 {error}
               </div>
             )}
 
             <div className="grid grid-cols-1 lg:grid-cols-[350px_1fr] gap-6 items-start">
-              {/* All 7 Upgraded Navigation Cards */}
               <div className={`space-y-2.5 ${settingsTab ? 'hidden lg:block' : 'block'}`}>
                 <NavBoxCard
                   icon={<Pencil className="w-5 h-5" />}
                   title="Edit Profile"
-                  subtitle="Change avatar, banner, username and bio"
+                  subtitle="Change avatar, banner, display name and bio"
                   onClick={() => openEditProfile('settings')}
                 />
 
@@ -1682,7 +1905,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </div>
               </div>
 
-              {/* Active Settings Detail Panel */}
               <div className={settingsTab ? 'block' : 'hidden lg:block'}>
                 {renderSettingsDetail(settingsTab ?? 'account')}
               </div>
@@ -1717,10 +1939,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               exit={reduced ? undefined : { opacity: 0, scale: 0.96, y: 8 }}
               transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-sm rounded-[24px] bg-[#111111] border border-[#292929] p-6 shadow-2xl space-y-5"
+              className="w-full max-w-sm rounded-3xl bg-[#111113] border border-[#242429] p-6 shadow-2xl space-y-5"
             >
               <div className="flex items-start gap-3.5">
-                <div className="w-11 h-11 rounded-2xl bg-[#FF3333]/10 border border-[#FF3333]/40 text-[#FF3333] flex items-center justify-center shrink-0">
+                <div className="w-11 h-11 rounded-2xl bg-[#EF4444]/10 border border-[#EF4444]/40 text-[#EF4444] flex items-center justify-center shrink-0">
                   <LogOut className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
@@ -1738,7 +1960,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   type="button"
                   disabled={loggingOut}
                   onClick={() => setLogoutConfirmOpen(false)}
-                  className="min-h-[44px] px-5 rounded-xl bg-[#181818] border border-[#292929] hover:border-white/50 text-sm font-semibold text-white cursor-pointer press-scale disabled:opacity-50"
+                  className="min-h-[44px] px-5 rounded-xl bg-[#18181C] border border-[#2C2C35] hover:border-white/40 text-sm font-semibold text-white cursor-pointer press-scale disabled:opacity-50"
                 >
                   Cancel
                 </button>
@@ -1746,7 +1968,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   type="button"
                   disabled={loggingOut}
                   onClick={() => void handleConfirmLogout()}
-                  className="min-h-[44px] px-5 rounded-xl bg-[#FF3333] hover:bg-[#DC2626] text-sm font-semibold text-white flex items-center gap-2 cursor-pointer press-scale disabled:opacity-55"
+                  className="min-h-[44px] px-5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-sm font-semibold text-white flex items-center gap-2 cursor-pointer press-scale disabled:opacity-55"
                 >
                   {loggingOut && <Loader2 className="w-4 h-4 animate-spin" />}
                   <span>Log Out</span>

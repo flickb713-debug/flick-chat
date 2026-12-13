@@ -35,6 +35,7 @@ import {
   resolveSafeImageContentType,
   validateAttachmentFile,
   validatePasswordStrength,
+  validateUsername,
 } from '../lib/validation';
 import type {
   AppNotification,
@@ -44,7 +45,14 @@ import type {
   Friendship,
   GamingEvent,
   GenderOption,
+  GroupChannel,
+  GroupChannelType,
+  GroupInvite,
+  GroupPermissions,
+  GroupReport,
   GroupRole,
+  GroupRoleDef,
+  GroupWorkspacePayload,
   Message,
   MessageReaction,
   Profile,
@@ -165,12 +173,92 @@ export function extractApiErrorMessage(err: unknown, fallback = 'Operation faile
   return fallback;
 }
 
+export interface UsernameCheckResult {
+  valid: boolean;
+  available: boolean;
+  normalized: string;
+  reason: string | null;
+  suggestions: string[];
+}
+
+export async function checkUsernameAvailability(
+  username: string,
+  signal?: AbortSignal
+): Promise<UsernameCheckResult> {
+  const localErr = validateUsername(username);
+  if (localErr) {
+    return {
+      valid: false,
+      available: false,
+      normalized: '',
+      reason: localErr,
+      suggestions: [],
+    };
+  }
+
+  const res = await fetch(
+    `/api/auth/username-check?username=${encodeURIComponent(username)}`,
+    { method: 'GET', signal }
+  );
+  const data = (await res.json().catch(() => ({}))) as Partial<UsernameCheckResult> & {
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to verify username availability.');
+  }
+  return {
+    valid: Boolean(data.valid),
+    available: Boolean(data.available),
+    normalized: typeof data.normalized === 'string' ? data.normalized : username,
+    reason: typeof data.reason === 'string' ? data.reason : null,
+    suggestions: Array.isArray(data.suggestions) ? data.suggestions.slice(0, 3) : [],
+  };
+}
+
+export function formatWorkspaceAuthError(
+  err: unknown,
+  priorClaimError?: string | null
+): string {
+  const reqDiag = getLastSupabaseRequestDiagnostic();
+  const baseMsg = extractApiErrorMessage(err, 'Unable to verify session with backend.');
+  const errCode =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+
+  if (errCode === '42501' || baseMsg.toLowerCase().includes('permission denied')) {
+    const tokenDiag = reqDiag?.tokenClaims ?? inspectFirebaseIdTokenClaims(null, 0);
+    const diagMsg = buildSupabaseAuthDiagnosticError(err, 'get_my_firebase_uid', {
+      configuredClient: isConfiguredSupabaseClient(supabase),
+      hasFirebaseUser: Boolean(firebaseAuth?.currentUser),
+      tokenDiag,
+      requestDiag: reqDiag,
+    });
+    if (priorClaimError && !diagMsg.includes(priorClaimError)) {
+      return `${priorClaimError} (${diagMsg})`;
+    }
+    return diagMsg;
+  }
+
+  return priorClaimError && baseMsg === 'Unable to verify session with backend.'
+    ? priorClaimError
+    : baseMsg;
+}
+
 export async function syncFirebaseSessionWithBackend(
   fbUser: FirebaseUser,
-  options?: { displayName?: string; gender?: GenderOption }
-): Promise<{ profile: Profile; linkedExisting: boolean }> {
+  options?: { displayName?: string; username?: string; gender?: GenderOption }
+): Promise<{
+  profile: Profile;
+  linkedExisting: boolean;
+  tokenRoleClaim: string | null;
+  hasAuthenticatedRoleClaim: boolean;
+  claimError: string | null;
+}> {
   const idToken =
     (await getFreshFirebaseIdToken(false)) ?? (await fbUser.getIdToken(false));
+  const initialDiag = inspectFirebaseIdTokenClaims(idToken, 5_000);
+
   const response = await fetch('/api/auth/session', {
     method: 'POST',
     headers: {
@@ -179,6 +267,7 @@ export async function syncFirebaseSessionWithBackend(
     },
     body: JSON.stringify({
       displayName: options?.displayName,
+      username: options?.username,
       gender: options?.gender,
     }),
   });
@@ -190,6 +279,9 @@ export async function syncFirebaseSessionWithBackend(
     linkedExisting?: boolean;
     hasAuthenticatedRoleClaim?: boolean;
     customRoleClaimAssigned?: boolean;
+    needsTokenRefresh?: boolean;
+    adminCredentialConfigured?: boolean;
+    claimError?: string | null;
     error?: string;
   };
 
@@ -199,20 +291,45 @@ export async function syncFirebaseSessionWithBackend(
     );
   }
 
-  // If the backend just stamped `{ role: "authenticated" }` custom claim on this Firebase user,
-  // force-refresh the Firebase ID token immediately so PostgREST receives `role = authenticated`.
-  if (data.customRoleClaimAssigned) {
-    await getFreshFirebaseIdToken(true);
+  let activeToken: string | null = idToken;
+  let finalDiag = initialDiag;
+
+  // Force-refresh Firebase ID token whenever the backend assigned or confirmed role="authenticated"
+  // while the cached client token did not yet include it.
+  if (
+    data.customRoleClaimAssigned ||
+    data.needsTokenRefresh ||
+    (!initialDiag.hasAuthenticatedRoleClaim && data.hasAuthenticatedRoleClaim)
+  ) {
+    activeToken = (await getFreshFirebaseIdToken(true)) ?? (await fbUser.getIdToken(true));
+    finalDiag = inspectFirebaseIdTokenClaims(activeToken, 5_000);
+
+    // Retry once after brief delay if Firebase STS propagation lagged right after setCustomUserClaims
+    if (!finalDiag.hasAuthenticatedRoleClaim && data.hasAuthenticatedRoleClaim) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      activeToken = (await getFreshFirebaseIdToken(true)) ?? (await fbUser.getIdToken(true));
+      finalDiag = inspectFirebaseIdTokenClaims(activeToken, 5_000);
+    }
+
+    logSafeFirebaseTokenDiagnostics('Post-claim force-refreshed Firebase ID token', finalDiag);
   } else {
     setSupabaseBridgeToken(
       idToken,
       data.expiresAt ?? Date.now() + 50 * 60_000
     );
+    logSafeFirebaseTokenDiagnostics('Verified Firebase ID token', finalDiag);
+  }
+
+  if (activeToken && finalDiag.hasAuthenticatedRoleClaim) {
+    setSupabaseBridgeToken(activeToken, data.expiresAt ?? Date.now() + 50 * 60_000);
   }
 
   return {
     profile: data.profile,
     linkedExisting: Boolean(data.linkedExisting),
+    tokenRoleClaim: finalDiag.roleClaim,
+    hasAuthenticatedRoleClaim: finalDiag.hasAuthenticatedRoleClaim,
+    claimError: data.claimError ?? null,
   };
 }
 
@@ -221,12 +338,17 @@ export async function signUpWithEmail(params: {
   password: string;
   confirmPassword: string;
   displayName: string;
-  gender: GenderOption;
+  username: string;
+  gender?: GenderOption;
 }): Promise<{ profile: Profile; firebaseUser: FirebaseUser }> {
   const auth = requireFirebaseAuth();
   const displayName = params.displayName.trim();
   if (displayName.length < 2 || displayName.length > 32) {
     throw new Error('Name must be between 2 and 32 characters.');
+  }
+  const usernameErr = validateUsername(params.username);
+  if (usernameErr) {
+    throw new Error(usernameErr);
   }
   if (!isValidEmail(params.email)) {
     throw new Error('Please enter a valid email address.');
@@ -237,18 +359,34 @@ export async function signUpWithEmail(params: {
     throw new Error('Passwords do not match.');
   }
 
+  // Verify username availability against the actual database before creating Firebase Auth user
+  const availability = await checkUsernameAvailability(params.username);
+  if (!availability.valid) {
+    throw new Error(availability.reason || 'Invalid username.');
+  }
+  if (!availability.available) {
+    throw new Error('This username is already taken. Choose one of the suggestions.');
+  }
+
   try {
     const credential = await createUserWithEmailAndPassword(
       auth,
       params.email.trim(),
       params.password
     );
-    await firebaseUpdateProfile(credential.user, { displayName });
-    const synced = await syncFirebaseSessionWithBackend(credential.user, {
-      displayName,
-      gender: params.gender,
-    });
-    return { profile: synced.profile, firebaseUser: credential.user };
+    try {
+      await firebaseUpdateProfile(credential.user, { displayName });
+      const synced = await syncFirebaseSessionWithBackend(credential.user, {
+        displayName,
+        username: availability.normalized,
+        gender: params.gender ?? 'prefer_not_to_say',
+      });
+      return { profile: synced.profile, firebaseUser: credential.user };
+    } catch (syncErr) {
+      // Clean up brand-new Firebase Auth user if backend rejects duplicate username on race condition
+      await deleteUser(credential.user).catch(() => {});
+      throw syncErr;
+    }
   } catch (err) {
     throw new Error(formatFirebaseAuthError(err));
   }
@@ -395,6 +533,16 @@ export async function deleteMyAccount(): Promise<void> {
   await signOut(auth).catch(() => {});
 }
 
+function normalizeClientProfile(row: Profile): Profile {
+  const prefs = row.notification_prefs as unknown as Record<string, unknown> | undefined;
+  const fallbackUsername =
+    typeof prefs?.username === 'string' && prefs.username.trim() ? prefs.username.trim() : null;
+  return {
+    ...row,
+    username: row.username?.trim() || fallbackUsername || null,
+  };
+}
+
 export async function fetchMyProfile(userId: string): Promise<Profile | null> {
   const client = requireSupabaseClient();
   const { data, error } = await client
@@ -406,7 +554,7 @@ export async function fetchMyProfile(userId: string): Promise<Profile | null> {
     if (error.code === 'PGRST116') return null;
     throw error;
   }
-  return data as Profile;
+  return normalizeClientProfile(data as Profile);
 }
 
 export async function updateMyProfile(
@@ -451,7 +599,7 @@ export async function updateMyProfile(
     .single();
 
   if (!error && data) {
-    return data as Profile;
+    return normalizeClientProfile(data as Profile);
   }
 
   // Verified server fallback when PostgREST rejects client-side profile UPDATE/SELECT (e.g. RLS/PGRST116)
@@ -468,7 +616,7 @@ export async function updateMyProfile(
     });
     const body = (await res.json().catch(() => ({}))) as { profile?: Profile; error?: string };
     if (res.ok && body.profile) {
-      return body.profile;
+      return normalizeClientProfile(body.profile);
     }
     throw new Error(
       body.error || extractApiErrorMessage(error, 'Unable to update your profile.')
@@ -488,16 +636,51 @@ export async function updatePresenceStatus(userId: string, status: UserStatus) {
 
 const PUBLIC_PROFILE_COLUMNS =
   'id, flick_id, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, last_seen_at, created_at';
+const PUBLIC_PROFILE_COLUMNS_WITH_USERNAME =
+  'id, username, flick_id, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, last_seen_at, created_at';
 
-export async function searchProfileByFlickId(query: string): Promise<Profile[]> {
-  const client = requireSupabaseClient();
-  const cleaned = query.trim().toUpperCase();
-  if (!cleaned) return [];
+async function fetchPublicProfilesMap(
+  client: NonNullable<typeof supabase>,
+  ids: string[]
+): Promise<Map<string, Profile>> {
+  if (ids.length === 0) return new Map();
+  const withUsername = await client
+    .from('profiles_public')
+    .select(PUBLIC_PROFILE_COLUMNS_WITH_USERNAME)
+    .in('id', ids);
+
+  if (!withUsername.error) {
+    return new Map(((withUsername.data ?? []) as Profile[]).map((p) => [p.id, p]));
+  }
 
   const { data, error } = await client
     .from('profiles_public')
     .select(PUBLIC_PROFILE_COLUMNS)
-    .or(`flick_id.ilike.%${cleaned}%,display_name.ilike.%${query.trim()}%`)
+    .in('id', ids);
+  if (error) throw error;
+  return new Map(((data ?? []) as Profile[]).map((p) => [p.id, p]));
+}
+
+export async function searchProfileByFlickId(query: string): Promise<Profile[]> {
+  const client = requireSupabaseClient();
+  const raw = query.trim();
+  const cleaned = raw.toUpperCase();
+  if (!cleaned) return [];
+
+  const withUsername = await client
+    .from('profiles_public')
+    .select(PUBLIC_PROFILE_COLUMNS_WITH_USERNAME)
+    .or(`username.ilike.%${raw}%,display_name.ilike.%${raw}%,flick_id.ilike.%${cleaned}%`)
+    .limit(15);
+
+  if (!withUsername.error) {
+    return (withUsername.data ?? []) as Profile[];
+  }
+
+  const { data, error } = await client
+    .from('profiles_public')
+    .select(PUBLIC_PROFILE_COLUMNS)
+    .or(`flick_id.ilike.%${cleaned}%,display_name.ilike.%${raw}%`)
     .limit(15);
   if (error) throw error;
   return (data ?? []) as Profile[];
@@ -505,6 +688,17 @@ export async function searchProfileByFlickId(query: string): Promise<Profile[]> 
 
 export async function fetchRecommendedPlayers(currentUserId: string): Promise<Profile[]> {
   const client = requireSupabaseClient();
+  const withUsername = await client
+    .from('profiles_public')
+    .select(PUBLIC_PROFILE_COLUMNS_WITH_USERNAME)
+    .neq('id', currentUserId)
+    .order('last_seen_at', { ascending: false })
+    .limit(12);
+
+  if (!withUsername.error) {
+    return (withUsername.data ?? []) as Profile[];
+  }
+
   const { data, error } = await client
     .from('profiles_public')
     .select(PUBLIC_PROFILE_COLUMNS)
@@ -530,13 +724,7 @@ export async function fetchFriendships(userId: string): Promise<Friendship[]> {
   );
   if (peerIds.length === 0) return rows;
 
-  const { data: profiles, error: pErr } = await client
-    .from('profiles_public')
-    .select(PUBLIC_PROFILE_COLUMNS)
-    .in('id', peerIds);
-  if (pErr) throw pErr;
-
-  const map = new Map((profiles as Profile[]).map((p) => [p.id, p]));
+  const map = await fetchPublicProfilesMap(client, peerIds);
   return rows.map((row) => ({
     ...row,
     peer: map.get(row.requester_id === userId ? row.addressee_id : row.requester_id),
@@ -841,17 +1029,95 @@ export async function ensureAuthenticatedFirebaseProfile(
   throw new Error('No matching profile row found for the authenticated Firebase user.');
 }
 
+function isMissingSchemaObjectError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; message?: unknown };
+  const code = typeof e.code === 'string' ? e.code : '';
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+  return (
+    code === '42703' ||
+    code === '42P01' ||
+    code === 'PGRST204' ||
+    code === 'PGRST205' ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache')
+  );
+}
+
+async function fetchGroupApi<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const send = async (forceRefresh: boolean) => {
+    const token = await getFreshFirebaseIdToken(forceRefresh);
+    if (!token) {
+      throw new Error('Authentication required. Please sign in again.');
+    }
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      ...((init.headers as Record<string, string>) || {}),
+    };
+    if (init.body && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+    return fetch(`/api/groups${path}`, {
+      ...init,
+      headers,
+    });
+  };
+
+  let res = await send(false);
+  if (res.status === 401) {
+    res = await send(true);
+  }
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) {
+    const err = new Error(data.error || `Request failed (${res.status}).`) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
 export async function createGroupChat(params: {
   name: string;
   description: string;
   isPublic: boolean;
   iconUrl?: string | null;
   bannerUrl?: string | null;
+  category?: string;
+  requireApproval?: boolean;
+  accentColor?: string;
 }): Promise<string> {
-  const client = requireSupabaseClient();
   const cleanName = params.name.trim();
   if (cleanName.length < 2 || cleanName.length > 48) {
     throw new Error('Group name must be between 2 and 48 characters.');
+  }
+
+  const client = requireSupabaseClient();
+
+  if (firebaseAuth?.currentUser) {
+    try {
+      const res = await fetchGroupApi<{ conversationId: string }>('/', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: cleanName,
+          description: params.description.trim(),
+          isPublic: params.isPublic,
+          iconUrl: params.iconUrl ?? null,
+          bannerUrl: params.bannerUrl ?? null,
+          category: params.category ?? 'Gaming',
+          requireApproval: Boolean(params.requireApproval),
+          accentColor: params.accentColor ?? '#DC2626',
+        }),
+      });
+      if (res.conversationId) return res.conversationId;
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status && status < 500) {
+        throw err;
+      }
+      // Fall back to verified Supabase RPC only if backend API is unavailable (5xx/network)
+    }
   }
 
   await ensureAuthenticatedFirebaseProfile(client);
@@ -885,13 +1151,51 @@ export async function createGroupChat(params: {
   return data;
 }
 
-export async function joinGroupChat(codeOrId: string): Promise<string> {
+export async function joinGroupCommunity(
+  codeOrId: string,
+  message?: string
+): Promise<{
+  status: 'joined' | 'pending_approval';
+  conversationId: string;
+  message?: string;
+}> {
+  const normalized = code_or_idNormalize(codeOrId);
+  if (!normalized) {
+    throw new Error('Invite code or group ID is required.');
+  }
+
+  if (firebaseAuth?.currentUser) {
+    try {
+      return await fetchGroupApi<{
+        status: 'joined' | 'pending_approval';
+        conversationId: string;
+        message?: string;
+      }>('/join', {
+        method: 'POST',
+        body: JSON.stringify({ codeOrId: normalized, message }),
+      });
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status && status < 500) {
+        throw err;
+      }
+    }
+  }
+
   const client = requireSupabaseClient();
   const { data, error } = await client.rpc('join_group_chat', {
-    code_or_id: code_or_idNormalize(codeOrId),
+    code_or_id: normalized,
   });
   if (error) throw error;
-  return data as string;
+  return { status: 'joined', conversationId: data as string };
+}
+
+export async function joinGroupChat(codeOrId: string): Promise<string> {
+  const res = await joinGroupCommunity(codeOrId);
+  if (res.status === 'pending_approval') {
+    throw new Error(res.message || 'Join request sent! Waiting for moderator approval.');
+  }
+  return res.conversationId;
 }
 
 function code_or_idNormalize(val: string): string {
@@ -930,7 +1234,7 @@ export async function fetchConversations(userId: string): Promise<{
     .eq('type', 'group')
     .eq('is_public', true)
     .order('updated_at', { ascending: false })
-    .limit(24);
+    .limit(36);
   if (pubErr) throw pubErr;
 
   if (myConvIds.length === 0) {
@@ -940,36 +1244,44 @@ export async function fetchConversations(userId: string): Promise<{
     };
   }
 
-  const [{ data: convs, error: convErr }, { data: allMembers, error: allMemErr }] =
-    await Promise.all([
-      client
-        .from('conversations')
-        .select('*')
-        .in('id', myConvIds)
-        .order('updated_at', { ascending: false }),
-      client.from('conversation_members').select('*').in('conversation_id', myConvIds),
-    ]);
+  const [
+    { data: convs, error: convErr },
+    { data: allMembers, error: allMemErr },
+    channelsRes,
+  ] = await Promise.all([
+    client
+      .from('conversations')
+      .select('*')
+      .in('id', myConvIds)
+      .order('updated_at', { ascending: false }),
+    client.from('conversation_members').select('*').in('conversation_id', myConvIds),
+    client
+      .from('group_channels')
+      .select('*')
+      .in('conversation_id', myConvIds)
+      .order('position', { ascending: true }),
+  ]);
 
   if (convErr) throw convErr;
   if (allMemErr) throw allMemErr;
 
+  const allChannels =
+    channelsRes.error && isMissingSchemaObjectError(channelsRes.error)
+      ? []
+      : ((channelsRes.data ?? []) as GroupChannel[]);
+
   const membersList = (allMembers ?? []) as ConversationMember[];
   const userIds = Array.from(new Set(membersList.map((m) => m.user_id)));
 
-  const { data: profiles, error: profErr } = await client
-    .from('profiles_public')
-    .select(PUBLIC_PROFILE_COLUMNS)
-    .in('id', userIds);
-  if (profErr) throw profErr;
-
-  const profileMap = new Map((profiles as Profile[]).map((p) => [p.id, p]));
+  const profileMap = await fetchPublicProfilesMap(client, userIds);
 
   const { data: recentMsgs } = await client
     .from('messages')
     .select('*')
     .in('conversation_id', myConvIds)
+    .is('deleted_at', null)
     .order('created_at', { ascending: false })
-    .limit(200);
+    .limit(800);
 
   const lastMsgMap = new Map<string, Message>();
   const unreadMap = new Map<string, number>();
@@ -991,11 +1303,20 @@ export async function fetchConversations(userId: string): Promise<{
     const members = membersList
       .filter((m) => m.conversation_id === conv.id)
       .map((m) => ({ ...m, profile: profileMap.get(m.user_id) }));
+    const myMem = members.find((m) => m.user_id === userId);
+    const myRole = myMem?.role ?? 'member';
+    const channels = allChannels.filter((ch) => {
+      if (ch.conversation_id !== conv.id) return false;
+      if (!ch.is_private) return true;
+      if (myRole === 'owner' || myRole === 'admin') return true;
+      return Array.isArray(ch.allowed_roles) && ch.allowed_roles.includes(myRole);
+    });
     const peer =
       conv.type === 'dm' ? members.find((m) => m.user_id !== userId)?.profile : undefined;
     return {
       ...conv,
       members,
+      channels,
       peer,
       last_message: lastMsgMap.get(conv.id) ?? null,
       unread_count: unreadMap.get(conv.id) ?? 0,
@@ -1012,19 +1333,30 @@ export async function fetchConversations(userId: string): Promise<{
 export async function fetchMessages(
   conversationId: string,
   limit = 40,
-  beforeIso?: string
+  beforeIso?: string,
+  channelId?: string | null
 ): Promise<Message[]> {
   const client = requireSupabaseClient();
-  let query = client
-    .from('messages')
-    .select('*')
-    .eq('conversation_id', conversationId)
-    .order('created_at', { ascending: false })
-    .limit(limit);
+  const buildQuery = (withChannel: boolean) => {
+    let q = client
+      .from('messages')
+      .select('*')
+      .eq('conversation_id', conversationId)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (withChannel && channelId) {
+      q = q.eq('channel_id', channelId);
+    }
+    if (beforeIso) q = q.lt('created_at', beforeIso);
+    return q;
+  };
 
-  if (beforeIso) query = query.lt('created_at', beforeIso);
-
-  const { data: msgs, error } = await query;
+  let { data: msgs, error } = await buildQuery(Boolean(channelId));
+  if (error && channelId && isMissingSchemaObjectError(error)) {
+    const fallback = await buildQuery(false);
+    msgs = fallback.data;
+    error = fallback.error;
+  }
   if (error) throw error;
 
   const list = ((msgs ?? []) as Message[]).reverse();
@@ -1033,13 +1365,12 @@ export async function fetchMessages(
   const msgIds = list.map((m) => m.id);
   const senderIds = Array.from(new Set(list.map((m) => m.sender_id)));
 
-  const [{ data: senders }, { data: reactions }, { data: reads }] = await Promise.all([
-    client.from('profiles_public').select(PUBLIC_PROFILE_COLUMNS).in('id', senderIds),
+  const [senderMap, { data: reactions }, { data: reads }] = await Promise.all([
+    fetchPublicProfilesMap(client, senderIds),
     client.from('message_reactions').select('*').in('message_id', msgIds),
     client.from('message_reads').select('*').in('message_id', msgIds),
   ]);
 
-  const senderMap = new Map(((senders ?? []) as Profile[]).map((s) => [s.id, s]));
   const msgById = new Map(list.map((m) => [m.id, m]));
 
   return Promise.all(
@@ -1075,6 +1406,7 @@ export async function fetchMessages(
 
 export async function sendMessage(params: {
   conversationId: string;
+  channelId?: string | null;
   senderId: string;
   content: string;
   messageType?: 'text' | 'announcement';
@@ -1115,32 +1447,45 @@ export async function sendMessage(params: {
     const path = `${params.conversationId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
     const { error: uploadErr } = await client.storage
       .from('chat-media')
-      .upload(path, params.attachmentFile, { cacheControl: '3600', upsert: false });
+      .upload(path, params.attachmentFile, {
+        cacheControl: '3600',
+        upsert: false,
+        contentType: params.attachmentFile.type || undefined,
+      });
     if (uploadErr) throw uploadErr;
 
     messageType = check.mediaType;
     attachmentUrl = `storage://chat-media/${path}`;
     attachmentName = params.attachmentFile.name;
-    attachmentMime = params.attachmentFile.type;
+    attachmentMime = params.attachmentFile.type || 'application/octet-stream';
     attachmentSize = params.attachmentFile.size;
   }
 
-  const { data, error } = await client
+  const insertPayload: Record<string, unknown> = {
+    conversation_id: params.conversationId,
+    sender_id: params.senderId,
+    content: params.content.trim(),
+    message_type: messageType,
+    attachment_url: attachmentUrl,
+    attachment_name: attachmentName,
+    attachment_mime: attachmentMime,
+    attachment_size: attachmentSize,
+    duration_seconds: durationSeconds,
+    reply_to_id: params.replyToId ?? null,
+    ...(params.channelId ? { channel_id: params.channelId } : {}),
+  };
+
+  let { data, error } = await client
     .from('messages')
-    .insert({
-      conversation_id: params.conversationId,
-      sender_id: params.senderId,
-      content: params.content.trim(),
-      message_type: messageType,
-      attachment_url: attachmentUrl,
-      attachment_name: attachmentName,
-      attachment_mime: attachmentMime,
-      attachment_size: attachmentSize,
-      duration_seconds: durationSeconds,
-      reply_to_id: params.replyToId ?? null,
-    })
+    .insert(insertPayload)
     .select('*')
     .single();
+  if (error && params.channelId && isMissingSchemaObjectError(error)) {
+    delete insertPayload.channel_id;
+    const retry = await client.from('messages').insert(insertPayload).select('*').single();
+    data = retry.data;
+    error = retry.error;
+  }
   if (error) throw error;
 
   const created = data as Message;
@@ -1380,11 +1725,7 @@ export async function fetchNotifications(userId: string): Promise<AppNotificatio
   const actorIds = Array.from(new Set(rows.map((r) => r.actor_id).filter(Boolean))) as string[];
   if (actorIds.length === 0) return rows;
 
-  const { data: actors } = await client
-    .from('profiles_public')
-    .select(PUBLIC_PROFILE_COLUMNS)
-    .in('id', actorIds);
-  const map = new Map(((actors ?? []) as Profile[]).map((a) => [a.id, a]));
+  const map = await fetchPublicProfilesMap(client, actorIds).catch(() => new Map<string, Profile>());
   return rows.map((r) => ({ ...r, actor: r.actor_id ? map.get(r.actor_id) : undefined }));
 }
 
@@ -1414,11 +1755,7 @@ export async function fetchVoiceParticipants(conversationId: string): Promise<Vo
   const list = (data ?? []) as VoiceParticipant[];
   if (list.length === 0) return [];
   const ids = list.map((v) => v.user_id);
-  const { data: profiles } = await client
-    .from('profiles_public')
-    .select(PUBLIC_PROFILE_COLUMNS)
-    .in('id', ids);
-  const map = new Map(((profiles ?? []) as Profile[]).map((p) => [p.id, p]));
+  const map = await fetchPublicProfilesMap(client, ids).catch(() => new Map<string, Profile>());
   return list.map((item) => ({ ...item, profile: map.get(item.user_id) }));
 }
 
@@ -1498,16 +1835,361 @@ export async function createCommunityAnnouncement(params: {
 
 export async function submitReport(params: {
   reporterId: string;
+  conversationId?: string | null;
   targetUserId?: string;
   targetMessageId?: string;
   reason: string;
 }) {
   const client = requireSupabaseClient();
-  const { error } = await client.from('reports').insert({
+  const payload: Record<string, unknown> = {
     reporter_id: params.reporterId,
     target_user_id: params.targetUserId ?? null,
     target_message_id: params.targetMessageId ?? null,
     reason: params.reason.trim(),
-  });
+    ...(params.conversationId ? { conversation_id: params.conversationId } : {}),
+  };
+  let { error } = await client.from('reports').insert(payload);
+  if (error && params.conversationId && isMissingSchemaObjectError(error)) {
+    delete payload.conversation_id;
+    const retry = await client.from('reports').insert(payload);
+    error = retry.error;
+  }
   if (error) throw error;
+}
+
+export async function markChannelRead(channelId: string, userId: string): Promise<void> {
+  const client = requireSupabaseClient();
+  const { error } = await client
+    .from('channel_reads')
+    .upsert(
+      { channel_id: channelId, user_id: userId, last_read_at: new Date().toISOString() },
+      { onConflict: 'channel_id,user_id' }
+    );
+  if (error && !isMissingSchemaObjectError(error)) {
+    throw error;
+  }
+}
+
+export async function fetchGroupSchemaStatus(): Promise<{
+  migration009Applied: boolean;
+  missingTables: string[];
+}> {
+  return fetchGroupApi<{ migration009Applied: boolean; missingTables: string[] }>(
+    '/schema-status'
+  );
+}
+
+export async function fetchDiscoverCommunities(params?: {
+  q?: string;
+  category?: string;
+  featured?: boolean;
+}): Promise<
+  Array<
+    Conversation & {
+      is_member?: boolean;
+      has_pending_request?: boolean;
+    }
+  >
+> {
+  const qs = new URLSearchParams();
+  if (params?.q) qs.set('q', params.q);
+  if (params?.category && params.category !== 'All') qs.set('category', params.category);
+  if (params?.featured) qs.set('featured', 'true');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await fetchGroupApi<{
+    groups: Array<Conversation & { is_member?: boolean; has_pending_request?: boolean }>;
+  }>(`/discover${suffix}`);
+  return res.groups ?? [];
+}
+
+export async function fetchGroupWorkspace(groupId: string): Promise<GroupWorkspacePayload> {
+  return fetchGroupApi<GroupWorkspacePayload>(`/${encodeURIComponent(groupId)}/workspace`);
+}
+
+export async function patchGroupSettings(
+  groupId: string,
+  updates: Partial<
+    Pick<
+      Conversation,
+      | 'name'
+      | 'description'
+      | 'icon_url'
+      | 'banner_url'
+      | 'accent_color'
+      | 'icon_emoji'
+      | 'category'
+      | 'is_public'
+      | 'discoverable'
+      | 'require_approval'
+      | 'voice_room_enabled'
+      | 'announcements_only'
+      | 'privacy_level'
+      | 'default_notifications'
+      | 'slowmode_seconds'
+      | 'is_verified'
+      | 'is_featured'
+    >
+  >
+): Promise<Conversation> {
+  const res = await fetchGroupApi<{ group: Conversation }>(
+    `/${encodeURIComponent(groupId)}/settings`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(updates),
+    }
+  );
+  return res.group;
+}
+
+export async function transferGroupOwnership(groupId: string, newOwnerId: string): Promise<void> {
+  await fetchGroupApi(`/${encodeURIComponent(groupId)}/transfer-ownership`, {
+    method: 'POST',
+    body: JSON.stringify({ newOwnerId }),
+  });
+}
+
+export async function deleteGroupCommunity(groupId: string, confirmName: string): Promise<void> {
+  await fetchGroupApi(`/${encodeURIComponent(groupId)}`, {
+    method: 'DELETE',
+    body: JSON.stringify({ confirmName }),
+  });
+}
+
+export async function leaveGroupCommunity(groupId: string): Promise<void> {
+  await fetchGroupApi(`/${encodeURIComponent(groupId)}/leave`, {
+    method: 'POST',
+  });
+}
+
+export async function createCustomGroupRole(
+  groupId: string,
+  payload: { name: string; color: string; permissions: Partial<GroupPermissions> }
+): Promise<GroupRoleDef> {
+  const res = await fetchGroupApi<{ role: GroupRoleDef }>(
+    `/${encodeURIComponent(groupId)}/roles`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.role;
+}
+
+export async function updateGroupRoleDef(
+  groupId: string,
+  roleId: string,
+  payload: { name?: string; color?: string; permissions?: Partial<GroupPermissions> }
+): Promise<GroupRoleDef> {
+  const res = await fetchGroupApi<{ role: GroupRoleDef }>(
+    `/${encodeURIComponent(groupId)}/roles/${encodeURIComponent(roleId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.role;
+}
+
+export async function deleteGroupRoleDef(groupId: string, roleId: string): Promise<void> {
+  await fetchGroupApi(`/${encodeURIComponent(groupId)}/roles/${encodeURIComponent(roleId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function patchGroupMember(
+  groupId: string,
+  userId: string,
+  payload: {
+    role?: GroupRole;
+    custom_role_id?: string | null;
+    notify_level?: 'all' | 'mentions' | 'mute';
+  }
+): Promise<ConversationMember> {
+  const res = await fetchGroupApi<{ member: ConversationMember }>(
+    `/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.member;
+}
+
+export async function muteGroupMember(
+  groupId: string,
+  userId: string,
+  minutes: number,
+  reason?: string
+): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}/mute`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ minutes, reason }),
+    }
+  );
+}
+
+export async function kickGroupMember(groupId: string, userId: string): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}/kick`,
+    {
+      method: 'POST',
+    }
+  );
+}
+
+export async function banGroupMember(
+  groupId: string,
+  userId: string,
+  reason?: string
+): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}/ban`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }
+  );
+}
+
+export async function unbanGroupMember(groupId: string, userId: string): Promise<void> {
+  await fetchGroupApi(`/${encodeURIComponent(groupId)}/bans/${encodeURIComponent(userId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function reviewGroupJoinRequest(
+  groupId: string,
+  requestId: string,
+  action: 'approved' | 'rejected'
+): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/join-requests/${encodeURIComponent(requestId)}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }
+  );
+}
+
+export async function createGroupInvite(
+  groupId: string,
+  payload: { expiresInHours?: number | null; maxUses?: number | null }
+): Promise<GroupInvite> {
+  const res = await fetchGroupApi<{ invite: GroupInvite }>(
+    `/${encodeURIComponent(groupId)}/invites`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.invite;
+}
+
+export async function revokeGroupInvite(groupId: string, inviteId: string): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/invites/${encodeURIComponent(inviteId)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
+export async function createGroupChannel(
+  groupId: string,
+  payload: {
+    name: string;
+    description?: string;
+    channel_type: GroupChannelType;
+    is_private?: boolean;
+    is_readonly?: boolean;
+    allowed_roles?: string[];
+  }
+): Promise<GroupChannel> {
+  const res = await fetchGroupApi<{ channel: GroupChannel }>(
+    `/${encodeURIComponent(groupId)}/channels`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.channel;
+}
+
+export async function updateGroupChannel(
+  groupId: string,
+  channelId: string,
+  payload: Partial<
+    Pick<GroupChannel, 'name' | 'description' | 'is_private' | 'is_readonly' | 'allowed_roles'>
+  >
+): Promise<GroupChannel> {
+  const res = await fetchGroupApi<{ channel: GroupChannel }>(
+    `/${encodeURIComponent(groupId)}/channels/${encodeURIComponent(channelId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.channel;
+}
+
+export async function deleteGroupChannel(groupId: string, channelId: string): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/channels/${encodeURIComponent(channelId)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
+export async function reorderGroupChannels(groupId: string, channelIds: string[]): Promise<void> {
+  await fetchGroupApi(`/${encodeURIComponent(groupId)}/channels/reorder`, {
+    method: 'POST',
+    body: JSON.stringify({ channelIds }),
+  });
+}
+
+export async function resolveGroupReport(
+  groupId: string,
+  reportId: string,
+  status: 'reviewed' | 'resolved',
+  note?: string
+): Promise<GroupReport> {
+  const res = await fetchGroupApi<{ report: GroupReport }>(
+    `/${encodeURIComponent(groupId)}/reports/${encodeURIComponent(reportId)}/resolve`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ status, note }),
+    }
+  );
+  return res.report;
+}
+
+export async function togglePinMessage(groupId: string, messageId: string): Promise<Message> {
+  const res = await fetchGroupApi<{ message: Message }>(
+    `/${encodeURIComponent(groupId)}/messages/${encodeURIComponent(messageId)}/pin`,
+    {
+      method: 'POST',
+    }
+  );
+  return res.message;
+}
+
+export async function forwardMessageToTarget(
+  messageId: string,
+  targetConversationId: string,
+  targetChannelId?: string | null
+): Promise<Message> {
+  const res = await fetchGroupApi<{ message: Message }>(
+    `/messages/${encodeURIComponent(messageId)}/forward`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        targetConversationId,
+        targetChannelId: targetChannelId ?? null,
+      }),
+    }
+  );
+  return res.message;
 }

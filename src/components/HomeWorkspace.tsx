@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  BadgeCheck,
   Bell,
   Calendar,
   ChevronRight,
   Compass,
+  Flame,
   Megaphone,
   MessageSquare,
   Plus,
@@ -41,6 +43,7 @@ interface HomeWorkspaceProps {
   communityAnnouncements: CommunityAnnouncement[];
   unreadNotifications: number;
   activeConversationId: string | null;
+  activeChannelByConv?: Record<string, string | null>;
   messagesByConv: Record<string, Message[]>;
   loadingMessages: boolean;
   hasMoreByConv: Record<string, boolean>;
@@ -53,6 +56,7 @@ interface HomeWorkspaceProps {
   reducedMotion: boolean;
   redGlowBorders: boolean;
   onSelectConversation: (convId: string | null) => void;
+  onSelectChannel?: (convId: string, channelId: string) => void;
   onJumpToNotifications: () => void;
   onJumpToProfile: () => void;
   onOpenAddFriend: () => void;
@@ -72,11 +76,15 @@ interface HomeWorkspaceProps {
       replyToId?: string | null;
       attachmentFile?: File | null;
       voiceBlob?: { file: File; durationSeconds: number } | null;
+      channelId?: string | null;
     }
   ) => Promise<void>;
   onEditMessage: (convId: string, messageId: string, newContent: string) => Promise<void>;
   onDeleteMessage: (convId: string, messageId: string) => Promise<void>;
   onToggleReaction: (convId: string, messageId: string, emoji: string) => Promise<void>;
+  onTogglePinMessage?: (convId: string, messageId: string) => Promise<void>;
+  onForwardMessage?: (message: Message) => void;
+  onReportMessage?: (convId: string, message: Message, reason: string) => Promise<void>;
   onTypingSignal: (convId: string) => void;
   onOpenGroupSettings: (group: Conversation) => void;
   onJoinVoice: (convId: string) => Promise<void>;
@@ -84,8 +92,22 @@ interface HomeWorkspaceProps {
   onToggleMute: () => void;
   onToggleDeafen: () => void;
   onPreviewMedia: (url: string, alt: string) => void;
-  onJoinPublicGroup: (codeOrId: string) => Promise<void>;
+  onJoinPublicGroup: (
+    codeOrId: string
+  ) => Promise<void | { pending?: boolean; message?: string }>;
 }
+
+const DISCOVER_CATEGORIES = [
+  'All',
+  'Gaming',
+  'Esports',
+  'FPS',
+  'MOBA',
+  'RPG',
+  'Battle Royale',
+  'Streaming',
+  'Community',
+] as const;
 
 export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   currentUser,
@@ -98,6 +120,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   communityAnnouncements,
   unreadNotifications,
   activeConversationId,
+  activeChannelByConv,
   messagesByConv,
   loadingMessages,
   hasMoreByConv,
@@ -110,6 +133,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   reducedMotion,
   redGlowBorders,
   onSelectConversation,
+  onSelectChannel,
   onJumpToNotifications,
   onJumpToProfile,
   onOpenAddFriend,
@@ -125,6 +149,9 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   onEditMessage,
   onDeleteMessage,
   onToggleReaction,
+  onTogglePinMessage,
+  onForwardMessage,
+  onReportMessage,
   onTypingSignal,
   onOpenGroupSettings,
   onJoinVoice,
@@ -137,6 +164,10 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   const [section, setSection] = useState<HomeSection>('chats');
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
+  const [discoverQuery, setDiscoverQuery] = useState('');
+  const [discoverCategory, setDiscoverCategory] = useState<string>('All');
+  const [discoverNotice, setDiscoverNotice] = useState<string | null>(null);
+  const [joiningDiscoverId, setJoiningDiscoverId] = useState<string | null>(null);
 
   const acceptedFriends = useMemo(
     () => friendships.filter((f) => f.status === 'accepted' && f.peer),
@@ -189,7 +220,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         if (!q) return true;
         return (
           (c.peer?.display_name || '').toLowerCase().includes(q) ||
-          (c.peer?.flick_id || '').toLowerCase().includes(q)
+          (c.peer?.username || '').toLowerCase().includes(q)
         );
       }),
     [conversations, q]
@@ -212,6 +243,32 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     () => conversations.find((c) => c.id === activeConversationId) ?? null,
     [conversations, activeConversationId]
   );
+
+  const activeChannelId = useMemo(() => {
+    if (!activeConversation || activeConversation.type !== 'group') return null;
+    const explicit = activeChannelByConv?.[activeConversation.id];
+    if (explicit) return explicit;
+    return (
+      activeConversation.channels?.find((ch) => ch.channel_type !== 'voice')?.id ??
+      activeConversation.channels?.[0]?.id ??
+      null
+    );
+  }, [activeConversation, activeChannelByConv]);
+
+  const filteredPublicGroups = useMemo(() => {
+    const dq = discoverQuery.trim().toLowerCase();
+    return publicGroups.filter((pg) => {
+      if (pg.discoverable === false) return false;
+      const cat = pg.category || 'Gaming';
+      if (discoverCategory !== 'All' && cat !== discoverCategory) return false;
+      if (!dq) return true;
+      return (
+        (pg.name || '').toLowerCase().includes(dq) ||
+        (pg.description || '').toLowerCase().includes(dq) ||
+        cat.toLowerCase().includes(dq)
+      );
+    });
+  }, [publicGroups, discoverQuery, discoverCategory]);
 
   const friendshipIds = useMemo(
     () => new Set(friendships.map((f) => f.peer?.id).filter(Boolean)),
@@ -283,7 +340,8 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                 Welcome back, <span className="text-white">{currentUser.display_name}</span>
               </p>
               <p className="text-[11px] font-mono-tabular text-[#777777] truncate mt-0.5">
-                {currentUser.flick_id} · {onlineFriends.length} online
+                {currentUser.username ? `@${currentUser.username} · ` : ''}
+                {onlineFriends.length} online
               </p>
             </div>
 
@@ -310,7 +368,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Filter friends, chats, groups, or FLICK ID..."
+                  placeholder="Filter friends, chats, or groups..."
                   className="w-full min-h-[40px] pl-10 pr-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-white"
                 />
               </motion.div>
@@ -368,7 +426,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                     onClick={onOpenAddFriend}
                     className="text-xs font-semibold text-white hover:underline cursor-pointer"
                   >
-                    + Search FLICK ID
+                    + Search Players
                   </button>
                 </div>
 
@@ -421,7 +479,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                               {req.peer?.display_name}
                             </p>
                             <p className="text-[11px] font-mono-tabular text-[#B3B3B3]">
-                              {req.peer?.flick_id}
+                              {req.peer?.username ? `@${req.peer.username}` : 'Friend request'}
                             </p>
                           </div>
                         </button>
@@ -459,7 +517,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                         (f) =>
                           !q ||
                           f.peer!.display_name.toLowerCase().includes(q) ||
-                          f.peer!.flick_id.toLowerCase().includes(q)
+                          (f.peer!.username || '').toLowerCase().includes(q)
                       )
                       .map((f) => (
                         <div
@@ -482,7 +540,8 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                                 {f.peer!.display_name}
                               </p>
                               <p className="text-[11px] font-mono-tabular text-[#B3B3B3] truncate">
-                                {f.peer!.flick_id} · {f.peer!.status}
+                                {f.peer!.username ? `@${f.peer!.username} · ` : ''}
+                                {f.peer!.status}
                               </p>
                             </div>
                           </button>
@@ -509,7 +568,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                       (f) =>
                         !q ||
                         f.peer!.display_name.toLowerCase().includes(q) ||
-                        f.peer!.flick_id.toLowerCase().includes(q)
+                        (f.peer!.username || '').toLowerCase().includes(q)
                     )
                     .map((f) => (
                       <div
@@ -532,7 +591,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                               {f.peer!.display_name}
                             </p>
                             <p className="text-[11px] font-mono-tabular text-[#777777] truncate">
-                              {f.peer!.flick_id}
+                              {f.peer!.username ? `@${f.peer!.username}` : 'Offline'}
                             </p>
                           </div>
                         </button>
@@ -581,7 +640,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                       No personal chats yet
                     </p>
                     <p className="text-xs text-[#B3B3B3]">
-                      Add a friend by FLICK ID and tap Message to start a private conversation.
+                      Add a friend by username and tap Message to start a private conversation.
                     </p>
                     <button
                       type="button"
@@ -666,7 +725,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={onOpenCreateGroup}
-                    className="min-h-[44px] px-3 rounded-2xl fc-btn-primary text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                    className="min-h-[44px] px-3 rounded-2xl fc-btn-crimson text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <Plus className="w-4 h-4" />
                     Create Group
@@ -676,7 +735,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                     onClick={onOpenJoinGroup}
                     className="min-h-[44px] px-3 rounded-2xl bg-[#111111] hover:bg-[#181818] hover:border-white/40 border border-[#292929] text-xs font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer press-scale"
                   >
-                    <Compass className="w-4 h-4 text-white" />
+                    <Compass className="w-4 h-4 text-[#DC2626]" />
                     Join Group
                   </button>
                 </div>
@@ -701,7 +760,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                         key={grp.id}
                         className={`rounded-2xl overflow-hidden border transition-colors ${
                           grp.id === activeConversationId
-                            ? 'bg-[#181818] border-white/50'
+                            ? 'bg-[#181818] border-[#DC2626]/70'
                             : 'fc-card fc-card-interactive'
                         }`}
                       >
@@ -730,11 +789,24 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                             />
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center justify-between gap-2">
-                                <p className="text-sm font-semibold text-white truncate">
-                                  {grp.name}
-                                </p>
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  {grp.icon_emoji && (
+                                    <span className="text-xs shrink-0" aria-hidden="true">
+                                      {grp.icon_emoji}
+                                    </span>
+                                  )}
+                                  <p className="text-sm font-semibold text-white truncate">
+                                    {grp.name}
+                                  </p>
+                                  {grp.is_verified && (
+                                    <BadgeCheck
+                                      className="w-3.5 h-3.5 text-[#DC2626] shrink-0"
+                                      aria-label="Verified community"
+                                    />
+                                  )}
+                                </div>
                                 {unread > 0 && (
-                                  <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-white text-black font-mono-tabular text-[11px] font-bold flex items-center justify-center shrink-0">
+                                  <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#DC2626] text-white font-mono-tabular text-[11px] font-bold flex items-center justify-center shrink-0">
                                     {unread}
                                   </span>
                                 )}
@@ -742,15 +814,21 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                               <p className="text-xs text-[#B3B3B3] truncate mt-0.5">
                                 {grp.last_message?.content || grp.description || 'Squad group chat'}
                               </p>
-                              <div className="mt-1 flex items-center gap-2 text-[11px] font-mono-tabular text-[#777777]">
+                              <div className="mt-1 flex items-center flex-wrap gap-1.5 text-[11px] font-mono-tabular text-[#777777]">
                                 <span>{grp.members?.length ?? 1} members</span>
                                 <span aria-hidden="true">·</span>
                                 <span className="text-[#B3B3B3]">{onlineMembers} online</span>
+                                {grp.category && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-[#DC2626]">{grp.category}</span>
+                                  </>
+                                )}
                                 {voiceCount > 0 && (
                                   <>
                                     <span aria-hidden="true">·</span>
                                     <span className="text-white inline-flex items-center gap-1">
-                                      <Radio className="w-3 h-3" /> {voiceCount} voice
+                                      <Radio className="w-3 h-3 text-[#DC2626]" /> {voiceCount} voice
                                     </span>
                                   </>
                                 )}
@@ -810,34 +888,145 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                 </div>
 
                 {/* Popular Communities & Gaming Groups */}
-                <div className="space-y-2">
-                  <p className="text-xs font-semibold text-white">Popular Gaming Groups</p>
-                  {publicGroups.length === 0 ? (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-white">Discover Gaming Communities</p>
+                    <span className="text-[11px] font-mono-tabular text-[#777777]">
+                      {filteredPublicGroups.length} shown
+                    </span>
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-[#777777] absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={discoverQuery}
+                      onChange={(e) => setDiscoverQuery(e.target.value)}
+                      placeholder="Search communities or game categories..."
+                      className="w-full min-h-[38px] pl-9 pr-3 rounded-xl bg-black border border-[#292929] text-xs text-white placeholder:text-[#777777] focus:outline-none focus:border-[#DC2626]"
+                    />
+                  </div>
+
+                  <div className="smooth-scroll-x flex items-center gap-1.5 pb-0.5">
+                    {DISCOVER_CATEGORIES.map((cat) => {
+                      const active = discoverCategory === cat;
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => setDiscoverCategory(cat)}
+                          className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer border transition-colors ${
+                            active
+                              ? 'bg-[#DC2626] border-[#DC2626] text-white'
+                              : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white'
+                          }`}
+                        >
+                          {cat}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {discoverNotice && (
+                    <div className="p-2.5 rounded-xl bg-[#10B981]/10 border border-[#10B981]/40 text-xs text-[#6EE7B7]">
+                      {discoverNotice}
+                    </div>
+                  )}
+
+                  {filteredPublicGroups.length === 0 ? (
                     <p className="text-xs text-[#777777]">
-                      No unjoined public groups found yet. Create one to start a community.
+                      No matching public communities found. Try another category or create one!
                     </p>
                   ) : (
-                    publicGroups.map((pg) => (
-                      <div
-                        key={pg.id}
-                        className="p-3 rounded-2xl fc-card flex items-center justify-between gap-2"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <Avatar src={pg.icon_url} name={pg.name || 'Group'} size="sm" />
-                          <div className="min-w-0">
-                            <p className="text-sm font-semibold text-white truncate">{pg.name}</p>
-                            <p className="text-[11px] text-[#B3B3B3] truncate">{pg.description}</p>
+                    filteredPublicGroups.map((pg) => {
+                      const isPending = Boolean(pg.has_pending_request);
+                      return (
+                        <div
+                          key={pg.id}
+                          className={`p-3 rounded-2xl fc-card space-y-2 ${
+                            pg.is_featured ? 'border-[#DC2626]/55' : ''
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2.5">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <Avatar src={pg.icon_url} name={pg.name || 'Group'} size="sm" />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  {pg.icon_emoji && (
+                                    <span className="text-xs shrink-0" aria-hidden="true">
+                                      {pg.icon_emoji}
+                                    </span>
+                                  )}
+                                  <p className="text-sm font-semibold text-white truncate">
+                                    {pg.name}
+                                  </p>
+                                  {pg.is_verified && (
+                                    <BadgeCheck
+                                      className="w-3.5 h-3.5 text-[#DC2626] shrink-0"
+                                      aria-label="Verified"
+                                    />
+                                  )}
+                                  {pg.is_featured && (
+                                    <Flame
+                                      className="w-3.5 h-3.5 text-[#F59E0B] shrink-0"
+                                      aria-label="Featured"
+                                    />
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-[#B3B3B3] truncate">
+                                  {pg.description || 'Public gaming community'}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isPending || joiningDiscoverId === pg.id}
+                              onClick={async () => {
+                                setJoiningDiscoverId(pg.id);
+                                setDiscoverNotice(null);
+                                try {
+                                  const res = await onJoinPublicGroup(pg.invite_code || pg.id);
+                                  if (res && res.pending) {
+                                    setDiscoverNotice(
+                                      res.message ||
+                                        `Request sent to ${pg.name || 'community'}.`
+                                    );
+                                  }
+                                } finally {
+                                  setJoiningDiscoverId(null);
+                                }
+                              }}
+                              className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-60 ${
+                                isPending
+                                  ? 'bg-[#181818] border border-[#292929] text-[#B3B3B3]'
+                                  : pg.require_approval
+                                  ? 'bg-[#181818] border border-[#DC2626]/60 text-white hover:bg-[#DC2626]/20'
+                                  : 'fc-btn-crimson'
+                              }`}
+                            >
+                              {isPending
+                                ? 'Pending'
+                                : joiningDiscoverId === pg.id
+                                ? '...'
+                                : pg.require_approval
+                                ? 'Request'
+                                : 'Join'}
+                            </button>
+                          </div>
+                          <div className="flex items-center gap-2 text-[11px] font-mono-tabular text-[#777777]">
+                            <span className="text-[#DC2626]">{pg.category || 'Gaming'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{pg.member_count ?? pg.members?.length ?? 1} members</span>
+                            {typeof pg.online_count === 'number' && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-[#B3B3B3]">{pg.online_count} online</span>
+                              </>
+                            )}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => void onJoinPublicGroup(pg.invite_code || pg.id)}
-                          className="min-h-[34px] px-3 rounded-lg fc-btn-primary text-xs font-semibold cursor-pointer shrink-0"
-                        >
-                          Join
-                        </button>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
 
@@ -866,7 +1055,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                                 {player.display_name}
                               </p>
                               <p className="text-[11px] font-mono-tabular text-[#B3B3B3]">
-                                {player.flick_id}
+                                {player.username ? `@${player.username}` : player.status}
                               </p>
                             </div>
                           </button>
@@ -980,13 +1169,36 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                 isDeafened={isDeafened}
                 isSpeaking={isSpeaking}
                 reducedMotion={reducedMotion}
+                channels={activeConversation.channels ?? []}
+                activeChannelId={activeChannelId}
+                onSelectChannel={
+                  onSelectChannel
+                    ? (channelId) => onSelectChannel(activeConversation.id, channelId)
+                    : undefined
+                }
                 onBack={() => onSelectConversation(null)}
                 onLoadOlder={() => onLoadOlderMessages(activeConversation.id)}
-                onSendMessage={(p) => onSendMessage(activeConversation.id, p)}
+                onSendMessage={(p) =>
+                  onSendMessage(activeConversation.id, {
+                    ...p,
+                    channelId: p.channelId ?? activeChannelId,
+                  })
+                }
                 onEditMessage={(msgId, txt) => onEditMessage(activeConversation.id, msgId, txt)}
                 onDeleteMessage={(msgId) => onDeleteMessage(activeConversation.id, msgId)}
                 onToggleReaction={(msgId, emoji) =>
                   onToggleReaction(activeConversation.id, msgId, emoji)
+                }
+                onTogglePinMessage={
+                  onTogglePinMessage
+                    ? (msgId) => onTogglePinMessage(activeConversation.id, msgId)
+                    : undefined
+                }
+                onForwardMessage={onForwardMessage}
+                onReportMessage={
+                  onReportMessage
+                    ? (msg, reason) => onReportMessage(activeConversation.id, msg, reason)
+                    : undefined
                 }
                 onTypingSignal={() => onTypingSignal(activeConversation.id)}
                 onOpenProfile={onOpenFriendProfile}
@@ -1019,7 +1231,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                   Select a Friend or Group Conversation
                 </h2>
                 <p className="mt-2.5 text-sm text-[#B3B3B3] leading-relaxed">
-                  Connect using unique <span className="font-mono-tabular text-white">FLICK IDs</span>,
+                  Connect with friends by <span className="font-mono-tabular text-white">username</span>,
                   exchange media & voice notes, or coordinate inside group voice rooms.
                 </p>
                 <div className="mt-6 flex flex-wrap justify-center gap-2.5">
