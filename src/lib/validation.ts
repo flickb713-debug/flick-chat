@@ -1,0 +1,179 @@
+export const FLICK_ID_REGEX = /^FLICK-[A-Z0-9]{4,12}$/;
+export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function normalizeFlickId(raw: string): string {
+  return raw.trim().toUpperCase();
+}
+
+export function isValidFlickId(raw: string): boolean {
+  return FLICK_ID_REGEX.test(normalizeFlickId(raw));
+}
+
+export function isValidEmail(email: string): boolean {
+  return EMAIL_REGEX.test(email.trim());
+}
+
+export function validatePasswordStrength(password: string): string | null {
+  if (password.length < 8) {
+    return 'Password must be at least 8 characters.';
+  }
+  if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+    return 'Password must include at least one letter and one number.';
+  }
+  return null;
+}
+
+export function isSafeMediaUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  if (url.startsWith('/src/assets/') || url.startsWith('blob:')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export const ALLOWED_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
+
+const IMAGE_EXT_TO_MIME: Record<string, { mime: string; ext: string }> = {
+  jpg: { mime: 'image/jpeg', ext: 'jpg' },
+  jpeg: { mime: 'image/jpeg', ext: 'jpg' },
+  png: { mime: 'image/png', ext: 'png' },
+  webp: { mime: 'image/webp', ext: 'webp' },
+  gif: { mime: 'image/gif', ext: 'gif' },
+};
+
+export function resolveSafeImageContentType(file: Pick<File, 'name' | 'type'>): {
+  mime: string;
+  ext: string;
+} {
+  const rawType = (file.type || '').trim().toLowerCase();
+  const rawExt = (file.name.split('.').pop() || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  if (rawType === 'image/jpg' || rawType === 'image/jpeg') {
+    return { mime: 'image/jpeg', ext: rawExt === 'jpeg' ? 'jpeg' : 'jpg' };
+  }
+  if (rawType === 'image/png') {
+    return { mime: 'image/png', ext: 'png' };
+  }
+  if (rawType === 'image/webp') {
+    return { mime: 'image/webp', ext: 'webp' };
+  }
+  if (rawType === 'image/gif') {
+    return { mime: 'image/gif', ext: 'gif' };
+  }
+
+  // Only infer MIME from extension when mobile/Android file pickers omit file.type
+  if (!rawType && rawExt && IMAGE_EXT_TO_MIME[rawExt]) {
+    return IMAGE_EXT_TO_MIME[rawExt];
+  }
+
+  return { mime: rawType, ext: rawExt || 'png' };
+}
+
+export function generateCollisionResistantSuffix(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 10);
+  }
+  return Math.random().toString(36).slice(2, 12);
+}
+
+export const ALLOWED_VIDEO_MIMES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+]);
+
+export const ALLOWED_VOICE_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/mpeg',
+  'audio/wav',
+]);
+
+export function validateAttachmentFile(
+  file: File,
+  kind: 'avatar' | 'banner' | 'group' | 'chat' | 'voice'
+): { ok: true; mediaType: 'image' | 'video' | 'voice' } | { ok: false; error: string } {
+  const normalizedType = (file.type || '').trim().toLowerCase();
+  const resolvedImage = resolveSafeImageContentType(file);
+  const isImage = ALLOWED_IMAGE_MIMES.has(resolvedImage.mime);
+  const isVideo = ALLOWED_VIDEO_MIMES.has(normalizedType);
+  const isVoice = ALLOWED_VOICE_MIMES.has(normalizedType) || normalizedType.startsWith('audio/');
+
+  if (kind === 'avatar' || kind === 'banner' || kind === 'group') {
+    if (!isImage) {
+      return { ok: false, error: 'Only JPEG, PNG, WEBP, or GIF images are allowed.' };
+    }
+    const maxBytes = kind === 'avatar' ? 5 * 1024 * 1024 : 10 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      return {
+        ok: false,
+        error: `Image must be under ${kind === 'avatar' ? '5 MB' : '10 MB'}.`,
+      };
+    }
+    return { ok: true, mediaType: 'image' };
+  }
+
+  if (kind === 'voice') {
+    if (!isVoice) {
+      return { ok: false, error: 'Unsupported audio recording format.' };
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      return { ok: false, error: 'Voice message size limit is 15 MB.' };
+    }
+    return { ok: true, mediaType: 'voice' };
+  }
+
+  if (!isImage && !isVideo && !isVoice) {
+    return {
+      ok: false,
+      error: 'Unsupported attachment. Use JPEG, PNG, WEBP, GIF, MP4, WebM, or Audio.',
+    };
+  }
+  if (file.size > 50 * 1024 * 1024) {
+    return { ok: false, error: 'Attachment size limit is 50 MB.' };
+  }
+  return { ok: true, mediaType: isVideo ? 'video' : isVoice ? 'voice' : 'image' };
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function formatRelativeTime(iso: string): string {
+  const date = new Date(iso);
+  const diffMs = Date.now() - date.getTime();
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 1) return 'Just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+export function formatClockTime(iso: string): string {
+  return new Date(iso).toLocaleTimeString(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function formatDuration(seconds: number | null | undefined): string {
+  if (!seconds || seconds < 0) return '0:00';
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}

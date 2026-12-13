@@ -1,0 +1,297 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Chakra Petch", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-fc-bg: #000000;
+  --color-fc-surface: #0a0a0a;
+  --color-fc-surface-2: #111111;
+  --color-fc-elevated: #181818;
+  --color-fc-text: #ffffff;
+  --color-fc-secondary: #b3b3b3;
+  --color-fc-muted: #777777;
+  --color-fc-danger: #ff3333;
+  --color-fc-border: #292929;
+}
+
+@property --red-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+:root {
+  color-scheme: dark;
+  --red-glow-intensity: 1;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: #000000;
+  color: #ffffff;
+  font-family: var(--font-sans);
+  overflow-x: hidden;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native-feeling smooth scroll containers */
+.smooth-scroll-y {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scroll-behavior: smooth;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+.smooth-scroll-x {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-behavior: smooth;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.smooth-scroll-x::-webkit-scrollbar {
+  display: none;
+}
+
+.smooth-scroll-y::-webkit-scrollbar {
+  width: 6px;
+}
+
+.smooth-scroll-y::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.smooth-scroll-y::-webkit-scrollbar-thumb {
+  background: #292929;
+  border-radius: 9999px;
+}
+
+.smooth-scroll-y::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.35);
+}
+
+/* Safe areas */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+/* Subtle Monochrome Active Border Highlight (compositor-friendly) */
+@keyframes redBorderSweep {
+  0% {
+    --red-angle: 0deg;
+  }
+  100% {
+    --red-angle: 360deg;
+  }
+}
+
+.fc-red-border {
+  position: relative;
+  border-radius: 1rem;
+  background: #111111;
+  isolation: isolate;
+}
+
+.fc-red-border::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background: conic-gradient(
+    from var(--red-angle),
+    rgba(255, 255, 255, calc(0.42 * var(--red-glow-intensity))),
+    rgba(179, 179, 179, calc(0.22 * var(--red-glow-intensity))),
+    rgba(41, 41, 41, 0.95),
+    rgba(255, 255, 255, calc(0.42 * var(--red-glow-intensity)))
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: -1;
+  animation: redBorderSweep 9s linear infinite;
+}
+
+.fc-card {
+  background-color: #111111;
+  border: 1px solid #292929;
+  border-radius: 1.25rem;
+  transition: border-color 180ms ease, transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms ease;
+}
+
+.fc-card-interactive:hover {
+  border-color: rgba(255, 255, 255, 0.36);
+  background-color: #141414;
+}
+
+/* Tactile button press feedback */
+.press-scale {
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), opacity 140ms ease,
+    border-color 160ms ease, background-color 160ms ease;
+}
+
+.press-scale:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Crisp High-Contrast Primary White CTA Button */
+.fc-btn-primary {
+  background-color: #ffffff;
+  color: #000000;
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), opacity 140ms ease,
+    background-color 160ms ease;
+}
+
+.fc-btn-primary:hover:not(:disabled) {
+  background-color: #e5e5e5;
+}
+
+.fc-btn-primary:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Typing dot wave (compositor-only) */
+@keyframes typingDotWave {
+  0%, 60%, 100% {
+    transform: translateY(0);
+    opacity: 0.4;
+  }
+  30% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+.typing-dot {
+  animation: typingDotWave 1.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.typing-dot-2 {
+  animation-delay: 0.16s;
+}
+
+.typing-dot-3 {
+  animation-delay: 0.32s;
+}
+
+/* Loading skeleton shimmer (transform only) */
+@keyframes skeletonSweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.fc-skeleton {
+  position: relative;
+  overflow: hidden;
+  background-color: #171717;
+}
+
+.fc-skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.06), transparent);
+  animation: skeletonSweep 1.3s linear infinite;
+  will-change: transform;
+}
+
+/* Circular SVG Checkmark Drawing */
+@keyframes drawCircle {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes drawCheck {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.fc-check-circle {
+  stroke-dasharray: 226;
+  stroke-dashoffset: 226;
+  animation: drawCircle 0.55s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.fc-check-tick {
+  stroke-dasharray: 64;
+  stroke-dashoffset: 64;
+  animation: drawCheck 0.38s 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Subtle particle float (transform + opacity only) */
+@keyframes particleFloat {
+  0% {
+    transform: translate3d(0, 12px, 0) scale(0.7);
+    opacity: 0;
+  }
+  35% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate3d(var(--px, 0px), -36px, 0) scale(1);
+    opacity: 0;
+  }
+}
+
+.fc-particle {
+  animation: particleFloat 1.8s ease-out infinite;
+  will-change: transform, opacity;
+}
+
+/* Reduced Motion & 4GB RAM Battery Compliance */
+@media (prefers-reduced-motion: reduce) {
+  .fc-red-border::before,
+  .typing-dot,
+  .fc-skeleton::after,
+  .fc-particle {
+    animation: none !important;
+  }
+  .smooth-scroll-y,
+  .smooth-scroll-x {
+    scroll-behavior: auto;
+  }
+  .press-scale,
+  .fc-card,
+  .fc-btn-primary {
+    transition: none;
+  }
+}
+
+html.reduced-motion .fc-red-border::before,
+html.reduced-motion .typing-dot,
+html.reduced-motion .fc-skeleton::after,
+html.reduced-motion .fc-particle {
+  animation: none !important;
+}
+
+html.reduced-motion .smooth-scroll-y,
+html.reduced-motion .smooth-scroll-x {
+  scroll-behavior: auto;
+}

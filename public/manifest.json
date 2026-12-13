@@ -1,0 +1,23 @@
+{
+  "name": "FLICK CHAT",
+  "short_name": "flick • Chat",
+  "description": "Elite gaming social communication platform for Android and Web.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#050505",
+  "theme_color": "#050505",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/src/assets/images/fc_monogram_icon_1796908887901.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
