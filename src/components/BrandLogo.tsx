@@ -8,12 +8,12 @@ interface BrandLogoProps {
   className?: string;
 }
 
-const EMBLEM_SIZE: Record<NonNullable<BrandLogoProps['size']>, string> = {
-  xs: 'w-7 h-7 rounded-lg',
-  sm: 'w-9 h-9 rounded-xl',
-  md: 'w-11 h-11 rounded-2xl',
-  lg: 'w-16 h-16 rounded-[20px]',
-  xl: 'w-24 h-24 rounded-[28px]',
+const EMBLEM_SIZE: Record<NonNullable<BrandLogoProps['size']>, { box: string; emoji: string }> = {
+  xs: { box: 'w-7 h-7 rounded-lg', emoji: 'text-sm' },
+  sm: { box: 'w-9 h-9 rounded-xl', emoji: 'text-base' },
+  md: { box: 'w-11 h-11 rounded-2xl', emoji: 'text-xl' },
+  lg: { box: 'w-20 h-20 rounded-[24px]', emoji: 'text-3xl sm:text-4xl' },
+  xl: { box: 'w-28 h-28 sm:w-32 sm:h-32 rounded-[32px]', emoji: 'text-5xl sm:text-6xl' },
 };
 
 const WORDMARK_SIZE: Record<NonNullable<BrandLogoProps['size']>, string> = {
@@ -41,6 +41,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
 }) => {
   const isStacked = layout === 'stacked';
   const showTagline = size === 'lg' || size === 'xl';
+  const currentEmblem = EMBLEM_SIZE[size];
 
   return (
     <div
@@ -50,10 +51,10 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
     >
       {/* Cinematic Aesthetic Shark Emblem */}
       <div
-        className={`relative ${EMBLEM_SIZE[size]} bg-gradient-to-br from-[#18181C] to-[#0A0A0C] border border-[#292932] shadow-[0_4px_16px_rgba(220,38,38,0.25)] flex items-center justify-center shrink-0 overflow-hidden`}
+        className={`relative ${currentEmblem.box} bg-gradient-to-br from-[#18181C] to-[#0A0A0C] border border-[#292932] shadow-[0_4px_16px_rgba(220,38,38,0.25)] flex items-center justify-center shrink-0 overflow-hidden`}
       >
         <span
-          className="select-none filter drop-shadow-[0_2px_4px_rgba(0,0,0,0.8)] text-lg sm:text-xl transform hover:scale-110 transition-transform duration-200"
+          className={`select-none filter drop-shadow-[0_2px_4px_rgba(0,0,0,0.8)] ${currentEmblem.emoji} transform hover:scale-110 transition-transform duration-200`}
           role="img"
           aria-label="Shark Emblem"
         >
