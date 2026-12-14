@@ -83,4 +83,14 @@ npx cap sync android
 cd android && ./gradlew assembleDebug
 ```
 
+### GitHub Actions Android APK Build Variables (Public Frontend Only)
+In your GitHub repository **Settings → Secrets and variables → Actions** (Secrets or Variables), configure ONLY these public frontend `VITE_*` variables required by `npm run build` for the APK:
+- `VITE_SUPABASE_URL` (required)
+- `VITE_SUPABASE_ANON_KEY` (required)
+- `VITE_API_BASE_URL` (recommended: your public EthioDeploy backend URL, e.g. `https://your-app.ethiodeploy.com`)
+- Optional Firebase public web overrides (defaults already load from `firebase-applet-config.json`): `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_MEASUREMENT_ID`
+
+**Never** add server-only secrets (`SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`) to GitHub Actions Android APK build steps or prefix them with `VITE_`—keep those strictly on your EthioDeploy Node.js backend.
+
 For Google Sign-In and Firebase on native Android APK builds, register the Android package (`com.flickchat.app`) with its SHA-1 fingerprint in Firebase Console and place `google-services.json` in `android/app/google-services.json`.
+

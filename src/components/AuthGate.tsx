@@ -14,6 +14,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
+import {
+  getStartupConfigDiagnostics,
+  logSafeStartupConfigDiagnostics,
+} from '../lib/configDiagnostics';
 import { isFirebaseConfigured } from '../lib/firebase';
 import { initializeSupabaseFromRuntime, isSupabaseConfigured } from '../lib/supabase';
 import {
@@ -107,22 +111,24 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [successKind, setSuccessKind] = useState<'login' | 'signup' | null>(initialSuccessKind);
   const [syncedProfile, setSyncedProfile] = useState<Profile | undefined>(undefined);
 
-  const [supabaseReady, setSupabaseReady] = useState(isSupabaseConfigured);
+  const [configDiag, setConfigDiag] = useState(() => getStartupConfigDiagnostics());
 
   const submitLockRef = useRef(false);
   const usernameAbortRef = useRef<AbortController | null>(null);
   const usernameSeqRef = useRef(0);
 
   useEffect(() => {
+    logSafeStartupConfigDiagnostics();
+    setConfigDiag(getStartupConfigDiagnostics());
+
     if (isSupabaseConfigured) {
-      setSupabaseReady(true);
       return;
     }
     let active = true;
     const hydrate = () => {
-      void initializeSupabaseFromRuntime(true).then((ok) => {
-        if (active && (ok || isSupabaseConfigured)) {
-          setSupabaseReady(true);
+      void initializeSupabaseFromRuntime(true).then(() => {
+        if (active) {
+          setConfigDiag(getStartupConfigDiagnostics());
         }
       });
     };
@@ -134,7 +140,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     };
   }, []);
 
-  const backendReady = isFirebaseConfigured && (supabaseReady || isSupabaseConfigured);
+  const supabaseReady = configDiag.supabaseConfigured || isSupabaseConfigured;
+  const firebaseReady = configDiag.firebaseConfigured && isFirebaseConfigured;
+  const backendReady = firebaseReady && supabaseReady;
+  const missingCoreVars = configDiag.missingPublicEnvVars;
+  const missingNativeVars = configDiag.missingNativeEnvVars;
 
   const verifyUsernameLive = useCallback(async (candidate: string) => {
     usernameAbortRef.current?.abort();
@@ -530,12 +540,20 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           <BrandLogo size="lg" layout="stacked" />
         </div>
 
-        {!supabaseReady && !isSupabaseConfigured && (
+        {(!backendReady || missingNativeVars.length > 0) && (
           <div className="rounded-2xl border border-[#DC2626]/50 bg-[#111113] p-4 text-xs text-[#B3B3B3] flex items-start gap-3">
             <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
-            <p className="leading-relaxed">
-              Service configuration incomplete. Check your Firebase and Supabase environment variables.
-            </p>
+            <div className="leading-relaxed space-y-1">
+              <p>
+                Service configuration incomplete. Check your Firebase and Supabase environment variables.
+              </p>
+              {(missingCoreVars.length > 0 || missingNativeVars.length > 0) && (
+                <p className="text-[11px] font-mono-tabular text-[#EF4444]">
+                  Missing:{' '}
+                  {[...missingCoreVars, ...missingNativeVars].join(', ')}
+                </p>
+              )}
+            </div>
           </div>
         )}
 

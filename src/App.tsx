@@ -19,6 +19,7 @@ import { NotificationsView } from './components/NotificationsView';
 import { ProfileView, type SettingsSectionId } from './components/ProfileView';
 import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
 import { initializeCapacitorRuntime } from './lib/capacitorBridge';
+import { logSafeStartupConfigDiagnostics } from './lib/configDiagnostics';
 import { firebaseAuth } from './lib/firebase';
 import {
   clearSupabaseBridgeToken,
@@ -333,6 +334,7 @@ export default function App() {
 
     const initAuth = async () => {
       await initializeSupabaseFromRuntime();
+      logSafeStartupConfigDiagnostics();
 
       if (!firebaseAuth) {
         if (mounted) setAuthReady(true);

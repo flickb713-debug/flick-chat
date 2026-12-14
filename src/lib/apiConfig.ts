@@ -1,8 +1,5 @@
 import { Capacitor } from '@capacitor/core';
 
-const DEFAULT_NATIVE_API_BASE_URL =
-  'https://ais-pre-to4rkbhprtekdgk4ou2wmv-402179108700.asia-northeast1.run.app';
-
 function normalizeBaseUrl(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
   if (!trimmed) return '';
@@ -26,20 +23,19 @@ export function isNativeApp(): boolean {
 }
 
 export function getApiBaseUrl(): string {
-  const configured = normalizeBaseUrl(
-    import.meta.env.VITE_API_BASE_URL as string | undefined
-  );
-  if (configured) return configured;
-
-  if (isNativeApp()) {
-    return DEFAULT_NATIVE_API_BASE_URL;
-  }
-
-  return '';
+  return normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL as string | undefined);
 }
 
 export function resolveApiUrl(path: string): string {
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const baseUrl = getApiBaseUrl();
-  return baseUrl ? `${baseUrl}${normalizedPath}` : normalizedPath;
+  if (baseUrl) {
+    return `${baseUrl}${normalizedPath}`;
+  }
+  if (isNativeApp()) {
+    throw new Error(
+      'Backend API URL is not configured for Android. Set VITE_API_BASE_URL to your EthioDeploy backend URL before building the APK.'
+    );
+  }
+  return normalizedPath;
 }

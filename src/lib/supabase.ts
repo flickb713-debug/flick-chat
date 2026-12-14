@@ -1,5 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { resolveApiUrl } from './apiConfig';
+import { getApiBaseUrl, isNativeApp, resolveApiUrl } from './apiConfig';
 import { firebaseAuth, firebaseConfig } from './firebase';
 
 const rawUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() ?? '';
@@ -22,6 +22,14 @@ function isValidAnonKey(key: string): boolean {
 
 let activeUrl = isValidSupabaseUrl(rawUrl) ? rawUrl : '';
 let activeAnonKey = isValidAnonKey(rawAnonKey) ? rawAnonKey : '';
+
+export function hasValidSupabaseUrl(): boolean {
+  return isValidSupabaseUrl(activeUrl);
+}
+
+export function hasValidSupabaseAnonKey(): boolean {
+  return isValidAnonKey(activeAnonKey);
+}
 
 export let isSupabaseConfigured = isValidSupabaseUrl(activeUrl) && isValidAnonKey(activeAnonKey);
 
@@ -449,6 +457,9 @@ export let supabase: SupabaseClient | null =
 export async function initializeSupabaseFromRuntime(forceRetry = false): Promise<boolean> {
   if (isSupabaseConfigured && supabase) {
     return true;
+  }
+  if (isNativeApp() && !getApiBaseUrl()) {
+    return false;
   }
   if (runtimeInitPromise && !forceRetry) {
     return runtimeInitPromise;

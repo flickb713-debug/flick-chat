@@ -18,6 +18,10 @@ import {
   type FirebaseAdminUserRecordLike,
 } from '../../server';
 import { resolveApiUrl } from '../lib/apiConfig';
+import {
+  getStartupConfigDiagnostics,
+  logSafeStartupConfigDiagnostics,
+} from '../lib/configDiagnostics';
 import { AuthGate } from '../components/AuthGate';
 import { BottomNav } from '../components/BottomNav';
 import { BrandLogo } from '../components/BrandLogo';
@@ -2434,8 +2438,43 @@ describe('Capacitor Android APK Backend & Public Config Connectivity', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('logs safe startup configuration diagnostics with variable names only and excludes server secrets from Android workflow', () => {
+    const logged: unknown[] = [];
+    const origInfo = console.info;
+    const origWarn = console.warn;
+    console.info = (...args: unknown[]) => logged.push(args);
+    console.warn = (...args: unknown[]) => logged.push(args);
+    try {
+      const diag = logSafeStartupConfigDiagnostics(true);
+      expect(typeof diag.firebaseConfigured).toBe('boolean');
+      expect(typeof diag.supabaseConfigured).toBe('boolean');
+      expect(Array.isArray(diag.missingPublicEnvVars)).toBe(true);
+      expect(Array.isArray(diag.missingNativeEnvVars)).toBe(true);
+      expect(diag.firebaseConfigured).toBe(true);
+
+      const snapshot = getStartupConfigDiagnostics();
+      expect(snapshot.missingPublicEnvVars.every((v) => v.startsWith('VITE_'))).toBe(true);
+
+      const serialized = JSON.stringify(logged);
+      expect(serialized).not.toContain('supabase.co');
+      expect(serialized).not.toContain('sb_publishable_');
+      expect(serialized).not.toContain('AIzaSy');
+    } finally {
+      console.info = origInfo;
+      console.warn = origWarn;
+    }
+
+    const workflowYaml = fs.readFileSync(
+      path.join(process.cwd(), '.github/workflows/android-release.yml'),
+      'utf8'
+    );
+    expect(workflowYaml).toContain('secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL');
+    expect(workflowYaml).toContain('secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY');
+    expect(workflowYaml).toContain('secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL');
+    expect(workflowYaml).not.toContain('SUPABASE_SERVICE_ROLE_KEY');
+    expect(workflowYaml).not.toContain('SUPABASE_JWT_SECRET');
+    expect(workflowYaml).not.toContain('FIREBASE_SERVICE_ACCOUNT_JSON');
+    expect(workflowYaml).not.toContain('FIREBASE_PRIVATE_KEY');
+  });
 });
-
-
-
-
