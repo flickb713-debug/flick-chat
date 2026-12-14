@@ -1,4 +1,4 @@
-name: Build Single Flick_chat.apk
+name: Build Single Flick-chat.apk
 
 on:
   push:
@@ -14,10 +14,10 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 24
 
@@ -38,53 +38,115 @@ jobs:
         run: npx cap sync android
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Install & Verify Android SDK Components
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      - name: Accept Android SDK Licenses
-        run: yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "ERROR: Android SDK root directory not found at '$SDK_ROOT' (ANDROID_HOME='${ANDROID_HOME:-}', ANDROID_SDK_ROOT='${ANDROID_SDK_ROOT:-}')."
+            exit 1
+          fi
+
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name "sdkmanager" 2>/dev/null | sort -r | head -n 1 || true)"
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "ERROR: Could not locate sdkmanager under '$SDK_ROOT/cmdline-tools' or PATH."
+            ls -la "$SDK_ROOT" || true
+            exit 1
+          fi
+
+          echo "Using Android SDK root: $SDK_ROOT"
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=$?
+          set -o pipefail
+          if [ "$LICENSE_STATUS" -ne 0 ]; then
+            echo "ERROR: Failed to accept Android SDK licenses (exit code $LICENSE_STATUS)."
+            exit 1
+          fi
+
+          if ! "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-37" "build-tools;37.0.0"; then
+            echo "ERROR: Failed to install required Android SDK packages (platform-tools, platforms;android-37, build-tools;37.0.0)."
+            echo "Available packages matching android-37 or build-tools;37:"
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list | grep -E "platform-tools|platforms;android-3[5-9]|build-tools;3[5-9]" || true
+            exit 1
+          fi
+
+          for required_dir in \
+            "$SDK_ROOT/platform-tools" \
+            "$SDK_ROOT/platforms/android-37" \
+            "$SDK_ROOT/build-tools/37.0.0"; do
+            if [ ! -d "$required_dir" ]; then
+              echo "ERROR: Required Android SDK directory missing after installation: $required_dir"
+              exit 1
+            fi
+          done
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
+          echo "Verified Android SDK directories:"
+          ls -ld "$SDK_ROOT/platform-tools" "$SDK_ROOT/platforms/android-37" "$SDK_ROOT/build-tools/37.0.0"
 
       - name: Clean Stale APK Outputs
-        run: rm -rf android/app/build/outputs/apk release-apk
+        run: |
+          rm -rf android/app/build/outputs/apk/ release-apk/
 
       - name: Build Single Android APK
-        working-directory: android
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          chmod +x android/gradlew
+          ./android/gradlew -p android assembleDebug --no-daemon
 
-      - name: Package Single Flick_chat.apk
+      - name: Package & Verify Single Flick-chat.apk
+        shell: bash
         run: |
           set -euo pipefail
           mkdir -p release-apk
           APK_COUNT=$(find android/app/build/outputs/apk -type f -name "*.apk" | wc -l)
           if [ "$APK_COUNT" -ne 1 ]; then
-            echo "Expected exactly 1 APK, found $APK_COUNT"
-            find android/app/build/outputs/apk -type f -name "*.apk"
+            echo "ERROR: Expected exactly 1 APK, found $APK_COUNT"
+            find android/app/build/outputs/apk -type f -name "*.apk" || true
             exit 1
           fi
           APK_SRC=$(find android/app/build/outputs/apk -type f -name "*.apk")
-          cp "$APK_SRC" release-apk/Flick_chat.apk
-          rm -rf android/app/build/outputs/apk
-          test -s release-apk/Flick_chat.apk
-          unzip -tq release-apk/Flick_chat.apk
+          cp "$APK_SRC" release-apk/Flick-chat.apk
+          rm -rf android/app/build/outputs/apk/
+          test -f release-apk/Flick-chat.apk
+          test -s release-apk/Flick-chat.apk
+          unzip -tq release-apk/Flick-chat.apk
           REMAINING_APKS=$(find . -type f -name "*.apk" -not -path "./node_modules/*" | wc -l)
           if [ "$REMAINING_APKS" -ne 1 ]; then
-            echo "Expected only release-apk/Flick_chat.apk, found $REMAINING_APKS APKs"
+            echo "ERROR: Expected only release-apk/Flick-chat.apk, found $REMAINING_APKS APKs"
+            find . -type f -name "*.apk" -not -path "./node_modules/*" || true
             exit 1
           fi
-          ls -lh release-apk/Flick_chat.apk
+          ls -lh release-apk/Flick-chat.apk
 
-      - name: Upload Single Flick_chat.apk Artifact
+      - name: Upload Single Flick-chat.apk Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Flick_chat.apk
-          path: release-apk/Flick_chat.apk
+          name: Flick-chat.apk
+          path: release-apk/Flick-chat.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -92,10 +154,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: release-apk/Flick_chat.apk
+          files: release-apk/Flick-chat.apk
           name: FLICK CHAT ${{ github.ref_name }}
           body: |
             Automated build for FLICK CHAT.
-            - Single installable APK: Flick_chat.apk
+            - Single installable APK: Flick-chat.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
