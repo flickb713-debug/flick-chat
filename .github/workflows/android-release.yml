@@ -83,17 +83,17 @@ jobs:
             exit 1
           fi
 
-          if ! "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-37" "build-tools;37.0.0"; then
-            echo "ERROR: Failed to install required Android SDK packages (platform-tools, platforms;android-37, build-tools;37.0.0)."
-            echo "Available packages matching android-37 or build-tools;37:"
+          if ! "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-36" "build-tools;36.1.0"; then
+            echo "ERROR: Failed to install required Android SDK packages (platform-tools, platforms;android-36, build-tools;36.1.0)."
+            echo "Available packages matching android-36 or build-tools;36:"
             "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list | grep -E "platform-tools|platforms;android-3[5-9]|build-tools;3[5-9]" || true
             exit 1
           fi
 
           for required_dir in \
             "$SDK_ROOT/platform-tools" \
-            "$SDK_ROOT/platforms/android-37" \
-            "$SDK_ROOT/build-tools/37.0.0"; do
+            "$SDK_ROOT/platforms/android-36" \
+            "$SDK_ROOT/build-tools/36.1.0"; do
             if [ ! -d "$required_dir" ]; then
               echo "ERROR: Required Android SDK directory missing after installation: $required_dir"
               exit 1
@@ -106,7 +106,7 @@ jobs:
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
           echo "Verified Android SDK directories:"
-          ls -ld "$SDK_ROOT/platform-tools" "$SDK_ROOT/platforms/android-37" "$SDK_ROOT/build-tools/37.0.0"
+          ls -ld "$SDK_ROOT/platform-tools" "$SDK_ROOT/platforms/android-36" "$SDK_ROOT/build-tools/36.1.0"
 
       - name: Clean Stale APK Outputs
         run: |
