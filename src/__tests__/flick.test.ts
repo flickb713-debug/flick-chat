@@ -10,12 +10,14 @@ import {
   backfillFirebaseAuthenticatedRoleClaims,
   checkUsernameAndSuggest,
   createApiRouter,
+  isAllowedCorsOrigin,
   isVerifiedPrimeFlickOwner,
   validateSignupUsername,
   verifyFirebaseIdToken,
   type FirebaseAdminAuthLike,
   type FirebaseAdminUserRecordLike,
 } from '../../server';
+import { resolveApiUrl } from '../lib/apiConfig';
 import { AuthGate } from '../components/AuthGate';
 import { BottomNav } from '../components/BottomNav';
 import { BrandLogo } from '../components/BrandLogo';
@@ -2389,6 +2391,51 @@ describe('FLICK CHAT Discord Community & Group Settings Upgrade', () => {
     expect(homeHtml).toContain('Crimson Esports');
   });
 });
+
+describe('Capacitor Android APK Backend & Public Config Connectivity', () => {
+  it('allows Capacitor Android/iOS origins and rejects untrusted third-party CORS origins', async () => {
+    expect(isAllowedCorsOrigin('https://localhost')).toBe(true);
+    expect(isAllowedCorsOrigin('capacitor://localhost')).toBe(true);
+    expect(isAllowedCorsOrigin('http://localhost:3000')).toBe(true);
+    expect(isAllowedCorsOrigin('https://evil.example.com')).toBe(false);
+    expect(resolveApiUrl('api/auth/session')).toBe('/api/auth/session');
+
+    const app = express();
+    app.use('/api', createApiRouter());
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind test server');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const preflight = await fetch(`${baseUrl}/api/auth/session`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://localhost' },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get('access-control-allow-origin')).toBe('https://localhost');
+
+      const untrusted = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: 'https://evil.example.com' },
+      });
+      expect(untrusted.headers.get('access-control-allow-origin')).toBeNull();
+
+      const pubCfg = await fetch(`${baseUrl}/api/public-config`, {
+        headers: { Origin: 'https://localhost' },
+      });
+      expect(pubCfg.status).toBe(200);
+      expect(pubCfg.headers.get('access-control-allow-origin')).toBe('https://localhost');
+      const cfgJson = (await pubCfg.json()) as Record<string, unknown>;
+      expect(cfgJson.firebaseProjectId).toBe('flick-chat-ec260');
+      expect(Object.keys(cfgJson)).not.toContain('serviceRoleKey');
+      expect(Object.keys(cfgJson)).not.toContain('jwtSecret');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
 
 
 

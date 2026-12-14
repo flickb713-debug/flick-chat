@@ -22,6 +22,7 @@ import { initializeCapacitorRuntime } from './lib/capacitorBridge';
 import { firebaseAuth } from './lib/firebase';
 import {
   clearSupabaseBridgeToken,
+  initializeSupabaseFromRuntime,
   isFirebaseIdTokenValid,
   isSupabaseConfigured,
   setSupabaseBridgeToken,
@@ -331,6 +332,8 @@ export default function App() {
     let unsubscribeIdToken: (() => void) | undefined;
 
     const initAuth = async () => {
+      await initializeSupabaseFromRuntime();
+
       if (!firebaseAuth) {
         if (mounted) setAuthReady(true);
         return;
@@ -750,19 +753,22 @@ export default function App() {
             return;
           }
 
-          if (firebaseAuth?.currentUser && isSupabaseConfigured) {
-            let claimErrorNotice: string | null = null;
-            try {
-              const synced = await api.syncFirebaseSessionWithBackend(firebaseAuth.currentUser);
-              setProfile(synced.profile);
-              setSessionUserId(synced.profile.id);
-              if (!synced.hasAuthenticatedRoleClaim && synced.claimError) {
-                claimErrorNotice = synced.claimError;
-                setGlobalNotice(synced.claimError);
+          if (firebaseAuth?.currentUser) {
+            const supaOk = isSupabaseConfigured || (await initializeSupabaseFromRuntime());
+            if (supaOk) {
+              let claimErrorNotice: string | null = null;
+              try {
+                const synced = await api.syncFirebaseSessionWithBackend(firebaseAuth.currentUser);
+                setProfile(synced.profile);
+                setSessionUserId(synced.profile.id);
+                if (!synced.hasAuthenticatedRoleClaim && synced.claimError) {
+                  claimErrorNotice = synced.claimError;
+                  setGlobalNotice(synced.claimError);
+                }
+                await loadWorkspaceData(synced.profile.id);
+              } catch (err) {
+                setGlobalNotice(api.formatWorkspaceAuthError(err, claimErrorNotice));
               }
-              await loadWorkspaceData(synced.profile.id);
-            } catch (err) {
-              setGlobalNotice(api.formatWorkspaceAuthError(err, claimErrorNotice));
             }
           }
         }}

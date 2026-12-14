@@ -1,8 +1,10 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { resolveApiUrl } from './apiConfig';
 import { firebaseAuth, firebaseConfig } from './firebase';
 
 const rawUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() ?? '';
 const rawAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() ?? '';
+const PUBLIC_CONFIG_CACHE_KEY = 'flick_public_supabase_config';
 
 function isValidSupabaseUrl(url: string): boolean {
   if (!url || url.includes('YOUR_PROJECT_REF')) return false;
@@ -18,10 +20,14 @@ function isValidAnonKey(key: string): boolean {
   return Boolean(key && !key.includes('YOUR_SUPABASE_ANON_KEY') && key.length >= 20);
 }
 
-export const isSupabaseConfigured = isValidSupabaseUrl(rawUrl) && isValidAnonKey(rawAnonKey);
+let activeUrl = isValidSupabaseUrl(rawUrl) ? rawUrl : '';
+let activeAnonKey = isValidAnonKey(rawAnonKey) ? rawAnonKey : '';
+
+export let isSupabaseConfigured = isValidSupabaseUrl(activeUrl) && isValidAnonKey(activeAnonKey);
 
 let bridgeToken: string | null = null;
 let inFlightForceRefresh: { uid: string; promise: Promise<string | null> } | null = null;
+let runtimeInitPromise: Promise<boolean> | null = null;
 const configuredSupabaseClients = new WeakSet<SupabaseClient>();
 
 interface FirebaseJwtClaims {
@@ -342,7 +348,7 @@ const supabaseFetchWithDiagnostics: typeof fetch = async (input, init) => {
   const bearerValue = authHeader.toLowerCase().startsWith('bearer ')
     ? authHeader.slice(7).trim()
     : '';
-  const fellBackToAnonKey = Boolean(bearerValue && bearerValue === rawAnonKey);
+  const fellBackToAnonKey = Boolean(bearerValue && activeAnonKey && bearerValue === activeAnonKey);
   const tokenClaims =
     bearerValue && !fellBackToAnonKey
       ? inspectFirebaseIdTokenClaims(bearerValue, 0)
@@ -371,23 +377,106 @@ const supabaseFetchWithDiagnostics: typeof fetch = async (input, init) => {
   return response;
 };
 
-export const supabase: SupabaseClient | null = isSupabaseConfigured
-  ? (() => {
-      const client = createClient(rawUrl, rawAnonKey, {
-        accessToken: () => getFreshFirebaseIdToken(false),
-        global: {
-          fetch: supabaseFetchWithDiagnostics,
-        },
-        realtime: {
-          params: {
-            eventsPerSecond: 10,
-          },
-        },
+function createConfiguredSupabaseClient(url: string, anonKey: string): SupabaseClient {
+  const client = createClient(url, anonKey, {
+    accessToken: () => getFreshFirebaseIdToken(false),
+    global: {
+      fetch: supabaseFetchWithDiagnostics,
+    },
+    realtime: {
+      params: {
+        eventsPerSecond: 10,
+      },
+    },
+  });
+  configuredSupabaseClients.add(client);
+  if (bridgeToken) {
+    void client.realtime.setAuth(bridgeToken);
+  }
+  return client;
+}
+
+function readCachedPublicSupabaseConfig(): { url: string; anonKey: string } | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const cached = window.localStorage.getItem(PUBLIC_CONFIG_CACHE_KEY);
+    if (!cached) return null;
+    const parsed = JSON.parse(cached) as { url?: unknown; anonKey?: unknown };
+    const url = typeof parsed.url === 'string' ? parsed.url.trim() : '';
+    const anonKey = typeof parsed.anonKey === 'string' ? parsed.anonKey.trim() : '';
+    if (isValidSupabaseUrl(url) && isValidAnonKey(anonKey)) {
+      return { url, anonKey };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+function applyPublicSupabaseConfig(url: string, anonKey: string): boolean {
+  if (!isValidSupabaseUrl(url) || !isValidAnonKey(anonKey)) {
+    return false;
+  }
+  activeUrl = url;
+  activeAnonKey = anonKey;
+  supabase = createConfiguredSupabaseClient(url, anonKey);
+  isSupabaseConfigured = true;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(PUBLIC_CONFIG_CACHE_KEY, JSON.stringify({ url, anonKey }));
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+  return true;
+}
+
+const initialConfig = isSupabaseConfigured
+  ? { url: activeUrl, anonKey: activeAnonKey }
+  : readCachedPublicSupabaseConfig();
+
+if (initialConfig && !isSupabaseConfigured) {
+  activeUrl = initialConfig.url;
+  activeAnonKey = initialConfig.anonKey;
+  isSupabaseConfigured = true;
+}
+
+export let supabase: SupabaseClient | null =
+  initialConfig && isValidSupabaseUrl(initialConfig.url) && isValidAnonKey(initialConfig.anonKey)
+    ? createConfiguredSupabaseClient(initialConfig.url, initialConfig.anonKey)
+    : null;
+
+export async function initializeSupabaseFromRuntime(forceRetry = false): Promise<boolean> {
+  if (isSupabaseConfigured && supabase) {
+    return true;
+  }
+  if (runtimeInitPromise && !forceRetry) {
+    return runtimeInitPromise;
+  }
+
+  runtimeInitPromise = (async () => {
+    try {
+      const res = await fetch(resolveApiUrl('/api/public-config'), {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
       });
-      configuredSupabaseClients.add(client);
-      return client;
-    })()
-  : null;
+      if (!res.ok) return false;
+      const body = (await res.json().catch(() => ({}))) as {
+        supabaseUrl?: unknown;
+        supabaseAnonKey?: unknown;
+      };
+      const url = typeof body.supabaseUrl === 'string' ? body.supabaseUrl.trim() : '';
+      const anonKey = typeof body.supabaseAnonKey === 'string' ? body.supabaseAnonKey.trim() : '';
+      return applyPublicSupabaseConfig(url, anonKey);
+    } catch {
+      return false;
+    } finally {
+      runtimeInitPromise = null;
+    }
+  })();
+
+  return runtimeInitPromise;
+}
 
 export function isConfiguredSupabaseClient(
   client: SupabaseClient | null | undefined

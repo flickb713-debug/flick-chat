@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 import { isFirebaseConfigured } from '../lib/firebase';
-import { isSupabaseConfigured } from '../lib/supabase';
+import { initializeSupabaseFromRuntime, isSupabaseConfigured } from '../lib/supabase';
 import {
   isValidEmail,
   sanitizeUsernameInput,
@@ -107,11 +107,34 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [successKind, setSuccessKind] = useState<'login' | 'signup' | null>(initialSuccessKind);
   const [syncedProfile, setSyncedProfile] = useState<Profile | undefined>(undefined);
 
+  const [supabaseReady, setSupabaseReady] = useState(isSupabaseConfigured);
+
   const submitLockRef = useRef(false);
   const usernameAbortRef = useRef<AbortController | null>(null);
   const usernameSeqRef = useRef(0);
 
-  const backendReady = isFirebaseConfigured && isSupabaseConfigured;
+  useEffect(() => {
+    if (isSupabaseConfigured) {
+      setSupabaseReady(true);
+      return;
+    }
+    let active = true;
+    const hydrate = () => {
+      void initializeSupabaseFromRuntime(true).then((ok) => {
+        if (active && (ok || isSupabaseConfigured)) {
+          setSupabaseReady(true);
+        }
+      });
+    };
+    hydrate();
+    window.addEventListener('online', hydrate);
+    return () => {
+      active = false;
+      window.removeEventListener('online', hydrate);
+    };
+  }, []);
+
+  const backendReady = isFirebaseConfigured && (supabaseReady || isSupabaseConfigured);
 
   const verifyUsernameLive = useCallback(async (candidate: string) => {
     usernameAbortRef.current?.abort();
@@ -507,7 +530,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           <BrandLogo size="lg" layout="stacked" />
         </div>
 
-        {!isSupabaseConfigured && (
+        {!supabaseReady && !isSupabaseConfigured && (
           <div className="rounded-2xl border border-[#DC2626]/50 bg-[#111113] p-4 text-xs text-[#B3B3B3] flex items-start gap-3">
             <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
             <p className="leading-relaxed">

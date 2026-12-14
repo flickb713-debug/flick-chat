@@ -13,13 +13,16 @@ import {
   updateProfile as firebaseUpdateProfile,
   type User as FirebaseUser,
 } from 'firebase/auth';
+import { getApiBaseUrl, isNativeApp, resolveApiUrl } from '../lib/apiConfig';
 import { firebaseAuth, googleAuthProvider } from '../lib/firebase';
 import {
   clearSupabaseBridgeToken,
   getFreshFirebaseIdToken,
   getLastSupabaseRequestDiagnostic,
+  initializeSupabaseFromRuntime,
   inspectFirebaseIdTokenClaims,
   isConfiguredSupabaseClient,
+  isSupabaseConfigured,
   logSafeFirebaseTokenDiagnostics,
   setSupabaseBridgeToken,
   supabase,
@@ -110,6 +113,10 @@ export function formatFirebaseAuthError(err: unknown): string {
         return 'For your security, please log out and log back in before performing this action.';
       case 'auth/network-request-failed':
         return 'Network error while contacting Firebase Authentication.';
+      case 'auth/unauthorized-domain':
+        return 'This app origin is not listed under Firebase Authentication Authorized Domains.';
+      case 'auth/operation-not-supported-in-this-environment':
+        return 'This sign-in method is not supported in this mobile WebView. Use Email & Password to sign in.';
       case 'auth/operation-not-allowed':
         return 'This sign-in method is not enabled in Firebase Authentication Console yet.';
       default:
@@ -197,7 +204,7 @@ export async function checkUsernameAvailability(
   }
 
   const res = await fetch(
-    `/api/auth/username-check?username=${encodeURIComponent(username)}`,
+    resolveApiUrl(`/api/auth/username-check?username=${encodeURIComponent(username)}`),
     { method: 'GET', signal }
   );
   const data = (await res.json().catch(() => ({}))) as Partial<UsernameCheckResult> & {
@@ -255,11 +262,15 @@ export async function syncFirebaseSessionWithBackend(
   hasAuthenticatedRoleClaim: boolean;
   claimError: string | null;
 }> {
+  if (!isSupabaseConfigured) {
+    await initializeSupabaseFromRuntime();
+  }
+
   const idToken =
     (await getFreshFirebaseIdToken(false)) ?? (await fbUser.getIdToken(false));
   const initialDiag = inspectFirebaseIdTokenClaims(idToken, 5_000);
 
-  const response = await fetch('/api/auth/session', {
+  const response = await fetch(resolveApiUrl('/api/auth/session'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -419,8 +430,10 @@ export async function sendPasswordReset(email: string): Promise<void> {
     throw new Error('Enter a valid email address to reset your password.');
   }
   try {
+    const baseUrl = isNativeApp() ? getApiBaseUrl() : '';
+    const resetContinueUrl = baseUrl ? `${baseUrl}/home` : `${window.location.origin}/home`;
     await sendPasswordResetEmail(auth, email.trim(), {
-      url: `${window.location.origin}/home`,
+      url: resetContinueUrl,
     });
   } catch (err) {
     throw new Error(formatFirebaseAuthError(err));
@@ -443,9 +456,21 @@ export async function signInWithGoogle(): Promise<{
       redirecting: false,
     };
   } catch (err) {
-    if (err instanceof FirebaseError && err.code === 'auth/popup-blocked') {
-      await signInWithRedirect(auth, googleAuthProvider);
-      return { profile: null, isNewUser: false, redirecting: true };
+    if (err instanceof FirebaseError) {
+      if (isNativeApp()) {
+        if (
+          err.code === 'auth/popup-blocked' ||
+          err.code === 'auth/operation-not-supported-in-this-environment' ||
+          err.code === 'auth/unauthorized-domain'
+        ) {
+          throw new Error(
+            'Google web popup sign-in is blocked inside Android WebView. Please sign in with Email & Password in the Android app.'
+          );
+        }
+      } else if (err.code === 'auth/popup-blocked') {
+        await signInWithRedirect(auth, googleAuthProvider);
+        return { profile: null, isNewUser: false, redirecting: true };
+      }
     }
     throw new Error(formatFirebaseAuthError(err));
   }
@@ -474,7 +499,7 @@ export async function signOutAccount(): Promise<void> {
   try {
     if (auth.currentUser) {
       const idToken = await auth.currentUser.getIdToken();
-      await fetch('/api/auth/presence', {
+      await fetch(resolveApiUrl('/api/auth/presence'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -513,7 +538,7 @@ export async function deleteMyAccount(): Promise<void> {
   }
 
   const idToken = await user.getIdToken();
-  const res = await fetch('/api/auth/account', {
+  const res = await fetch(resolveApiUrl('/api/auth/account'), {
     method: 'DELETE',
     headers: {
       Authorization: `Bearer ${idToken}`,
@@ -606,7 +631,7 @@ export async function updateMyProfile(
   const fbUser = firebaseAuth?.currentUser;
   if (fbUser) {
     const idToken = await fbUser.getIdToken();
-    const res = await fetch('/api/profile', {
+    const res = await fetch(resolveApiUrl('/api/profile'), {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -1057,7 +1082,7 @@ async function fetchGroupApi<T>(path: string, init: RequestInit = {}): Promise<T
     if (init.body && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
     }
-    return fetch(`/api/groups${path}`, {
+    return fetch(resolveApiUrl(`/api/groups${path}`), {
       ...init,
       headers,
     });

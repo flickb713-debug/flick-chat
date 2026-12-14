@@ -646,11 +646,76 @@ export interface ApiRouterDeps {
   supabaseAdminClient?: SupabaseClient | null;
 }
 
+export function isAllowedCorsOrigin(origin: string | undefined): boolean {
+  if (!origin) return false;
+  const trimmed = origin.trim();
+  if (!trimmed) return false;
+
+  const staticAllowed = new Set<string>([
+    'https://localhost',
+    'http://localhost',
+    'capacitor://localhost',
+    'ionic://localhost',
+    'https://ais-pre-to4rkbhprtekdgk4ou2wmv-402179108700.asia-northeast1.run.app',
+    'https://ais-dev-to4rkbhprtekdgk4ou2wmv-402179108700.asia-northeast1.run.app',
+  ]);
+
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl) {
+    try {
+      staticAllowed.add(new URL(appUrl).origin);
+    } catch {
+      // Ignore invalid APP_URL
+    }
+  }
+
+  const extraOrigins = process.env.CORS_ALLOWED_ORIGINS?.split(',') ?? [];
+  for (const item of extraOrigins) {
+    const clean = item.trim();
+    if (clean) staticAllowed.add(clean);
+  }
+
+  if (staticAllowed.has(trimmed)) {
+    return true;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+}
+
 export function createApiRouter(
   verifier: (token: string) => Promise<VerifiedFirebaseUser> = verifyFirebaseIdToken,
   deps: ApiRouterDeps = {}
 ) {
   const router = express.Router();
+
+  router.use((req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (origin && isAllowedCorsOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Max-Age', '86400');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   router.use(express.json({ limit: '64kb' }));
 
   const resolveSupabaseAdmin = (): SupabaseClient | null =>
@@ -710,6 +775,28 @@ export function createApiRouter(
     }
     next();
   };
+
+  // Safe browser/APK public client config (strictly non-secret public values only)
+  router.get('/public-config', (_req, res) => {
+    const supabaseUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+    const supabaseAnonKey = (
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_PUBLISHABLE_KEY ||
+      ''
+    ).trim();
+    const validUrl =
+      supabaseUrl && !supabaseUrl.includes('YOUR_PROJECT_REF') ? supabaseUrl : '';
+    const validKey =
+      supabaseAnonKey && !supabaseAnonKey.includes('YOUR_SUPABASE_ANON_KEY')
+        ? supabaseAnonKey
+        : '';
+
+    res.json({
+      supabaseUrl: validUrl,
+      supabaseAnonKey: validKey,
+      firebaseProjectId: FIREBASE_PROJECT_ID,
+    });
+  });
 
   router.get('/health', (_req, res) => {
     const hasServiceRole = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY?.trim());
