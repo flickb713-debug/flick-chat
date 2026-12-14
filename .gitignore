@@ -2,6 +2,10 @@ node_modules/
 build/
 dist/
 coverage/
+release-apk/
+android/app/build/
+android/.gradle/
+*.apk
 .DS_Store
 *.log
 .env*
