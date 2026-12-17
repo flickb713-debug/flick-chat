@@ -23,7 +23,6 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption;
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption;
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential;
-import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException;
 import java.util.concurrent.Executor;
 
 @CapacitorPlugin(name = "FlickGoogleAuth")
@@ -167,8 +166,8 @@ public class FlickGoogleAuthPlugin extends Plugin {
                     }
                     call.resolve(ret);
                     return;
-                } catch (GoogleIdTokenParsingException e) {
-                    call.reject("Unable to parse Google ID token response.", "PARSE_ERROR");
+                } catch (Exception e) {
+                    call.reject("Unable to parse Google ID token response: " + e.getMessage(), "PARSE_ERROR");
                     return;
                 }
             }
