@@ -73,6 +73,11 @@ jobs:
 
           echo "Public Vite build configuration verified (Supabase + Firebase present; server-only secrets excluded)."
 
+      - name: Generate google-services.json for Android
+        env:
+          VITE_GOOGLE_WEB_CLIENT_ID: ${{ secrets.VITE_GOOGLE_WEB_CLIENT_ID || vars.VITE_GOOGLE_WEB_CLIENT_ID }}
+        run: node scripts/generate-google-services.cjs
+
       - name: Build Web Application
         env:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}

@@ -35,9 +35,11 @@ export function isNativeApp(): boolean {
 
 export function getApiBaseUrl(): string {
   const normalized = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL as string | undefined);
-  if (!normalized) return '';
+  if (!normalized) {
+    return 'https://flick-chat.ethiodeploy.app';
+  }
   if (isNativeApp() && isAiStudioPreviewUrl(normalized)) {
-    return '';
+    return 'https://flick-chat.ethiodeploy.app';
   }
   return normalized;
 }
@@ -45,13 +47,8 @@ export function getApiBaseUrl(): string {
 export function resolveApiUrl(path: string): string {
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const baseUrl = getApiBaseUrl();
-  if (baseUrl) {
-    return `${baseUrl}${normalizedPath}`;
-  }
   if (isNativeApp()) {
-    throw new Error(
-      'Backend API URL is not configured for Android. Set VITE_API_BASE_URL to your EthioDeploy backend URL before building the APK.'
-    );
+    return `${baseUrl || 'https://flick-chat.ethiodeploy.app'}${normalizedPath}`;
   }
   return normalizedPath;
 }
