@@ -13,9 +13,10 @@ function generateGoogleServices() {
   }
 
   const projectId = firebaseConfig.projectId || process.env.VITE_FIREBASE_PROJECT_ID || 'flick-chat-ec260';
-  const messagingSenderId = firebaseConfig.messagingSenderId || '41555563991';
+  const messagingSenderId = firebaseConfig.messagingSenderId || process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '41555563991';
   const appId = firebaseConfig.appId || process.env.VITE_FIREBASE_APP_ID || '1:41555563991:web:347ea6536e7f6b20936792';
-  const storageBucket = firebaseConfig.storageBucket || `${projectId}.firebasestorage.app`;
+  const storageBucket = firebaseConfig.storageBucket || process.env.VITE_FIREBASE_STORAGE_BUCKET || `${projectId}.firebasestorage.app`;
+  const apiKey = firebaseConfig.apiKey || process.env.VITE_FIREBASE_API_KEY || 'AIzaSyCSIiF9x5KuqmWYti-v_Ayh8JvLbf70nuU';
   
   const projectNumber = messagingSenderId;
   const webClientId = process.env.VITE_GOOGLE_WEB_CLIENT_ID || `${projectNumber}-placeholder.apps.googleusercontent.com`;
@@ -23,6 +24,7 @@ function generateGoogleServices() {
   const googleServicesJson = {
     "project_info": {
       "project_number": projectNumber,
+      "firebase_url": `https://${projectId}.firebaseio.com`,
       "project_id": projectId,
       "storage_bucket": storageBucket
     },
@@ -40,8 +42,17 @@ function generateGoogleServices() {
             "client_type": 3
           }
         ],
+        "api_key": [
+          {
+            "current_key": apiKey
+          }
+        ],
         "services": {
+          "analytics_service": {
+            "status": 1
+          },
           "appinvite_service": {
+            "status": 1,
             "other_platform_oauth_client": []
           }
         }
@@ -61,3 +72,4 @@ function generateGoogleServices() {
 }
 
 generateGoogleServices();
+
