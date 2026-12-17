@@ -87,10 +87,14 @@ cd android && ./gradlew assembleDebug
 In your GitHub repository **Settings → Secrets and variables → Actions** (Secrets or Variables), configure ONLY these public frontend `VITE_*` variables required by `npm run build` for the APK:
 - `VITE_SUPABASE_URL` (required)
 - `VITE_SUPABASE_ANON_KEY` (required)
-- `VITE_API_BASE_URL` (recommended: your public EthioDeploy backend URL, e.g. `https://your-app.ethiodeploy.com`)
+- `VITE_API_BASE_URL` (required for Android APK: your production EthioDeploy backend URL, e.g. `https://your-app.ethiodeploy.com` — never an `ais-dev-*.run.app` URL)
+- `VITE_GOOGLE_WEB_CLIENT_ID` (required for native in-app Google Sign-In via Android Credential Manager: your Firebase project's OAuth 2.0 Web Client ID `*.apps.googleusercontent.com`)
 - Optional Firebase public web overrides (defaults already load from `firebase-applet-config.json`): `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_MEASUREMENT_ID`
 
 **Never** add server-only secrets (`SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`) to GitHub Actions Android APK build steps or prefix them with `VITE_`—keep those strictly on your EthioDeploy Node.js backend.
 
-For Google Sign-In and Firebase on native Android APK builds, register the Android package (`com.flickchat.app`) with its SHA-1 fingerprint in Firebase Console and place `google-services.json` in `android/app/google-services.json`.
+For native Android Google Sign-In (`FlickGoogleAuthPlugin`) to work in the APK without Chrome redirect loops:
+1. Ensure database migration `supabase/migrations/010_profile_dob_and_auth_upgrade.sql` has been applied in Supabase SQL Editor.
+2. In Firebase Console (`flick-chat-ec260`) -> Project Settings -> Your Android App (`com.flickchat.app`), add BOTH your signing **SHA-1** and **SHA-256** fingerprints.
+3. Set `VITE_GOOGLE_WEB_CLIENT_ID` in GitHub Actions Secrets/Variables (and/or place `google-services.json` in `android/app/google-services.json`).
 

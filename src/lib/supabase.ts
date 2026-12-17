@@ -1,5 +1,10 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { getApiBaseUrl, isNativeApp, resolveApiUrl } from './apiConfig';
+import {
+  apiFetchWithRetry,
+  formatNetworkFetchError,
+  getApiBaseUrl,
+  isNativeApp,
+} from './apiConfig';
 import { firebaseAuth, firebaseConfig } from './firebase';
 
 const rawUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() ?? '';
@@ -22,6 +27,12 @@ function isValidAnonKey(key: string): boolean {
 
 let activeUrl = isValidSupabaseUrl(rawUrl) ? rawUrl : '';
 let activeAnonKey = isValidAnonKey(rawAnonKey) ? rawAnonKey : '';
+let activeGoogleWebClientId =
+  ((import.meta.env.VITE_GOOGLE_WEB_CLIENT_ID as string | undefined)?.trim() ?? '');
+
+export function getGoogleWebClientId(): string {
+  return activeGoogleWebClientId;
+}
 
 export function hasValidSupabaseUrl(): boolean {
   return isValidSupabaseUrl(activeUrl);
@@ -379,10 +390,16 @@ const supabaseFetchWithDiagnostics: typeof fetch = async (input, init) => {
 
   lastSupabaseRequestDiagnostic = diagnostic;
 
-  const response = await fetch(input, init);
-  diagnostic.httpStatus = response.status;
-  lastSupabaseRequestDiagnostic = diagnostic;
-  return response;
+  try {
+    const response = await fetch(input, init);
+    diagnostic.httpStatus = response.status;
+    lastSupabaseRequestDiagnostic = diagnostic;
+    return response;
+  } catch (err) {
+    diagnostic.httpStatus = 0;
+    lastSupabaseRequestDiagnostic = diagnostic;
+    throw new Error(formatNetworkFetchError(err, 'Supabase'));
+  }
 };
 
 function createConfiguredSupabaseClient(url: string, anonKey: string): SupabaseClient {
@@ -455,11 +472,11 @@ export let supabase: SupabaseClient | null =
     : null;
 
 export async function initializeSupabaseFromRuntime(forceRetry = false): Promise<boolean> {
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && (!isNativeApp() || activeGoogleWebClientId)) {
     return true;
   }
   if (isNativeApp() && !getApiBaseUrl()) {
-    return false;
+    return isSupabaseConfigured && Boolean(supabase);
   }
   if (runtimeInitPromise && !forceRetry) {
     return runtimeInitPromise;
@@ -467,20 +484,31 @@ export async function initializeSupabaseFromRuntime(forceRetry = false): Promise
 
   runtimeInitPromise = (async () => {
     try {
-      const res = await fetch(resolveApiUrl('/api/public-config'), {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      });
-      if (!res.ok) return false;
+      const res = await apiFetchWithRetry(
+        '/api/public-config',
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        },
+        { retries: 1, timeoutMs: 8_000, contextLabel: 'FLICK CHAT backend' }
+      );
+      if (!res.ok) return isSupabaseConfigured && Boolean(supabase);
       const body = (await res.json().catch(() => ({}))) as {
         supabaseUrl?: unknown;
         supabaseAnonKey?: unknown;
+        googleWebClientId?: unknown;
       };
+      if (typeof body.googleWebClientId === 'string' && body.googleWebClientId.trim()) {
+        activeGoogleWebClientId = body.googleWebClientId.trim();
+      }
+      if (isSupabaseConfigured && supabase) {
+        return true;
+      }
       const url = typeof body.supabaseUrl === 'string' ? body.supabaseUrl.trim() : '';
       const anonKey = typeof body.supabaseAnonKey === 'string' ? body.supabaseAnonKey.trim() : '';
       return applyPublicSupabaseConfig(url, anonKey);
     } catch {
-      return false;
+      return isSupabaseConfigured && Boolean(supabase);
     } finally {
       runtimeInitPromise = null;
     }

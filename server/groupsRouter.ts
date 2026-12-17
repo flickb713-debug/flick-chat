@@ -271,20 +271,84 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
   async function resolveCallerProfile(req: GroupsAuthenticatedRequest, supabase: SupabaseClient) {
     const fbUser = req.firebaseUser;
     if (!fbUser) return null;
-    const { data, error } = await supabase
+    const colsWithUsername = 'id, display_name, username, avatar_url, app_role, status, firebase_uid, email';
+    const colsLegacy = 'id, display_name, flick_id, avatar_url, app_role, status, firebase_uid, email';
+
+    const primary = await supabase
       .from('profiles')
-      .select('id, display_name, username, avatar_url, app_role, status')
+      .select(colsWithUsername)
       .eq('firebase_uid', fbUser.uid)
       .maybeSingle();
-    if (error || !data) return null;
-    return data as {
-      id: string;
-      display_name: string;
-      username?: string | null;
-      avatar_url?: string | null;
-      app_role?: string | null;
-      status?: string;
-    };
+
+    if (!primary.error && primary.data) {
+      return primary.data as {
+        id: string;
+        display_name: string;
+        username?: string | null;
+        flick_id?: string | null;
+        avatar_url?: string | null;
+        app_role?: string | null;
+        status?: string;
+      };
+    }
+
+    if (primary.error && isMissingMigration009TableError(primary.error)) {
+      const legacy = await supabase
+        .from('profiles')
+        .select(colsLegacy)
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+      if (!legacy.error && legacy.data) {
+        return legacy.data as {
+          id: string;
+          display_name: string;
+          username?: string | null;
+          flick_id?: string | null;
+          avatar_url?: string | null;
+          app_role?: string | null;
+          status?: string;
+        };
+      }
+    }
+
+    if (fbUser.emailVerified && fbUser.email) {
+      let byEmailRes = await supabase
+        .from('profiles')
+        .select(colsWithUsername)
+        .ilike('email', fbUser.email.trim())
+        .limit(1)
+        .maybeSingle();
+
+      if (byEmailRes.error && isMissingMigration009TableError(byEmailRes.error)) {
+        byEmailRes = (await supabase
+          .from('profiles')
+          .select(colsLegacy)
+          .ilike('email', fbUser.email.trim())
+          .limit(1)
+          .maybeSingle()) as unknown as typeof byEmailRes;
+      }
+
+      const byEmail = byEmailRes.data;
+      if (!byEmailRes.error && byEmail && (!byEmail.firebase_uid || byEmail.firebase_uid === fbUser.uid)) {
+        if (!byEmail.firebase_uid) {
+          await supabase
+            .from('profiles')
+            .update({ firebase_uid: fbUser.uid })
+            .eq('id', byEmail.id);
+        }
+        return byEmail as {
+          id: string;
+          display_name: string;
+          username?: string | null;
+          flick_id?: string | null;
+          avatar_url?: string | null;
+          app_role?: string | null;
+          status?: string;
+        };
+      }
+    }
+
+    return null;
   }
 
   async function getGroupContext(
@@ -333,8 +397,9 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
     const roles = rolesRes.error ? [] : ((rolesRes.data ?? []) as Array<Record<string, any>>);
     const isBanned = !banRes.error && Boolean(banRes.data);
+    const isCreatorOwner = group.created_by === callerId;
 
-    if (!member || isBanned) {
+    if (isBanned) {
       return {
         group,
         member: member ?? null,
@@ -344,20 +409,63 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       };
     }
 
-    const roleSlug = (VALID_ROLES.has(member.role) ? member.role : 'member') as GroupRole;
+    let resolvedMember = member;
+    if (isCreatorOwner && (!resolvedMember || resolvedMember.role !== 'owner')) {
+      const { data: repaired } = await supabase
+        .from('conversation_members')
+        .upsert(
+          {
+            conversation_id: groupId,
+            user_id: callerId,
+            role: 'owner',
+            can_post_announcements: true,
+          },
+          { onConflict: 'conversation_id,user_id' }
+        )
+        .select('*')
+        .maybeSingle();
+      resolvedMember = repaired ?? {
+        conversation_id: groupId,
+        user_id: callerId,
+        role: 'owner',
+        can_post_announcements: true,
+      };
+    }
+
+    if (!resolvedMember) {
+      return {
+        group,
+        member: null,
+        roles,
+        permissions: { ...DEFAULT_ROLE_PERMISSIONS.member },
+        isBanned: false,
+      };
+    }
+
+    const normalizedRawRole =
+      typeof resolvedMember.role === 'string'
+        ? resolvedMember.role.trim().toLowerCase()
+        : 'member';
+    const roleSlug = (
+      isCreatorOwner
+        ? 'owner'
+        : VALID_ROLES.has(normalizedRawRole as GroupRole)
+        ? normalizedRawRole
+        : 'member'
+    ) as GroupRole;
     const systemRoleRow = roles.find((r) => r.slug === roleSlug) ?? null;
-    const customRoleRow = member.custom_role_id
-      ? roles.find((r) => r.id === member.custom_role_id) ?? null
+    const customRoleRow = resolvedMember.custom_role_id
+      ? roles.find((r) => r.id === resolvedMember.custom_role_id) ?? null
       : null;
 
     const permissions = computeEffectivePermissions({
       role: roleSlug,
-      canPostAnnouncements: Boolean(member.can_post_announcements),
+      canPostAnnouncements: Boolean(resolvedMember.can_post_announcements),
       systemRoleRow,
       customRoleRow,
     });
 
-    return { group, member, roles, permissions, isBanned };
+    return { group, member: { ...resolvedMember, role: roleSlug }, roles, permissions, isBanned };
   }
 
   async function recordAudit(
@@ -388,12 +496,18 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
   async function fetchProfilesMap(supabase: SupabaseClient, ids: string[]) {
     const unique = Array.from(new Set(ids.filter(Boolean)));
     if (unique.length === 0) return new Map<string, Record<string, unknown>>();
-    const { data } = await supabase
-      .from('profiles')
-      .select('id, flick_id, username, display_name, avatar_url, banner_url, bio, status, show_online_status, last_seen_at, created_at')
-      .in('id', unique);
+    const colsWithUsername =
+      'id, flick_id, username, display_name, avatar_url, banner_url, bio, status, show_online_status, last_seen_at, created_at';
+    const colsLegacy =
+      'id, flick_id, display_name, avatar_url, banner_url, bio, status, show_online_status, last_seen_at, created_at';
+    const primary = await supabase.from('profiles').select(colsWithUsername).in('id', unique);
+    let rows = primary.data as Array<Record<string, unknown>> | null;
+    if (primary.error && isMissingMigration009TableError(primary.error)) {
+      const legacy = await supabase.from('profiles').select(colsLegacy).in('id', unique);
+      rows = legacy.data as Array<Record<string, unknown>> | null;
+    }
     const map = new Map<string, Record<string, unknown>>();
-    for (const row of (data ?? []) as Array<Record<string, unknown>>) {
+    for (const row of rows ?? []) {
       map.set(String(row.id), row);
     }
     return map;
@@ -1008,6 +1122,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
       const enrichedMembers = members.map((m) => ({
         ...m,
+        role: m.user_id === ctx.group!.created_by ? 'owner' : m.role,
         profile: profileMap.get(m.user_id),
         custom_role: m.custom_role_id ? roleById.get(m.custom_role_id) ?? null : null,
       }));
@@ -1104,10 +1219,47 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     }
     const body = (req.body ?? {}) as Record<string, unknown>;
     const bodyKeys = Object.keys(body);
-    const touchesBadges = 'is_verified' in body || 'is_featured' in body;
-    const onlyBadgeUpdate =
-      bodyKeys.length > 0 &&
-      bodyKeys.every((k) => k === 'is_verified' || k === 'is_featured');
+    if (bodyKeys.length === 0) {
+      res.status(400).json({ error: 'No group settings fields provided.' });
+      return;
+    }
+
+    const immutableKeys = ['id', 'type', 'dm_pair_key', 'created_by', 'created_at', 'invite_code'];
+    if (bodyKeys.some((k) => immutableKeys.includes(k))) {
+      res.status(403).json({ error: 'Forbidden: immutable or restricted conversation fields cannot be updated here.' });
+      return;
+    }
+
+    const infoKeys = new Set([
+      'name',
+      'description',
+      'icon_url',
+      'banner_url',
+      'accent_color',
+      'icon_emoji',
+      'category',
+    ]);
+    const settingsKeys = new Set([
+      'is_public',
+      'discoverable',
+      'require_approval',
+      'voice_room_enabled',
+      'announcements_only',
+      'privacy_level',
+      'default_notifications',
+      'slowmode_seconds',
+    ]);
+    const badgeKeys = new Set(['is_verified', 'is_featured']);
+
+    const touchesBadges = bodyKeys.some((k) => badgeKeys.has(k));
+    const touchesInfo = bodyKeys.some((k) => infoKeys.has(k));
+    const touchesSettings = bodyKeys.some((k) => settingsKeys.has(k));
+    const hasRecognizedKey = touchesBadges || touchesInfo || touchesSettings;
+
+    if (!hasRecognizedKey) {
+      res.status(400).json({ error: 'No valid group settings fields provided.' });
+      return;
+    }
 
     const isPlatformAdmin = touchesBadges
       ? await deps.isVerifiedPlatformAdmin(req.firebaseUser!, supabase)
@@ -1120,8 +1272,13 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       return;
     }
 
-    if (!onlyBadgeUpdate && !ctx.permissions.edit_group_info && !ctx.permissions.manage_group_settings) {
-      res.status(403).json({ error: 'Forbidden: missing permission to update group settings.' });
+    if (touchesInfo && !ctx.permissions.edit_group_info) {
+      res.status(403).json({ error: 'Forbidden: missing edit_group_info permission.' });
+      return;
+    }
+
+    if (touchesSettings && !ctx.permissions.manage_group_settings) {
+      res.status(403).json({ error: 'Forbidden: missing manage_group_settings permission.' });
       return;
     }
 
@@ -1129,90 +1286,216 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       updated_at: new Date().toISOString(),
     };
 
-    if (typeof body.name === 'string') {
+    if ('name' in body) {
+      if (typeof body.name !== 'string') {
+        res.status(400).json({ error: 'Group name must be a text string.' });
+        return;
+      }
       const clean = body.name.trim();
       if (clean.length < 2 || clean.length > 48) {
         res.status(400).json({ error: 'Group name must be between 2 and 48 characters.' });
         return;
       }
-      if (!ctx.permissions.edit_group_info) {
-        res.status(403).json({ error: 'Missing edit_group_info permission.' });
-        return;
-      }
       updatePayload.name = clean;
     }
 
-    if (typeof body.description === 'string') {
+    if ('description' in body) {
+      if (typeof body.description !== 'string') {
+        res.status(400).json({ error: 'Group description must be a text string.' });
+        return;
+      }
       updatePayload.description = body.description.trim().slice(0, 300);
     }
+
     if ('icon_url' in body) {
-      updatePayload.icon_url = body.icon_url === null ? null : isSafeHttpUrl(body.icon_url);
+      if (body.icon_url === null) {
+        updatePayload.icon_url = null;
+      } else {
+        const safeUrl = isSafeHttpUrl(body.icon_url);
+        if (!safeUrl) {
+          res.status(400).json({ error: 'Invalid group icon URL.' });
+          return;
+        }
+        updatePayload.icon_url = safeUrl;
+      }
     }
+
     if ('banner_url' in body) {
-      updatePayload.banner_url = body.banner_url === null ? null : isSafeHttpUrl(body.banner_url);
+      if (body.banner_url === null) {
+        updatePayload.banner_url = null;
+      } else {
+        const safeUrl = isSafeHttpUrl(body.banner_url);
+        if (!safeUrl) {
+          res.status(400).json({ error: 'Invalid group banner URL.' });
+          return;
+        }
+        updatePayload.banner_url = safeUrl;
+      }
     }
-    if (typeof body.accent_color === 'string' && /^#[0-9A-Fa-f]{6}$/.test(body.accent_color)) {
+
+    if ('accent_color' in body) {
+      if (typeof body.accent_color !== 'string' || !/^#[0-9A-Fa-f]{6}$/.test(body.accent_color)) {
+        res.status(400).json({ error: 'Accent color must be a valid 6-digit hex color.' });
+        return;
+      }
       updatePayload.accent_color = body.accent_color;
     }
+
     if ('icon_emoji' in body) {
+      if (body.icon_emoji !== null && typeof body.icon_emoji !== 'string') {
+        res.status(400).json({ error: 'Invalid group icon emoji.' });
+        return;
+      }
       updatePayload.icon_emoji =
         typeof body.icon_emoji === 'string' ? body.icon_emoji.trim().slice(0, 8) || null : null;
     }
-    if (typeof body.category === 'string' && VALID_CATEGORIES.has(body.category)) {
+
+    if ('category' in body) {
+      if (typeof body.category !== 'string' || !VALID_CATEGORIES.has(body.category)) {
+        res.status(400).json({ error: 'Invalid community category.' });
+        return;
+      }
       updatePayload.category = body.category;
     }
-    if (typeof body.is_public === 'boolean') {
-      if (!ctx.permissions.manage_group_settings) {
-        res.status(403).json({ error: 'Missing manage_group_settings permission.' });
+
+    if ('is_public' in body) {
+      if (typeof body.is_public !== 'boolean') {
+        res.status(400).json({ error: 'is_public must be a boolean.' });
         return;
       }
       updatePayload.is_public = body.is_public;
     }
-    if (typeof body.discoverable === 'boolean') {
+
+    if ('discoverable' in body) {
+      if (typeof body.discoverable !== 'boolean') {
+        res.status(400).json({ error: 'discoverable must be a boolean.' });
+        return;
+      }
       updatePayload.discoverable = body.discoverable;
     }
-    if (typeof body.require_approval === 'boolean') {
+
+    if ('require_approval' in body) {
+      if (typeof body.require_approval !== 'boolean') {
+        res.status(400).json({ error: 'require_approval must be a boolean.' });
+        return;
+      }
       updatePayload.require_approval = body.require_approval;
     }
-    if (typeof body.voice_room_enabled === 'boolean') {
+
+    if ('voice_room_enabled' in body) {
+      if (typeof body.voice_room_enabled !== 'boolean') {
+        res.status(400).json({ error: 'voice_room_enabled must be a boolean.' });
+        return;
+      }
       updatePayload.voice_room_enabled = body.voice_room_enabled;
     }
-    if (typeof body.announcements_only === 'boolean') {
+
+    if ('announcements_only' in body) {
+      if (typeof body.announcements_only !== 'boolean') {
+        res.status(400).json({ error: 'announcements_only must be a boolean.' });
+        return;
+      }
       updatePayload.announcements_only = body.announcements_only;
     }
-    if (
-      body.privacy_level === 'open' ||
-      body.privacy_level === 'approval' ||
-      body.privacy_level === 'invite_only'
-    ) {
+
+    if ('privacy_level' in body) {
+      if (
+        body.privacy_level !== 'open' &&
+        body.privacy_level !== 'approval' &&
+        body.privacy_level !== 'invite_only'
+      ) {
+        res.status(400).json({ error: 'Invalid privacy_level value.' });
+        return;
+      }
       updatePayload.privacy_level = body.privacy_level;
     }
-    if (
-      body.default_notifications === 'all' ||
-      body.default_notifications === 'mentions' ||
-      body.default_notifications === 'none'
-    ) {
+
+    if ('default_notifications' in body) {
+      if (
+        body.default_notifications !== 'all' &&
+        body.default_notifications !== 'mentions' &&
+        body.default_notifications !== 'none'
+      ) {
+        res.status(400).json({ error: 'Invalid default_notifications value.' });
+        return;
+      }
       updatePayload.default_notifications = body.default_notifications;
     }
-    if (typeof body.slowmode_seconds === 'number' && Number.isFinite(body.slowmode_seconds)) {
-      updatePayload.slowmode_seconds = Math.max(0, Math.min(21600, Math.round(body.slowmode_seconds)));
+
+    if ('slowmode_seconds' in body) {
+      if (
+        typeof body.slowmode_seconds !== 'number' ||
+        !Number.isFinite(body.slowmode_seconds) ||
+        body.slowmode_seconds < 0 ||
+        body.slowmode_seconds > 21600
+      ) {
+        res.status(400).json({ error: 'slowmode_seconds must be between 0 and 21600.' });
+        return;
+      }
+      updatePayload.slowmode_seconds = Math.round(body.slowmode_seconds);
     }
-    if (typeof body.is_verified === 'boolean') {
+
+    if ('is_verified' in body) {
+      if (typeof body.is_verified !== 'boolean') {
+        res.status(400).json({ error: 'is_verified must be a boolean.' });
+        return;
+      }
       updatePayload.is_verified = body.is_verified;
     }
-    if (typeof body.is_featured === 'boolean') {
+
+    if ('is_featured' in body) {
+      if (typeof body.is_featured !== 'boolean') {
+        res.status(400).json({ error: 'is_featured must be a boolean.' });
+        return;
+      }
       updatePayload.is_featured = body.is_featured;
     }
 
     try {
-      const { data, error } = await supabase
+      let updateRes = await supabase
         .from('conversations')
         .update(updatePayload)
         .eq('id', groupId)
         .select('*')
         .single();
 
-      if (error) throw error;
+      if (updateRes.error && isMissingMigration009TableError(updateRes.error)) {
+        // Fallback cleanly to Migration 005 columns when Migration 009 columns aren't applied yet
+        const legacyAllowedKeys = [
+          'name',
+          'description',
+          'icon_url',
+          'banner_url',
+          'is_public',
+          'voice_room_enabled',
+          'announcements_only',
+          'updated_at',
+        ] as const;
+        const legacyPayload: Record<string, unknown> = {};
+        for (const k of legacyAllowedKeys) {
+          if (k in updatePayload) {
+            legacyPayload[k] = updatePayload[k];
+          }
+        }
+        const meaningfulLegacyKeys = Object.keys(legacyPayload).filter((k) => k !== 'updated_at');
+        if (meaningfulLegacyKeys.length === 0) {
+          res.status(400).json({
+            error:
+              'These advanced community fields require database Migration 009 to be applied in Supabase SQL Editor.',
+          });
+          return;
+        }
+        updateRes = await supabase
+          .from('conversations')
+          .update(legacyPayload)
+          .eq('id', groupId)
+          .select('*')
+          .single();
+      }
+
+      if (updateRes.error || !updateRes.data) {
+        throw updateRes.error || new Error('Unable to update settings.');
+      }
 
       await recordAudit(supabase, {
         conversationId: groupId,
@@ -1223,9 +1506,19 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         details: { updatedKeys: Object.keys(updatePayload).filter((k) => k !== 'updated_at') },
       });
 
-      res.json({ group: data });
+      res.json({ group: updateRes.data });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to update settings.' });
+      const errObj = err && typeof err === 'object' ? (err as { code?: string; message?: string }) : null;
+      const status = errObj?.code === '42501' ? 403 : 500;
+      const message =
+        err instanceof Error
+          ? err.message
+          : typeof errObj?.message === 'string' && errObj.message.trim()
+          ? errObj.code
+            ? `[${errObj.code}] ${errObj.message}`
+            : errObj.message
+          : 'Unable to update settings.';
+      res.status(status).json({ error: message });
     }
   });
 
@@ -1616,7 +1909,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         res.status(403).json({ error: 'Forbidden: missing manage_roles permission.' });
         return;
       }
-      if (targetMem.role === 'owner') {
+      if (targetMem.role === 'owner' || userId === ctx.group.created_by) {
         res.status(403).json({ error: 'Owner role can only be changed via Transfer Ownership.' });
         return;
       }
@@ -1708,7 +2001,8 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       res.status(404).json({ error: 'Member not found.' });
       return;
     }
-    if (targetMem.role === 'owner' || ROLE_RANK[targetMem.role as GroupRole] >= ROLE_RANK[ctx.member!.role as GroupRole]) {
+    const targetRole = (userId === ctx.group?.created_by ? 'owner' : targetMem.role) as GroupRole;
+    if (targetRole === 'owner' || ROLE_RANK[targetRole] >= ROLE_RANK[ctx.member!.role as GroupRole]) {
       res.status(403).json({ error: 'Cannot mute a member with equal or higher rank.' });
       return;
     }
@@ -1777,7 +2071,8 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       res.status(404).json({ error: 'Member not found.' });
       return;
     }
-    if (targetMem.role === 'owner' || ROLE_RANK[targetMem.role as GroupRole] >= ROLE_RANK[ctx.member!.role as GroupRole]) {
+    const targetRole = (userId === ctx.group?.created_by ? 'owner' : targetMem.role) as GroupRole;
+    if (targetRole === 'owner' || ROLE_RANK[targetRole] >= ROLE_RANK[ctx.member!.role as GroupRole]) {
       res.status(403).json({ error: 'Cannot kick a member with equal or higher rank.' });
       return;
     }

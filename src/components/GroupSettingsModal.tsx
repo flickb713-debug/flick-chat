@@ -203,50 +203,69 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   const [transferTargetId, setTransferTargetId] = useState('');
   const [deleteConfirmName, setDeleteConfirmName] = useState('');
 
-  const loadWorkspace = useCallback(async () => {
-    if (!group) return;
+  const syncFormFromGroup = useCallback((g: Conversation) => {
+    setName(g.name || '');
+    setDescription(g.description || '');
+    setCategory(g.category || 'Gaming');
+    setIsPublic(Boolean(g.is_public));
+    setDiscoverable(g.discoverable ?? true);
+    setRequireApproval(Boolean(g.require_approval));
+    setPrivacyLevel(g.privacy_level ?? (g.is_public ? 'open' : 'invite_only'));
+    setVoiceEnabled(g.voice_room_enabled ?? true);
+    setAnnouncementsOnly(Boolean(g.announcements_only));
+    setDefaultNotifications(g.default_notifications ?? 'all');
+    setSlowmodeSeconds(g.slowmode_seconds ?? 0);
+    setAccentColor(g.accent_color || '#DC2626');
+    setIconEmoji(g.icon_emoji || '');
+    setIconUrl(g.icon_url ?? null);
+    setBannerUrl(g.banner_url ?? null);
+  }, []);
+
+  const targetGroupId = group?.id ?? null;
+
+  const loadWorkspace = useCallback(async (groupIdToLoad: string) => {
     setLoadingWorkspace(true);
     try {
-      const payload = await api.fetchGroupWorkspace(group.id);
+      const payload = await api.fetchGroupWorkspace(groupIdToLoad);
       setWorkspace(payload);
-      if (!selectedRoleId && payload.roles.length > 0) {
-        setSelectedRoleId(payload.roles[0].id);
+      if (payload.group) {
+        syncFormFromGroup(payload.group);
       }
+      setSelectedRoleId((prev) =>
+        prev && payload.roles.some((r) => r.id === prev)
+          ? prev
+          : (payload.roles[0]?.id ?? null)
+      );
     } catch {
       // Allow graceful local-props mode in pre-backend or SSR test environments
     } finally {
       setLoadingWorkspace(false);
     }
-  }, [group, selectedRoleId]);
+  }, [syncFormFromGroup]);
 
   useEffect(() => {
     if (open && group) {
-      setName(group.name || '');
-      setDescription(group.description || '');
-      setCategory(group.category || 'Gaming');
-      setIsPublic(Boolean(group.is_public));
-      setDiscoverable(group.discoverable ?? true);
-      setRequireApproval(Boolean(group.require_approval));
-      setPrivacyLevel(group.privacy_level ?? (group.is_public ? 'open' : 'invite_only'));
-      setVoiceEnabled(group.voice_room_enabled ?? true);
-      setAnnouncementsOnly(Boolean(group.announcements_only));
-      setDefaultNotifications(group.default_notifications ?? 'all');
-      setSlowmodeSeconds(group.slowmode_seconds ?? 0);
-      setAccentColor(group.accent_color || '#DC2626');
-      setIconEmoji(group.icon_emoji || '');
-      setIconUrl(group.icon_url ?? null);
-      setBannerUrl(group.banner_url ?? null);
+      setWorkspace((prev) => (prev?.group?.id === group.id ? prev : null));
+      syncFormFromGroup(group);
       setBannerError(null);
       setBannerNotice(null);
       setDeleteConfirmName('');
-      void loadWorkspace();
+      void loadWorkspace(group.id);
+    } else if (!open) {
+      setBannerError(null);
+      setBannerNotice(null);
     }
-  }, [open, group, loadWorkspace]);
+    // Intentionally keyed on open + group.id so parent workspace refreshes don't wipe form edits or saved banners
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, targetGroupId]);
 
   const effectiveGroup = workspace?.group ?? group;
   const members = effectiveGroup?.members ?? [];
   const myMember = members.find((m) => m.user_id === currentUserId);
-  const myRole = myMember?.role ?? 'member';
+  const myRole =
+    effectiveGroup?.created_by === currentUserId
+      ? 'owner'
+      : myMember?.role ?? 'member';
   const isOwner = myRole === 'owner';
 
   const perms: GroupPermissions = workspace?.myPermissions ?? {
@@ -314,10 +333,12 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   }, [auditLogs, auditFilter]);
 
   const notifySaved = async (msg: string) => {
+    if (effectiveGroup?.id) {
+      await loadWorkspace(effectiveGroup.id);
+    }
+    await onWorkspaceUpdated?.();
     setBannerError(null);
     setBannerNotice(msg);
-    await loadWorkspace();
-    await onWorkspaceUpdated?.();
   };
 
   const handlePatchSettings = async (
@@ -329,7 +350,13 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
     setBannerError(null);
     setBannerNotice(null);
     try {
-      await api.patchGroupSettings(effectiveGroup.id, payload);
+      const updated = await api.patchGroupSettings(effectiveGroup.id, payload);
+      if (updated) {
+        syncFormFromGroup(updated);
+        setWorkspace((prev) =>
+          prev ? { ...prev, group: { ...prev.group, ...updated } } : prev
+        );
+      }
       await notifySaved(successMsg);
     } catch (err) {
       setBannerError(api.extractApiErrorMessage(err, 'Unable to update group settings.'));
@@ -342,14 +369,22 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
     if (!effectiveGroup) return;
     setSaving(true);
     setBannerError(null);
+    setBannerNotice(null);
     try {
       const url = await api.uploadPublicAsset('group-assets', currentUserId, file);
+      let updated: Conversation | null = null;
       if (kind === 'icon') {
         setIconUrl(url);
-        await api.patchGroupSettings(effectiveGroup.id, { icon_url: url });
+        updated = await api.patchGroupSettings(effectiveGroup.id, { icon_url: url });
       } else {
         setBannerUrl(url);
-        await api.patchGroupSettings(effectiveGroup.id, { banner_url: url });
+        updated = await api.patchGroupSettings(effectiveGroup.id, { banner_url: url });
+      }
+      if (updated) {
+        syncFormFromGroup(updated);
+        setWorkspace((prev) =>
+          prev ? { ...prev, group: { ...prev.group, ...updated } } : prev
+        );
       }
       await notifySaved(`Group ${kind === 'icon' ? 'logo' : 'banner'} updated.`);
     } catch (err) {
@@ -645,6 +680,12 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         </div>
                       )}
 
+                      {!perms.edit_group_info && (
+                        <p className="text-[11px] text-[#B3B3B3] bg-[#111111] border border-[#292929] rounded-xl px-3 py-2">
+                          Read-only view: only group owners or authorized admins can edit group details.
+                        </p>
+                      )}
+
                       {perms.edit_group_info && (
                         <button
                           type="button"
@@ -657,16 +698,28 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                 category,
                               });
                             } else {
-                              await onUpdateGroup(effectiveGroup.id, {
-                                name,
-                                description,
-                                is_public: isPublic,
-                                voice_room_enabled: voiceEnabled,
-                                announcements_only: announcementsOnly,
-                              });
+                              setSaving(true);
+                              setBannerError(null);
+                              setBannerNotice(null);
+                              try {
+                                await onUpdateGroup(effectiveGroup.id, {
+                                  name,
+                                  description,
+                                  is_public: isPublic,
+                                  voice_room_enabled: voiceEnabled,
+                                  announcements_only: announcementsOnly,
+                                });
+                                await notifySaved('Group settings saved.');
+                              } catch (err) {
+                                setBannerError(
+                                  api.extractApiErrorMessage(err, 'Unable to update group settings.')
+                                );
+                              } finally {
+                                setSaving(false);
+                              }
                             }
                           }}
-                          className="min-h-[42px] px-5 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-semibold cursor-pointer"
+                          className="min-h-[42px] px-5 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
                         >
                           {saving ? 'Saving...' : 'Save Group Settings'}
                         </button>
@@ -699,7 +752,13 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                     )}
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <label className="p-3.5 rounded-xl bg-[#111111] border border-[#292929] hover:border-[#DC2626] flex items-center gap-3 cursor-pointer">
+                      <label
+                        className={`p-3.5 rounded-xl bg-[#111111] border border-[#292929] flex items-center gap-3 ${
+                          perms.edit_group_info
+                            ? 'hover:border-[#DC2626] cursor-pointer'
+                            : 'opacity-50 cursor-not-allowed pointer-events-none'
+                        }`}
+                      >
                         <Upload className="w-4 h-4 text-[#FF3333] shrink-0" />
                         <div className="min-w-0">
                           <p className="text-xs font-semibold text-white">Upload Group Logo</p>
@@ -718,7 +777,13 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         />
                       </label>
 
-                      <label className="p-3.5 rounded-xl bg-[#111111] border border-[#292929] hover:border-[#DC2626] flex items-center gap-3 cursor-pointer">
+                      <label
+                        className={`p-3.5 rounded-xl bg-[#111111] border border-[#292929] flex items-center gap-3 ${
+                          perms.edit_group_info
+                            ? 'hover:border-[#DC2626] cursor-pointer'
+                            : 'opacity-50 cursor-not-allowed pointer-events-none'
+                        }`}
+                      >
                         <ImageIcon className="w-4 h-4 text-[#FF3333] shrink-0" />
                         <div className="min-w-0">
                           <p className="text-xs font-semibold text-white">Upload Group Banner</p>
@@ -749,7 +814,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             onClick={() => setAccentColor(swatch)}
                             aria-label={`Select accent color ${swatch}`}
                             style={{ backgroundColor: swatch }}
-                            className={`w-9 h-9 rounded-xl border-2 cursor-pointer ${
+                            className={`w-9 h-9 rounded-xl border-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                               accentColor === swatch ? 'border-white scale-105' : 'border-[#292929]'
                             }`}
                           />
@@ -766,7 +831,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             type="button"
                             disabled={!perms.edit_group_info}
                             onClick={() => setIconEmoji(em)}
-                            className={`w-10 h-10 rounded-xl border text-lg flex items-center justify-center cursor-pointer ${
+                            className={`w-10 h-10 rounded-xl border text-lg flex items-center justify-center cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                               iconEmoji === em
                                 ? 'bg-[#DC2626] border-[#DC2626]'
                                 : 'bg-[#111111] border-[#292929] hover:border-white/40'
@@ -899,12 +964,21 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                               {!selectedRole.is_system && perms.manage_roles && (
                                 <button
                                   type="button"
+                                  disabled={saving}
                                   onClick={async () => {
-                                    await api.deleteGroupRoleDef(effectiveGroup.id, selectedRole.id);
-                                    setSelectedRoleId(null);
-                                    await notifySaved('Custom role deleted.');
+                                    setSaving(true);
+                                    setBannerError(null);
+                                    try {
+                                      await api.deleteGroupRoleDef(effectiveGroup.id, selectedRole.id);
+                                      setSelectedRoleId(null);
+                                      await notifySaved('Custom role deleted.');
+                                    } catch (err) {
+                                      setBannerError(api.extractApiErrorMessage(err));
+                                    } finally {
+                                      setSaving(false);
+                                    }
                                   }}
-                                  className="px-2.5 py-1 rounded-lg bg-[#FF3333]/10 text-[#FF3333] text-xs cursor-pointer"
+                                  className="px-2.5 py-1 rounded-lg bg-[#FF3333]/10 text-[#FF3333] text-xs cursor-pointer disabled:opacity-45"
                                 >
                                   Delete Role
                                 </button>
@@ -1005,12 +1079,20 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         </select>
                         <button
                           type="button"
-                          disabled={!inviteFriendId}
+                          disabled={!inviteFriendId || saving}
                           onClick={async () => {
                             if (!inviteFriendId) return;
-                            await onInviteFriend(effectiveGroup.id, inviteFriendId);
-                            setInviteFriendId('');
-                            await notifySaved('Friend added to group.');
+                            setSaving(true);
+                            setBannerError(null);
+                            try {
+                              await onInviteFriend(effectiveGroup.id, inviteFriendId);
+                              setInviteFriendId('');
+                              await notifySaved('Friend added to group.');
+                            } catch (err) {
+                              setBannerError(api.extractApiErrorMessage(err));
+                            } finally {
+                              setSaving(false);
+                            }
                           }}
                           className="min-h-[38px] px-4 rounded-lg bg-[#DC2626] text-white text-xs font-semibold disabled:opacity-45 cursor-pointer"
                         >
@@ -1022,6 +1104,9 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                     <div className="space-y-2">
                       {filteredMembers.map((member) => {
                         const isSelf = member.user_id === currentUserId;
+                        const isMemberOwner =
+                          member.role === 'owner' || member.user_id === effectiveGroup.created_by;
+                        const displayRole = isMemberOwner ? 'owner' : member.role;
                         const isMutedNow =
                           member.muted_until &&
                           new Date(member.muted_until).getTime() > Date.now();
@@ -1039,22 +1124,23 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                 size="sm"
                                 status={member.profile?.status}
                                 showStatus
+                                decorationId={member.profile?.equipped_decoration_id}
                               />
                               <div className="min-w-0">
                                 <p className="text-sm font-semibold text-white truncate">
                                   {member.profile?.display_name || 'Player'}
                                 </p>
                                 <div className="text-[11px] text-[#B3B3B3] flex flex-wrap items-center gap-1.5 capitalize">
-                                  {member.role === 'owner' && (
+                                  {displayRole === 'owner' && (
                                     <Crown className="w-3 h-3 text-[#FF3333]" />
                                   )}
-                                  {member.role === 'admin' && (
+                                  {displayRole === 'admin' && (
                                     <ShieldAlert className="w-3 h-3 text-[#EF4444]" />
                                   )}
-                                  {member.role === 'moderator' && (
+                                  {displayRole === 'moderator' && (
                                     <Shield className="w-3 h-3 text-[#F59E0B]" />
                                   )}
-                                  <span>{member.role}</span>
+                                  <span>{displayRole}</span>
                                   {member.custom_role && (
                                     <>
                                       <span aria-hidden="true">·</span>
@@ -1073,7 +1159,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                               </div>
                             </div>
 
-                            {!isSelf && member.role !== 'owner' && (
+                            {!isSelf && !isMemberOwner && (
                               <div className="flex flex-wrap items-center gap-1.5">
                                 {perms.manage_roles && (
                                   <>
@@ -1082,19 +1168,28 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                       value={member.role}
                                       onChange={async (e) => {
                                         const nextRole = e.target.value as GroupRole;
-                                        if (workspace) {
-                                          await api.patchGroupMember(
-                                            effectiveGroup.id,
-                                            member.user_id,
-                                            { role: nextRole }
-                                          );
-                                          await notifySaved('Member role updated.');
-                                        } else {
-                                          await onChangeRole(
-                                            effectiveGroup.id,
-                                            member.user_id,
-                                            nextRole
-                                          );
+                                        setSaving(true);
+                                        setBannerError(null);
+                                        try {
+                                          if (workspace) {
+                                            await api.patchGroupMember(
+                                              effectiveGroup.id,
+                                              member.user_id,
+                                              { role: nextRole }
+                                            );
+                                            await notifySaved('Member role updated.');
+                                          } else {
+                                            await onChangeRole(
+                                              effectiveGroup.id,
+                                              member.user_id,
+                                              nextRole
+                                            );
+                                            await notifySaved('Member role updated.');
+                                          }
+                                        } catch (err) {
+                                          setBannerError(api.extractApiErrorMessage(err));
+                                        } finally {
+                                          setSaving(false);
                                         }
                                       }}
                                       className="h-8 px-2 rounded-lg bg-black border border-[#292929] text-xs text-white"
@@ -1110,12 +1205,20 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                         aria-label={`Custom role for ${member.profile?.display_name}`}
                                         value={member.custom_role_id || ''}
                                         onChange={async (e) => {
-                                          await api.patchGroupMember(
-                                            effectiveGroup.id,
-                                            member.user_id,
-                                            { custom_role_id: e.target.value || null }
-                                          );
-                                          await notifySaved('Custom role updated.');
+                                          setSaving(true);
+                                          setBannerError(null);
+                                          try {
+                                            await api.patchGroupMember(
+                                              effectiveGroup.id,
+                                              member.user_id,
+                                              { custom_role_id: e.target.value || null }
+                                            );
+                                            await notifySaved('Custom role updated.');
+                                          } catch (err) {
+                                            setBannerError(api.extractApiErrorMessage(err));
+                                          } finally {
+                                            setSaving(false);
+                                          }
                                         }}
                                         className="h-8 px-2 rounded-lg bg-black border border-[#292929] text-xs text-white"
                                       >
@@ -1134,15 +1237,23 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                   <button
                                     type="button"
                                     onClick={async () => {
-                                      await api.muteGroupMember(
-                                        effectiveGroup.id,
-                                        member.user_id,
-                                        isMutedNow ? 0 : 60,
-                                        isMutedNow ? undefined : 'Muted by group staff'
-                                      );
-                                      await notifySaved(
-                                        isMutedNow ? 'Member unmuted.' : 'Member muted for 1 hour.'
-                                      );
+                                      setSaving(true);
+                                      setBannerError(null);
+                                      try {
+                                        await api.muteGroupMember(
+                                          effectiveGroup.id,
+                                          member.user_id,
+                                          isMutedNow ? 0 : 60,
+                                          isMutedNow ? undefined : 'Muted by group staff'
+                                        );
+                                        await notifySaved(
+                                          isMutedNow ? 'Member unmuted.' : 'Member muted for 1 hour.'
+                                        );
+                                      } catch (err) {
+                                        setBannerError(api.extractApiErrorMessage(err));
+                                      } finally {
+                                        setSaving(false);
+                                      }
                                     }}
                                     className="h-8 px-2.5 rounded-lg bg-black border border-[#292929] text-[11px] text-[#B3B3B3] hover:text-white cursor-pointer"
                                   >
@@ -1155,11 +1266,19 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                     type="button"
                                     aria-label={`Kick ${member.profile?.display_name}`}
                                     onClick={async () => {
-                                      if (workspace) {
-                                        await api.kickGroupMember(effectiveGroup.id, member.user_id);
+                                      setSaving(true);
+                                      setBannerError(null);
+                                      try {
+                                        if (workspace) {
+                                          await api.kickGroupMember(effectiveGroup.id, member.user_id);
+                                        } else {
+                                          await onKickMember(effectiveGroup.id, member.user_id);
+                                        }
                                         await notifySaved('Member removed from group.');
-                                      } else {
-                                        await onKickMember(effectiveGroup.id, member.user_id);
+                                      } catch (err) {
+                                        setBannerError(api.extractApiErrorMessage(err));
+                                      } finally {
+                                        setSaving(false);
                                       }
                                     }}
                                     className="h-8 px-2.5 rounded-lg bg-[#FF3333]/10 text-[#FF3333] hover:bg-[#FF3333]/20 text-[11px] font-semibold cursor-pointer"
@@ -1173,13 +1292,21 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                     type="button"
                                     aria-label={`Ban ${member.profile?.display_name}`}
                                     onClick={async () => {
-                                      await api.banGroupMember(
-                                        effectiveGroup.id,
-                                        member.user_id,
-                                        banReasonInput.trim() || 'Banned by moderator'
-                                      );
-                                      setBanReasonInput('');
-                                      await notifySaved('Member banned from group.');
+                                      setSaving(true);
+                                      setBannerError(null);
+                                      try {
+                                        await api.banGroupMember(
+                                          effectiveGroup.id,
+                                          member.user_id,
+                                          banReasonInput.trim() || 'Banned by moderator'
+                                        );
+                                        setBanReasonInput('');
+                                        await notifySaved('Member banned from group.');
+                                      } catch (err) {
+                                        setBannerError(api.extractApiErrorMessage(err));
+                                      } finally {
+                                        setSaving(false);
+                                      }
                                     }}
                                     className="h-8 px-2.5 rounded-lg bg-[#FF3333] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
                                   >
@@ -1325,11 +1452,20 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                   </button>
                                   <button
                                     type="button"
+                                    disabled={saving}
                                     onClick={async () => {
-                                      await api.revokeGroupInvite(effectiveGroup.id, inv.id);
-                                      await notifySaved('Invite revoked.');
+                                      setSaving(true);
+                                      setBannerError(null);
+                                      try {
+                                        await api.revokeGroupInvite(effectiveGroup.id, inv.id);
+                                        await notifySaved('Invite revoked.');
+                                      } catch (err) {
+                                        setBannerError(api.extractApiErrorMessage(err));
+                                      } finally {
+                                        setSaving(false);
+                                      }
                                     }}
-                                    className="px-2.5 py-1.5 rounded-lg bg-[#FF3333]/10 text-[#FF3333] text-xs cursor-pointer"
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#FF3333]/10 text-[#FF3333] text-xs cursor-pointer disabled:opacity-45"
                                   >
                                     Revoke
                                   </button>
@@ -1359,6 +1495,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                   src={jr.profile?.avatar_url}
                                   name={jr.profile?.display_name || 'Player'}
                                   size="sm"
+                                  decorationId={jr.profile?.equipped_decoration_id}
                                 />
                                 <div className="min-w-0">
                                   <p className="text-xs font-semibold text-white truncate">
@@ -1372,29 +1509,47 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
+                                  disabled={saving}
                                   onClick={async () => {
-                                    await api.reviewGroupJoinRequest(
-                                      effectiveGroup.id,
-                                      jr.id,
-                                      'approved'
-                                    );
-                                    await notifySaved('Join request approved.');
+                                    setSaving(true);
+                                    setBannerError(null);
+                                    try {
+                                      await api.reviewGroupJoinRequest(
+                                        effectiveGroup.id,
+                                        jr.id,
+                                        'approved'
+                                      );
+                                      await notifySaved('Join request approved.');
+                                    } catch (err) {
+                                      setBannerError(api.extractApiErrorMessage(err));
+                                    } finally {
+                                      setSaving(false);
+                                    }
                                   }}
-                                  className="px-3 py-1.5 rounded-lg bg-[#DC2626] text-white text-xs font-semibold cursor-pointer"
+                                  className="px-3 py-1.5 rounded-lg bg-[#DC2626] text-white text-xs font-semibold cursor-pointer disabled:opacity-45"
                                 >
                                   Approve
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={saving}
                                   onClick={async () => {
-                                    await api.reviewGroupJoinRequest(
-                                      effectiveGroup.id,
-                                      jr.id,
-                                      'rejected'
-                                    );
-                                    await notifySaved('Join request rejected.');
+                                    setSaving(true);
+                                    setBannerError(null);
+                                    try {
+                                      await api.reviewGroupJoinRequest(
+                                        effectiveGroup.id,
+                                        jr.id,
+                                        'rejected'
+                                      );
+                                      await notifySaved('Join request rejected.');
+                                    } catch (err) {
+                                      setBannerError(api.extractApiErrorMessage(err));
+                                    } finally {
+                                      setSaving(false);
+                                    }
                                   }}
-                                  className="px-3 py-1.5 rounded-lg bg-black border border-[#292929] text-xs text-[#B3B3B3] cursor-pointer"
+                                  className="px-3 py-1.5 rounded-lg bg-black border border-[#292929] text-xs text-[#B3B3B3] cursor-pointer disabled:opacity-45"
                                 >
                                   Reject
                                 </button>
@@ -1535,13 +1690,21 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             <div className="flex items-center gap-1">
                               <button
                                 type="button"
-                                disabled={idx === 0}
+                                disabled={idx === 0 || saving}
                                 aria-label={`Move ${ch.name} up`}
                                 onClick={async () => {
                                   const ids = channelsList.map((c) => c.id);
                                   [ids[idx - 1], ids[idx]] = [ids[idx], ids[idx - 1]];
-                                  await api.reorderGroupChannels(effectiveGroup.id, ids);
-                                  await notifySaved('Channels reordered.');
+                                  setSaving(true);
+                                  setBannerError(null);
+                                  try {
+                                    await api.reorderGroupChannels(effectiveGroup.id, ids);
+                                    await notifySaved('Channels reordered.');
+                                  } catch (err) {
+                                    setBannerError(api.extractApiErrorMessage(err));
+                                  } finally {
+                                    setSaving(false);
+                                  }
                                 }}
                                 className="p-1.5 rounded-lg bg-black border border-[#292929] text-[#B3B3B3] hover:text-white disabled:opacity-35 cursor-pointer"
                               >
@@ -1549,13 +1712,21 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                               </button>
                               <button
                                 type="button"
-                                disabled={idx === channelsList.length - 1}
+                                disabled={idx === channelsList.length - 1 || saving}
                                 aria-label={`Move ${ch.name} down`}
                                 onClick={async () => {
                                   const ids = channelsList.map((c) => c.id);
                                   [ids[idx], ids[idx + 1]] = [ids[idx + 1], ids[idx]];
-                                  await api.reorderGroupChannels(effectiveGroup.id, ids);
-                                  await notifySaved('Channels reordered.');
+                                  setSaving(true);
+                                  setBannerError(null);
+                                  try {
+                                    await api.reorderGroupChannels(effectiveGroup.id, ids);
+                                    await notifySaved('Channels reordered.');
+                                  } catch (err) {
+                                    setBannerError(api.extractApiErrorMessage(err));
+                                  } finally {
+                                    setSaving(false);
+                                  }
                                 }}
                                 className="p-1.5 rounded-lg bg-black border border-[#292929] text-[#B3B3B3] hover:text-white disabled:opacity-35 cursor-pointer"
                               >
@@ -1564,12 +1735,21 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                               {ch.slug !== 'general' && (
                                 <button
                                   type="button"
+                                  disabled={saving}
                                   aria-label={`Delete ${ch.name}`}
                                   onClick={async () => {
-                                    await api.deleteGroupChannel(effectiveGroup.id, ch.id);
-                                    await notifySaved(`Deleted #${ch.name}.`);
+                                    setSaving(true);
+                                    setBannerError(null);
+                                    try {
+                                      await api.deleteGroupChannel(effectiveGroup.id, ch.id);
+                                      await notifySaved(`Deleted #${ch.name}.`);
+                                    } catch (err) {
+                                      setBannerError(api.extractApiErrorMessage(err));
+                                    } finally {
+                                      setSaving(false);
+                                    }
                                   }}
-                                  className="p-1.5 rounded-lg bg-[#FF3333]/10 text-[#FF3333] hover:bg-[#FF3333]/20 cursor-pointer"
+                                  className="p-1.5 rounded-lg bg-[#FF3333]/10 text-[#FF3333] hover:bg-[#FF3333]/20 cursor-pointer disabled:opacity-45"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -1617,11 +1797,20 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             {perms.ban_members && (
                               <button
                                 type="button"
+                                disabled={saving}
                                 onClick={async () => {
-                                  await api.unbanGroupMember(effectiveGroup.id, ban.user_id);
-                                  await notifySaved('User unbanned.');
+                                  setSaving(true);
+                                  setBannerError(null);
+                                  try {
+                                    await api.unbanGroupMember(effectiveGroup.id, ban.user_id);
+                                    await notifySaved('User unbanned.');
+                                  } catch (err) {
+                                    setBannerError(api.extractApiErrorMessage(err));
+                                  } finally {
+                                    setSaving(false);
+                                  }
                                 }}
-                                className="px-3 py-1.5 rounded-lg bg-black border border-[#292929] text-xs text-white cursor-pointer"
+                                className="px-3 py-1.5 rounded-lg bg-black border border-[#292929] text-xs text-white cursor-pointer disabled:opacity-45"
                               >
                                 Unban
                               </button>
@@ -1654,11 +1843,20 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             {perms.mute_members && (
                               <button
                                 type="button"
+                                disabled={saving}
                                 onClick={async () => {
-                                  await api.muteGroupMember(effectiveGroup.id, m.user_id, 0);
-                                  await notifySaved('Mute lifted.');
+                                  setSaving(true);
+                                  setBannerError(null);
+                                  try {
+                                    await api.muteGroupMember(effectiveGroup.id, m.user_id, 0);
+                                    await notifySaved('Mute lifted.');
+                                  } catch (err) {
+                                    setBannerError(api.extractApiErrorMessage(err));
+                                  } finally {
+                                    setSaving(false);
+                                  }
                                 }}
-                                className="px-3 py-1.5 rounded-lg bg-black border border-[#292929] text-xs text-white cursor-pointer"
+                                className="px-3 py-1.5 rounded-lg bg-black border border-[#292929] text-xs text-white cursor-pointer disabled:opacity-45"
                               >
                                 Unmute
                               </button>
@@ -1691,16 +1889,25 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             {rep.status !== 'resolved' && perms.manage_messages && (
                               <button
                                 type="button"
+                                disabled={saving}
                                 onClick={async () => {
-                                  await api.resolveGroupReport(
-                                    effectiveGroup.id,
-                                    rep.id,
-                                    'resolved',
-                                    'Resolved by group moderation'
-                                  );
-                                  await notifySaved('Report marked resolved.');
+                                  setSaving(true);
+                                  setBannerError(null);
+                                  try {
+                                    await api.resolveGroupReport(
+                                      effectiveGroup.id,
+                                      rep.id,
+                                      'resolved',
+                                      'Resolved by group moderation'
+                                    );
+                                    await notifySaved('Report marked resolved.');
+                                  } catch (err) {
+                                    setBannerError(api.extractApiErrorMessage(err));
+                                  } finally {
+                                    setSaving(false);
+                                  }
                                 }}
-                                className="px-3 py-1.5 rounded-lg bg-[#DC2626] text-white text-xs font-semibold cursor-pointer"
+                                className="px-3 py-1.5 rounded-lg bg-[#DC2626] text-white text-xs font-semibold cursor-pointer disabled:opacity-45"
                               >
                                 Resolve
                               </button>
@@ -1739,13 +1946,22 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                           <button
                             key={opt.id}
                             type="button"
+                            disabled={saving}
                             onClick={async () => {
-                              await api.patchGroupMember(effectiveGroup.id, currentUserId, {
-                                notify_level: opt.id,
-                              });
-                              await notifySaved(`Your notification preference set to ${opt.label}.`);
+                              setSaving(true);
+                              setBannerError(null);
+                              try {
+                                await api.patchGroupMember(effectiveGroup.id, currentUserId, {
+                                  notify_level: opt.id,
+                                });
+                                await notifySaved(`Your notification preference set to ${opt.label}.`);
+                              } catch (err) {
+                                setBannerError(api.extractApiErrorMessage(err));
+                              } finally {
+                                setSaving(false);
+                              }
                             }}
-                            className={`min-h-[40px] px-2 rounded-xl border text-xs font-semibold cursor-pointer ${
+                            className={`min-h-[40px] px-2 rounded-xl border text-xs font-semibold cursor-pointer disabled:opacity-45 ${
                               (myMember?.notify_level || 'all') === opt.id
                                 ? 'bg-[#DC2626] border-[#DC2626] text-white'
                                 : 'bg-black border-[#292929] text-[#B3B3B3] hover:text-white'
@@ -1813,7 +2029,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                     </div>
 
                     <div className="space-y-3 p-4 rounded-xl bg-[#111111] border border-[#292929] text-xs">
-                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                      <label className={`flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
                         <div>
                           <p className="font-semibold text-white">Public Community</p>
                           <p className="text-[#777777]">Allow non-members to find and join</p>
@@ -1823,11 +2039,11 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                           checked={isPublic}
                           disabled={!perms.manage_group_settings}
                           onChange={(e) => setIsPublic(e.target.checked)}
-                          className="w-4 h-4 accent-[#DC2626]"
+                          className="w-4 h-4 accent-[#DC2626] disabled:cursor-not-allowed"
                         />
                       </label>
 
-                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                      <label className={`flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
                         <div>
                           <p className="font-semibold text-white">Show in Community Discovery</p>
                           <p className="text-[#777777]">Index this community in search & categories</p>
@@ -1837,11 +2053,11 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                           checked={discoverable}
                           disabled={!perms.manage_group_settings}
                           onChange={(e) => setDiscoverable(e.target.checked)}
-                          className="w-4 h-4 accent-[#DC2626]"
+                          className="w-4 h-4 accent-[#DC2626] disabled:cursor-not-allowed"
                         />
                       </label>
 
-                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                      <label className={`flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
                         <div>
                           <p className="font-semibold text-white">Require Moderator Approval</p>
                           <p className="text-[#777777]">New applicants wait in the Join Request queue</p>
@@ -1854,11 +2070,11 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             setRequireApproval(e.target.checked);
                             if (e.target.checked) setPrivacyLevel('approval');
                           }}
-                          className="w-4 h-4 accent-[#DC2626]"
+                          className="w-4 h-4 accent-[#DC2626] disabled:cursor-not-allowed"
                         />
                       </label>
 
-                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                      <label className={`flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
                         <div>
                           <p className="font-semibold text-white">Announcements-Only Mode</p>
                           <p className="text-[#777777]">Only Owner, Admin, Moderator & Staff can post</p>
@@ -1868,7 +2084,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                           checked={announcementsOnly}
                           disabled={!perms.manage_group_settings}
                           onChange={(e) => setAnnouncementsOnly(e.target.checked)}
-                          className="w-4 h-4 accent-[#DC2626]"
+                          className="w-4 h-4 accent-[#DC2626] disabled:cursor-not-allowed"
                         />
                       </label>
 
@@ -1881,7 +2097,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             onChange={(e) =>
                               setPrivacyLevel(e.target.value as 'open' | 'approval' | 'invite_only')
                             }
-                            className="w-full min-h-[38px] px-3 rounded-lg bg-black border border-[#292929] text-white"
+                            className="w-full min-h-[38px] px-3 rounded-lg bg-black border border-[#292929] text-white disabled:opacity-55 disabled:cursor-not-allowed"
                           >
                             <option value="open">Open Public</option>
                             <option value="approval">Approval Required</option>
@@ -1895,7 +2111,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             value={slowmodeSeconds}
                             disabled={!perms.manage_group_settings}
                             onChange={(e) => setSlowmodeSeconds(Number(e.target.value))}
-                            className="w-full min-h-[38px] px-3 rounded-lg bg-black border border-[#292929] text-white"
+                            className="w-full min-h-[38px] px-3 rounded-lg bg-black border border-[#292929] text-white disabled:opacity-55 disabled:cursor-not-allowed"
                           >
                             <option value={0}>Off</option>
                             <option value={5}>5 seconds</option>
@@ -1907,6 +2123,12 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         </div>
                       </div>
                     </div>
+
+                    {!perms.manage_group_settings && (
+                      <p className="text-[11px] text-[#B3B3B3] bg-[#111111] border border-[#292929] rounded-xl px-3 py-2">
+                        Read-only view: only group owners or authorized admins can modify privacy and security settings.
+                      </p>
+                    )}
 
                     {perms.manage_group_settings && (
                       <button
@@ -1922,7 +2144,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             slowmode_seconds: slowmodeSeconds,
                           })
                         }
-                        className="min-h-[42px] px-5 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-semibold cursor-pointer"
+                        className="min-h-[42px] px-5 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
                       >
                         {saving ? 'Saving...' : 'Save Privacy & Security'}
                       </button>
@@ -2001,13 +2223,18 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       </p>
                       <button
                         type="button"
-                        disabled={isOwner}
+                        disabled={isOwner || saving}
                         onClick={async () => {
-                          if (workspace) {
-                            await api.leaveGroupCommunity(effectiveGroup.id);
+                          setSaving(true);
+                          setBannerError(null);
+                          try {
+                            await onLeaveGroup(effectiveGroup.id);
+                            onClose();
+                          } catch (err) {
+                            setBannerError(api.extractApiErrorMessage(err));
+                          } finally {
+                            setSaving(false);
                           }
-                          await onLeaveGroup(effectiveGroup.id);
-                          onClose();
                         }}
                         className="min-h-[40px] px-4 rounded-xl bg-black border border-[#FF3333]/50 text-[#FF3333] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
                       >

@@ -292,7 +292,21 @@ language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  raw_claims text := nullif(current_setting('request.jwt.claims', true), '');
+  claims jsonb := '{}'::jsonb;
+  jwt_role text;
 begin
+  if raw_claims is not null and left(ltrim(raw_claims), 1) = '{' then
+    claims := raw_claims::jsonb;
+  end if;
+  jwt_role := coalesce(
+    nullif(current_setting('request.jwt.claim.role', true), ''),
+    nullif(claims ->> 'role', '')
+  );
+
+  -- When messages are inserted via authenticated client or service_role, perform the touch update
+  -- using role escalation or bypass so the conversation update trigger does not block message sending.
   update public.conversations
   set updated_at = now()
   where id = new.conversation_id;

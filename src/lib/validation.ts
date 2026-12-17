@@ -1,13 +1,24 @@
-export const FLICK_ID_REGEX = /^FLICK-[A-Z0-9]{4,12}$/;
 export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export const USERNAME_REGEX = /^[A-Za-z0-9_]{3,24}$/;
+export const USERNAME_SEARCH_REGEX = /^[A-Za-z0-9_]{1,24}$/;
 
-export function normalizeFlickId(raw: string): string {
-  return raw.trim().toUpperCase();
+export function sanitizeUsernameSearchQuery(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/\s+/g, '')
+    .slice(0, 24);
 }
 
-export function isValidFlickId(raw: string): boolean {
-  return FLICK_ID_REGEX.test(normalizeFlickId(raw));
+export function validateUsernameSearchQuery(raw: string): string | null {
+  const cleaned = sanitizeUsernameSearchQuery(raw);
+  if (!cleaned) {
+    return 'Enter a username to search.';
+  }
+  if (!USERNAME_SEARCH_REGEX.test(cleaned)) {
+    return 'Usernames can only contain English letters, numbers, and underscores.';
+  }
+  return null;
 }
 
 export function sanitizeUsernameInput(raw: string): {
@@ -79,6 +90,50 @@ export function validatePasswordStrength(password: string): string | null {
   return null;
 }
 
+export function validateDateOfBirth(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return 'Please select your date of birth.';
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return 'Enter a valid date of birth (YYYY-MM-DD).';
+  }
+  const [yStr, mStr, dStr] = trimmed.split('-');
+  const year = Number(yStr);
+  const month = Number(mStr);
+  const day = Number(dStr);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    Number.isNaN(parsed.getTime()) ||
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return 'Please choose a valid calendar date.';
+  }
+  if (year < 1900) {
+    return 'Birth year must be 1900 or later.';
+  }
+  const now = new Date();
+  const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  if (parsed > todayUtc) {
+    return 'Date of birth cannot be in the future.';
+  }
+  let age = now.getUTCFullYear() - year;
+  const monthDiff = now.getUTCMonth() + 1 - month;
+  if (monthDiff < 0 || (monthDiff === 0 && now.getUTCDate() < day)) {
+    age -= 1;
+  }
+  if (age < 13) {
+    return 'You must be at least 13 years old to join FLICK CHAT.';
+  }
+  return null;
+}
+
+export function isValidDateOfBirth(raw: string): boolean {
+  return validateDateOfBirth(raw) === null;
+}
+
 export function isSafeMediaUrl(url: string | null | undefined): boolean {
   if (!url) return false;
   if (url.startsWith('/src/assets/') || url.startsWith('blob:')) {
@@ -148,13 +203,35 @@ export const ALLOWED_VIDEO_MIMES = new Set([
   'video/quicktime',
 ]);
 
+const VIDEO_EXT_TO_MIME: Record<string, string> = {
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+};
+
 export const ALLOWED_VOICE_MIMES = new Set([
   'audio/webm',
   'audio/mp4',
+  'audio/m4a',
+  'audio/x-m4a',
+  'audio/aac',
   'audio/ogg',
   'audio/mpeg',
   'audio/wav',
+  'audio/3gpp',
 ]);
+
+const VOICE_EXT_TO_MIME: Record<string, string> = {
+  webm: 'audio/webm',
+  mp4: 'audio/mp4',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  '3gp': 'audio/3gpp',
+};
 
 export const ALLOWED_DOCUMENT_MIMES = new Set([
   'application/pdf',
@@ -190,14 +267,20 @@ export function validateAttachmentFile(
   kind: 'avatar' | 'banner' | 'group' | 'chat' | 'voice'
 ): { ok: true; mediaType: 'image' | 'video' | 'voice' | 'file' } | { ok: false; error: string } {
   const normalizedType = (file.type || '').trim().toLowerCase();
+  const baseMime = normalizedType.split(';')[0]?.trim() || '';
   const rawExt = (file.name.split('.').pop() || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
   const resolvedImage = resolveSafeImageContentType(file);
   const isImage = ALLOWED_IMAGE_MIMES.has(resolvedImage.mime);
-  const isVideo = ALLOWED_VIDEO_MIMES.has(normalizedType);
-  const isVoice = ALLOWED_VOICE_MIMES.has(normalizedType) || normalizedType.startsWith('audio/');
-  const inferredDocMime = !normalizedType && rawExt ? DOCUMENT_EXT_TO_MIME[rawExt] || '' : '';
+  const inferredVideoMime = !baseMime && rawExt ? VIDEO_EXT_TO_MIME[rawExt] || '' : '';
+  const isVideo = ALLOWED_VIDEO_MIMES.has(baseMime) || ALLOWED_VIDEO_MIMES.has(inferredVideoMime);
+  const inferredVoiceMime = !baseMime && rawExt ? VOICE_EXT_TO_MIME[rawExt] || '' : '';
+  const isVoice =
+    ALLOWED_VOICE_MIMES.has(baseMime) ||
+    baseMime.startsWith('audio/') ||
+    ALLOWED_VOICE_MIMES.has(inferredVoiceMime);
+  const inferredDocMime = !baseMime && rawExt ? DOCUMENT_EXT_TO_MIME[rawExt] || '' : '';
   const isDocument =
-    ALLOWED_DOCUMENT_MIMES.has(normalizedType) || ALLOWED_DOCUMENT_MIMES.has(inferredDocMime);
+    ALLOWED_DOCUMENT_MIMES.has(baseMime) || ALLOWED_DOCUMENT_MIMES.has(inferredDocMime);
 
   if (kind === 'avatar' || kind === 'banner' || kind === 'group') {
     if (!isImage) {

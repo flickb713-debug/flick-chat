@@ -9,6 +9,7 @@ import { cert, getApps as getAdminApps, initializeApp as initializeAdminApp } fr
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { SignJWT } from 'jose';
 import { createGroupsRouter } from './server/groupsRouter';
+import { createShopRouter } from './server/shopRouter';
 
 export interface VerifiedFirebaseUser {
   uid: string;
@@ -333,8 +334,13 @@ function getSupabaseAdminClient(): SupabaseClient | null {
   });
 }
 
+const SAFE_PRESET_ASSET_RE = /^\/src\/assets\/images\/[A-Za-z0-9._-]+\.(?:jpg|jpeg|png|webp)$/;
+
 function isSafeHttpsUrl(value: string | null | undefined): string | null {
   if (!value) return null;
+  if (SAFE_PRESET_ASSET_RE.test(value)) {
+    return value;
+  }
   try {
     const parsed = new URL(value);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
@@ -363,6 +369,59 @@ function sanitizeGender(raw: unknown): 'male' | 'female' | 'prefer_not_to_say' {
     return raw;
   }
   return 'prefer_not_to_say';
+}
+
+function sanitizeDateOfBirth(raw: unknown): {
+  provided: boolean;
+  valid: boolean;
+  value: string | null;
+  reason: string | null;
+} {
+  if (raw === undefined || raw === null || raw === '') {
+    return { provided: false, valid: true, value: null, reason: null };
+  }
+  if (typeof raw !== 'string') {
+    return { provided: true, valid: false, value: null, reason: 'Invalid date of birth format.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { provided: false, valid: true, value: null, reason: null };
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return { provided: true, valid: false, value: null, reason: 'Enter date of birth as YYYY-MM-DD.' };
+  }
+  const [yStr, mStr, dStr] = trimmed.split('-');
+  const year = Number(yStr);
+  const month = Number(mStr);
+  const day = Number(dStr);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    Number.isNaN(parsed.getTime()) ||
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return { provided: true, valid: false, value: null, reason: 'Invalid calendar date of birth.' };
+  }
+  const now = new Date();
+  const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  if (year < 1900 || parsed > todayUtc) {
+    return { provided: true, valid: false, value: null, reason: 'Date of birth out of valid range.' };
+  }
+  let age = now.getUTCFullYear() - year;
+  const monthDiff = now.getUTCMonth() + 1 - month;
+  if (monthDiff < 0 || (monthDiff === 0 && now.getUTCDate() < day)) {
+    age -= 1;
+  }
+  if (age < 13) {
+    return {
+      provided: true,
+      valid: false,
+      value: null,
+      reason: 'You must be at least 13 years old to join FLICK CHAT.',
+    };
+  }
+  return { provided: true, valid: true, value: trimmed, reason: null };
 }
 
 async function generateUniqueFlickId(supabaseAdmin: SupabaseClient): Promise<string> {
@@ -448,7 +507,22 @@ function isMissingUsernameColumnError(err: unknown): boolean {
   return (
     code === '42703' ||
     code === 'PGRST204' ||
-    (msg.includes('username') && (msg.includes('column') || msg.includes('schema cache')))
+    ((msg.includes('username') ||
+      msg.includes('equipped_decoration_id') ||
+      msg.includes('equipped_profile_effect_id')) &&
+      (msg.includes('column') || msg.includes('schema cache')))
+  );
+}
+
+function isMissingDobColumnError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const obj = err as { code?: unknown; message?: unknown };
+  const code = typeof obj.code === 'string' ? obj.code : '';
+  const msg = typeof obj.message === 'string' ? obj.message.toLowerCase() : '';
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    (msg.includes('date_of_birth') && (msg.includes('column') || msg.includes('schema cache')))
   );
 }
 
@@ -505,7 +579,8 @@ export async function findTakenUsernamesCaseInsensitive(
 
 export async function checkUsernameAndSuggest(
   supabaseAdmin: SupabaseClient,
-  rawUsername: string
+  rawUsername: string,
+  suggestionCount = 5
 ): Promise<{
   valid: boolean;
   available: boolean;
@@ -541,12 +616,13 @@ export async function checkUsernameAndSuggest(
     };
   }
 
-  // Generate candidate variations and verify ALL 3 against the actual database
+  const wantedCount = Math.max(3, Math.min(suggestionCount, 6));
+  // Generate candidate variations and verify ALL suggestions against the actual database
   const verifiedSuggestions: string[] = [];
   const triedLower = new Set<string>([target.toLowerCase()]);
 
-  for (let round = 0; round < 3 && verifiedSuggestions.length < 3; round++) {
-    const batch = buildUsernameCandidates(target, 12).filter(
+  for (let round = 0; round < 3 && verifiedSuggestions.length < wantedCount; round++) {
+    const batch = buildUsernameCandidates(target, 16).filter(
       (c) => !triedLower.has(c.toLowerCase())
     );
     batch.forEach((c) => triedLower.add(c.toLowerCase()));
@@ -556,7 +632,7 @@ export async function checkUsernameAndSuggest(
     for (const candidate of batch) {
       if (!batchRes.taken.has(candidate.toLowerCase())) {
         verifiedSuggestions.push(candidate);
-        if (verifiedSuggestions.length === 3) break;
+        if (verifiedSuggestions.length >= wantedCount) break;
       }
     }
   }
@@ -566,7 +642,7 @@ export async function checkUsernameAndSuggest(
     available: false,
     normalized: target,
     reason: 'This username is already taken.',
-    suggestions: verifiedSuggestions.slice(0, 3),
+    suggestions: verifiedSuggestions.slice(0, wantedCount),
     hasUsernameColumn,
   };
 }
@@ -578,9 +654,76 @@ function normalizeProfileRow<T extends Record<string, unknown>>(row: T): T {
       ? (row.notification_prefs as Record<string, unknown>)
       : null;
   const prefsUsername = typeof prefs?.username === 'string' ? prefs.username.trim() : '';
+  const existingDob = typeof row.date_of_birth === 'string' ? row.date_of_birth.trim() : '';
+  const prefsDob = typeof prefs?.date_of_birth === 'string' ? prefs.date_of_birth.trim() : '';
+  const prefsShop =
+    prefs?.shop && typeof prefs.shop === 'object' ? (prefs.shop as Record<string, unknown>) : null;
+  const existingDecoration =
+    typeof row.equipped_decoration_id === 'string' ? row.equipped_decoration_id.trim() : '';
+  const prefsDecoration =
+    typeof prefsShop?.equipped_decoration_id === 'string'
+      ? prefsShop.equipped_decoration_id.trim()
+      : '';
+  const existingProfileEffect =
+    typeof row.equipped_profile_effect_id === 'string'
+      ? row.equipped_profile_effect_id.trim()
+      : '';
+  const prefsProfileEffect =
+    typeof prefsShop?.equipped_profile_effect_id === 'string'
+      ? prefsShop.equipped_profile_effect_id.trim()
+      : '';
+  const coins =
+    typeof row.coins === 'number' && Number.isFinite(row.coins)
+      ? row.coins
+      : typeof prefsShop?.coins === 'number' && Number.isFinite(prefsShop.coins)
+      ? prefsShop.coins
+      : 1000;
+  const shards =
+    typeof row.shards === 'number' && Number.isFinite(row.shards)
+      ? row.shards
+      : typeof prefsShop?.shards === 'number' && Number.isFinite(prefsShop.shards)
+      ? prefsShop.shards
+      : 0;
   return {
     ...row,
     username: existingUsername || prefsUsername || null,
+    date_of_birth: existingDob || prefsDob || null,
+    equipped_decoration_id: existingDecoration || prefsDecoration || null,
+    equipped_profile_effect_id: existingProfileEffect || prefsProfileEffect || null,
+    coins,
+    shards,
+  };
+}
+
+function toSafePublicUser(row: Record<string, unknown>, isAcceptedFriend: boolean) {
+  const normalized = normalizeProfileRow(row);
+  const showOnline = normalized.show_online_status !== false;
+  const privacy =
+    normalized.privacy_profile === 'friends' || normalized.privacy_profile === 'private'
+      ? normalized.privacy_profile
+      : 'public';
+  const hideDetails = privacy === 'friends' && !isAcceptedFriend;
+
+  return {
+    id: normalized.id,
+    username: normalized.username ?? null,
+    display_name: normalized.display_name,
+    avatar_url: normalized.avatar_url ?? null,
+    banner_url: hideDetails ? null : (normalized.banner_url ?? null),
+    bio: hideDetails ? '' : (normalized.bio ?? ''),
+    gender: normalized.gender ?? 'prefer_not_to_say',
+    status: showOnline ? normalized.status ?? 'offline' : 'offline',
+    favorite_games: hideDetails
+      ? []
+      : Array.isArray(normalized.favorite_games)
+      ? normalized.favorite_games
+      : [],
+    privacy_profile: privacy,
+    show_online_status: showOnline,
+    equipped_decoration_id: normalized.equipped_decoration_id ?? null,
+    equipped_profile_effect_id: normalized.equipped_profile_effect_id ?? null,
+    last_seen_at: showOnline ? normalized.last_seen_at : normalized.created_at,
+    created_at: normalized.created_at,
   };
 }
 
@@ -702,11 +845,23 @@ export function createApiRouter(
 
   router.use((req, res, next) => {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (origin && isAllowedCorsOrigin(origin)) {
+    const reqHost = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+    let sameHostOrigin = false;
+    if (origin && reqHost) {
+      try {
+        sameHostOrigin = new URL(origin).host === reqHost;
+      } catch {
+        sameHostOrigin = false;
+      }
+    }
+    if (origin && (sameHostOrigin || isAllowedCorsOrigin(origin))) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, Accept, X-Requested-With'
+      );
       res.setHeader('Access-Control-Max-Age', '86400');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
@@ -791,10 +946,17 @@ export function createApiRouter(
         ? supabaseAnonKey
         : '';
 
+    const googleWebClientId = (
+      process.env.VITE_GOOGLE_WEB_CLIENT_ID ||
+      process.env.GOOGLE_WEB_CLIENT_ID ||
+      ''
+    ).trim();
+
     res.json({
       supabaseUrl: validUrl,
       supabaseAnonKey: validKey,
       firebaseProjectId: FIREBASE_PROJECT_ID,
+      googleWebClientId,
     });
   });
 
@@ -924,9 +1086,17 @@ export function createApiRouter(
       displayName?: unknown;
       username?: unknown;
       gender?: unknown;
+      dateOfBirth?: unknown;
+      avatarUrl?: unknown;
     };
 
     try {
+      const dobCheck = sanitizeDateOfBirth(body.dateOfBirth);
+      if (!dobCheck.valid) {
+        res.status(400).json({ error: dobCheck.reason || 'Invalid date of birth.' });
+        return;
+      }
+
       // 1. Lookup existing profile linked to this Firebase UID
       const { data: existingByUid, error: uidErr } = await supabaseAdmin
         .from('profiles')
@@ -994,7 +1164,9 @@ export function createApiRouter(
         const flickId = await generateUniqueFlickId(supabaseAdmin);
         const displayName = sanitizeDisplayName(body.displayName ?? fbUser.name, fbUser.email);
         const gender = sanitizeGender(body.gender);
-        const avatarUrl = isSafeHttpsUrl(fbUser.picture);
+        const requestedAvatar =
+          typeof body.avatarUrl === 'string' ? isSafeHttpsUrl(body.avatarUrl.trim()) : null;
+        const avatarUrl = requestedAvatar || isSafeHttpsUrl(fbUser.picture);
 
         const defaultNotifPrefs: Record<string, unknown> = {
           messages: true,
@@ -1003,6 +1175,7 @@ export function createApiRouter(
           mentions: true,
           system: true,
           ...(requestedUsername ? { username: requestedUsername } : {}),
+          ...(dobCheck.value ? { date_of_birth: dobCheck.value } : {}),
         };
 
         const insertPayload: Record<string, unknown> = {
@@ -1014,8 +1187,12 @@ export function createApiRouter(
           avatar_url: avatarUrl,
           gender,
           status: 'online',
+          privacy_profile: 'public',
+          show_online_status: true,
+          last_seen_at: new Date().toISOString(),
           notification_prefs: defaultNotifPrefs,
           ...(requestedUsername && hasUsernameColumn ? { username: requestedUsername } : {}),
+          ...(dobCheck.value ? { date_of_birth: dobCheck.value } : {}),
         };
 
         let insertRes = await supabaseAdmin
@@ -1024,8 +1201,17 @@ export function createApiRouter(
           .select('*')
           .single();
 
-        if (insertRes.error && isMissingUsernameColumnError(insertRes.error)) {
-          delete insertPayload.username;
+        for (let retry = 0; retry < 2 && insertRes.error; retry++) {
+          let adjusted = false;
+          if (isMissingUsernameColumnError(insertRes.error) && 'username' in insertPayload) {
+            delete insertPayload.username;
+            adjusted = true;
+          }
+          if (isMissingDobColumnError(insertRes.error) && 'date_of_birth' in insertPayload) {
+            delete insertPayload.date_of_birth;
+            adjusted = true;
+          }
+          if (!adjusted) break;
           insertRes = await supabaseAdmin
             .from('profiles')
             .insert(insertPayload)
@@ -1034,26 +1220,40 @@ export function createApiRouter(
         }
 
         if (insertRes.error) {
-          if (insertRes.error.code === '23505' && requestedUsername) {
-            const retryCheck = await checkUsernameAndSuggest(supabaseAdmin, requestedUsername);
-            res.status(409).json({
-              error: 'This username is already taken.',
-              suggestions: retryCheck.suggestions,
-            });
-            return;
+          // Concurrent OAuth callback race: if another request just created the profile for this firebase_uid, return it instead of failing or duplicating
+          if (insertRes.error.code === '23505') {
+            const { data: racedProfile } = await supabaseAdmin
+              .from('profiles')
+              .select('*')
+              .eq('firebase_uid', fbUser.uid)
+              .maybeSingle();
+            if (racedProfile) {
+              profile = racedProfile;
+            } else if (requestedUsername) {
+              const retryCheck = await checkUsernameAndSuggest(supabaseAdmin, requestedUsername);
+              res.status(409).json({
+                error: 'This username is already taken.',
+                suggestions: retryCheck.suggestions,
+              });
+              return;
+            } else {
+              throw insertRes.error;
+            }
+          } else {
+            throw insertRes.error;
           }
-          throw insertRes.error;
-        }
-        profile = insertRes.data;
+        } else {
+          profile = insertRes.data;
 
-        await supabaseAdmin.from('notifications').insert({
-          user_id: profile.id,
-          type: 'system',
-          title: 'Welcome to FLICK CHAT',
-          body: requestedUsername
-            ? `Welcome @${requestedUsername}! Your account is active and ready.`
-            : 'Your account is active and ready.',
-        });
+          await supabaseAdmin.from('notifications').insert({
+            user_id: profile.id,
+            type: 'system',
+            title: 'Welcome to FLICK CHAT',
+            body: requestedUsername
+              ? `Welcome @${requestedUsername}! Your account is active and ready.`
+              : 'Your account is active and ready.',
+          });
+        }
       } else {
         // Sync last_seen_at and bring offline users online on session start
         const nextStatus = profile.status === 'offline' ? 'online' : profile.status;
@@ -1195,15 +1395,6 @@ export function createApiRouter(
       updatePayload.display_name = cleanName;
     }
 
-    if (typeof raw.flick_id === 'string') {
-      const cleanFlick = raw.flick_id.trim().toUpperCase();
-      if (!/^FLICK-[A-Z0-9]{4,12}$/.test(cleanFlick)) {
-        res.status(400).json({ error: 'FLICK ID must match FLICK-XXXX (4-12 alphanumeric chars).' });
-        return;
-      }
-      updatePayload.flick_id = cleanFlick;
-    }
-
     if (typeof raw.bio === 'string') {
       updatePayload.bio = raw.bio.trim().slice(0, 240);
     }
@@ -1283,8 +1474,19 @@ export function createApiRouter(
         typeof raw.push_token === 'string' ? raw.push_token.trim().slice(0, 512) : null;
     }
 
+    let parsedDob: string | null | undefined;
+    if ('date_of_birth' in raw) {
+      const dobCheck = sanitizeDateOfBirth(raw.date_of_birth);
+      if (!dobCheck.valid) {
+        res.status(400).json({ error: dobCheck.reason || 'Invalid date of birth.' });
+        return;
+      }
+      parsedDob = dobCheck.value;
+      updatePayload.date_of_birth = dobCheck.value;
+    }
+
     try {
-      if (raw.notification_prefs && typeof raw.notification_prefs === 'object') {
+      if ((raw.notification_prefs && typeof raw.notification_prefs === 'object') || parsedDob !== undefined) {
         const { data: currentRow } = await supabaseAdmin
           .from('profiles')
           .select('notification_prefs')
@@ -1293,30 +1495,52 @@ export function createApiRouter(
         const existingPrefs =
           currentRow?.notification_prefs && typeof currentRow.notification_prefs === 'object'
             ? (currentRow.notification_prefs as Record<string, unknown>)
-            : null;
-        if (typeof existingPrefs?.username === 'string' && existingPrefs.username.trim()) {
-          updatePayload.notification_prefs = {
-            ...(updatePayload.notification_prefs as Record<string, unknown>),
-            username: existingPrefs.username.trim(),
-          };
+            : {};
+        const mergedPrefs: Record<string, unknown> = {
+          ...existingPrefs,
+          ...((updatePayload.notification_prefs as Record<string, unknown> | undefined) ?? {}),
+        };
+        if (typeof existingPrefs.username === 'string' && existingPrefs.username.trim()) {
+          mergedPrefs.username = existingPrefs.username.trim();
         }
+        if (existingPrefs.shop && typeof existingPrefs.shop === 'object') {
+          mergedPrefs.shop = existingPrefs.shop;
+        }
+        if (parsedDob !== undefined) {
+          if (parsedDob) {
+            mergedPrefs.date_of_birth = parsedDob;
+          } else {
+            delete mergedPrefs.date_of_birth;
+          }
+        }
+        updatePayload.notification_prefs = mergedPrefs;
       }
 
-      const { data: updated, error } = await supabaseAdmin
+      let updateRes = await supabaseAdmin
         .from('profiles')
         .update(updatePayload)
         .eq('firebase_uid', fbUser.uid)
         .select('*')
         .single();
 
-      if (error || !updated) {
+      if (updateRes.error && isMissingDobColumnError(updateRes.error) && 'date_of_birth' in updatePayload) {
+        delete updatePayload.date_of_birth;
+        updateRes = await supabaseAdmin
+          .from('profiles')
+          .update(updatePayload)
+          .eq('firebase_uid', fbUser.uid)
+          .select('*')
+          .single();
+      }
+
+      if (updateRes.error || !updateRes.data) {
         res.status(404).json({
-          error: error?.message || 'Profile for authenticated Firebase user was not found.',
+          error: updateRes.error?.message || 'Profile for authenticated Firebase user was not found.',
         });
         return;
       }
 
-      res.json({ profile: normalizeProfileRow(updated as Record<string, unknown>) });
+      res.json({ profile: normalizeProfileRow(updateRes.data as Record<string, unknown>) });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to save profile update.',
@@ -1361,6 +1585,815 @@ export function createApiRouter(
     }
   });
 
+  // Verified username-only search against existing Supabase profiles (never creates profiles)
+  router.get('/users/search', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase admin client not configured.' });
+      return;
+    }
+
+    const rawQ = typeof req.query.q === 'string' ? req.query.q : '';
+    const cleaned = rawQ.trim().replace(/^@+/, '').replace(/\s+/g, '').slice(0, 24);
+    if (!cleaned) {
+      res.json({ users: [] });
+      return;
+    }
+    if (!/^[A-Za-z0-9_]{1,24}$/.test(cleaned)) {
+      res.status(400).json({ error: 'Usernames can only contain English letters, numbers, and underscores.' });
+      return;
+    }
+
+    try {
+      const { data: meRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+
+      const myId = typeof meRow?.id === 'string' ? meRow.id : null;
+      const blockedIds = new Set<string>();
+      const acceptedFriendIds = new Set<string>();
+
+      if (myId) {
+        const { data: relRows } = await supabaseAdmin
+          .from('friendships')
+          .select('requester_id, addressee_id, status')
+          .or(`requester_id.eq.${myId},addressee_id.eq.${myId}`);
+
+        for (const rel of (relRows ?? []) as Array<{
+          requester_id: string;
+          addressee_id: string;
+          status: string;
+        }>) {
+          const peerId = rel.requester_id === myId ? rel.addressee_id : rel.requester_id;
+          if (rel.status === 'blocked') blockedIds.add(peerId);
+          if (rel.status === 'accepted') acceptedFriendIds.add(peerId);
+        }
+      }
+
+      const escaped = cleaned.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      const selectCols =
+        'id, username, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, notification_prefs, equipped_decoration_id, equipped_profile_effect_id, last_seen_at, created_at';
+
+      const [exactRes, partialRes] = await Promise.all([
+        supabaseAdmin
+          .from('profiles')
+          .select(selectCols)
+          .ilike('username', escaped)
+          .limit(10),
+        supabaseAdmin
+          .from('profiles')
+          .select(selectCols)
+          .ilike('username', `%${escaped}%`)
+          .limit(25),
+      ]);
+
+      const merged = new Map<string, Record<string, unknown>>();
+      const hasUsernameCol = !exactRes.error && !partialRes.error;
+
+      if (hasUsernameCol) {
+        for (const row of (exactRes.data ?? []) as Array<Record<string, unknown>>) {
+          if (typeof row.id === 'string') merged.set(row.id, row);
+        }
+        for (const row of (partialRes.data ?? []) as Array<Record<string, unknown>>) {
+          if (typeof row.id === 'string') merged.set(row.id, row);
+        }
+      }
+
+      // Also support legacy profiles where username was stored in notification_prefs.username
+      if (!hasUsernameCol || merged.size === 0) {
+        const legacyCols =
+          'id, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, notification_prefs, last_seen_at, created_at';
+        const fallbackCols: string = hasUsernameCol ? selectCols : legacyCols;
+        const { data: legacyRows, error: legacyErr } = await supabaseAdmin
+          .from('profiles')
+          .select(fallbackCols)
+          .limit(500);
+        if (legacyErr) throw legacyErr;
+        const lower = cleaned.toLowerCase();
+        for (const row of (legacyRows ?? []) as unknown as Array<Record<string, unknown>>) {
+          const norm = normalizeProfileRow(row);
+          const uname = typeof norm.username === 'string' ? norm.username.toLowerCase() : '';
+          if (uname && uname.includes(lower) && typeof row.id === 'string') {
+            merged.set(row.id, row);
+          }
+        }
+      }
+
+      const lowerTerm = cleaned.toLowerCase();
+      const users = Array.from(merged.values())
+        .filter((row) => {
+          const id = typeof row.id === 'string' ? row.id : '';
+          if (!id || id === myId || blockedIds.has(id)) return false;
+          if (row.privacy_profile === 'private') return false;
+          const norm = normalizeProfileRow(row);
+          const uname = typeof norm.username === 'string' ? norm.username.toLowerCase() : '';
+          return Boolean(uname && uname.includes(lowerTerm));
+        })
+        .map((row) => {
+          const id = String(row.id);
+          return toSafePublicUser(row, acceptedFriendIds.has(id));
+        })
+        .sort((a, b) => {
+          const aUser = String(a.username || '').toLowerCase();
+          const bUser = String(b.username || '').toLowerCase();
+          const aExact = aUser === lowerTerm;
+          const bExact = bUser === lowerTerm;
+          if (aExact !== bExact) return aExact ? -1 : 1;
+          const aPrefix = aUser.startsWith(lowerTerm);
+          const bPrefix = bUser.startsWith(lowerTerm);
+          if (aPrefix !== bPrefix) return aPrefix ? -1 : 1;
+          return aUser.localeCompare(bUser);
+        });
+
+      res.json({ users });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to search users.',
+      });
+    }
+  });
+
+  // Verified real-user discovery fallback (returns only existing Supabase profiles, never sample users)
+  router.get('/users/discover', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase admin client not configured.' });
+      return;
+    }
+
+    try {
+      const { data: meRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+
+      const myId = typeof meRow?.id === 'string' ? meRow.id : null;
+      const blockedIds = new Set<string>();
+      const acceptedFriendIds = new Set<string>();
+
+      if (myId) {
+        const { data: relRows } = await supabaseAdmin
+          .from('friendships')
+          .select('requester_id, addressee_id, status')
+          .or(`requester_id.eq.${myId},addressee_id.eq.${myId}`);
+
+        for (const rel of (relRows ?? []) as Array<{
+          requester_id: string;
+          addressee_id: string;
+          status: string;
+        }>) {
+          const peerId = rel.requester_id === myId ? rel.addressee_id : rel.requester_id;
+          if (rel.status === 'blocked') blockedIds.add(peerId);
+          if (rel.status === 'accepted') acceptedFriendIds.add(peerId);
+        }
+      }
+
+      const selectCols =
+        'id, username, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, notification_prefs, equipped_decoration_id, equipped_profile_effect_id, last_seen_at, created_at';
+      const legacyCols =
+        'id, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, notification_prefs, last_seen_at, created_at';
+
+      let rows: Array<Record<string, unknown>> = [];
+      const primary = await supabaseAdmin
+        .from('profiles')
+        .select(selectCols)
+        .eq('privacy_profile', 'public')
+        .order('last_seen_at', { ascending: false })
+        .limit(30);
+
+      if (!primary.error) {
+        rows = (primary.data ?? []) as Array<Record<string, unknown>>;
+      } else if (isMissingUsernameColumnError(primary.error)) {
+        const fallback = await supabaseAdmin
+          .from('profiles')
+          .select(legacyCols)
+          .eq('privacy_profile', 'public')
+          .order('last_seen_at', { ascending: false })
+          .limit(30);
+        if (fallback.error) throw fallback.error;
+        rows = (fallback.data ?? []) as unknown as Array<Record<string, unknown>>;
+      } else {
+        throw primary.error;
+      }
+
+      const users = rows
+        .filter((row) => {
+          const id = typeof row.id === 'string' ? row.id : '';
+          return Boolean(id && id !== myId && !blockedIds.has(id));
+        })
+        .map((row) => toSafePublicUser(row, acceptedFriendIds.has(String(row.id))));
+
+      res.json({ users });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to discover players.',
+      });
+    }
+  });
+
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  const PUBLIC_USER_SELECT_COLS =
+    'id, username, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, notification_prefs, equipped_decoration_id, equipped_profile_effect_id, last_seen_at, created_at';
+  const PUBLIC_USER_LEGACY_COLS =
+    'id, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, notification_prefs, last_seen_at, created_at';
+
+  async function loadSafeProfilesByIds(
+    supabaseAdmin: SupabaseClient,
+    ids: string[]
+  ): Promise<Array<Record<string, unknown>>> {
+    if (ids.length === 0) return [];
+    const primary = await supabaseAdmin
+      .from('profiles')
+      .select(PUBLIC_USER_SELECT_COLS)
+      .in('id', ids);
+    if (!primary.error) {
+      return (primary.data ?? []) as Array<Record<string, unknown>>;
+    }
+    if (isMissingUsernameColumnError(primary.error)) {
+      const fallback = await supabaseAdmin
+        .from('profiles')
+        .select(PUBLIC_USER_LEGACY_COLS)
+        .in('id', ids);
+      if (fallback.error) throw fallback.error;
+      return (fallback.data ?? []) as unknown as Array<Record<string, unknown>>;
+    }
+    throw primary.error;
+  }
+
+  // Verified friendships list with guaranteed peer profile resolution
+  router.get('/friendships', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase admin client not configured.' });
+      return;
+    }
+
+    try {
+      const { data: meRow, error: meErr } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+      if (meErr) throw meErr;
+      if (!meRow?.id) {
+        res.json({ friendships: [] });
+        return;
+      }
+
+      const myId = String(meRow.id);
+      const { data: rows, error: rowsErr } = await supabaseAdmin
+        .from('friendships')
+        .select('*')
+        .or(`requester_id.eq.${myId},addressee_id.eq.${myId}`)
+        .order('updated_at', { ascending: false });
+      if (rowsErr) throw rowsErr;
+
+      const list = (rows ?? []) as Array<{
+        id: string;
+        requester_id: string;
+        addressee_id: string;
+        status: string;
+        created_at: string;
+        updated_at: string;
+      }>;
+
+      const peerIds = Array.from(
+        new Set(list.map((r) => (r.requester_id === myId ? r.addressee_id : r.requester_id)))
+      );
+
+      const profileRows = await loadSafeProfilesByIds(supabaseAdmin, peerIds);
+      const rawMap = new Map<string, Record<string, unknown>>();
+      for (const p of profileRows) {
+        if (typeof p.id === 'string') rawMap.set(p.id, p);
+      }
+
+      const enriched = list.map((row) => {
+        const peerId = row.requester_id === myId ? row.addressee_id : row.requester_id;
+        const rawPeer = rawMap.get(peerId);
+        return {
+          ...row,
+          peer: rawPeer ? toSafePublicUser(rawPeer, row.status === 'accepted') : undefined,
+        };
+      });
+
+      res.json({ friendships: enriched });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load friendships.',
+      });
+    }
+  });
+
+  // Verified peer profile lookup for chat headers and DM participants
+  router.get('/users/profile/:userId', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase admin client not configured.' });
+      return;
+    }
+
+    const targetId = typeof req.params.userId === 'string' ? req.params.userId.trim() : '';
+    if (!UUID_RE.test(targetId)) {
+      res.status(400).json({ error: 'Valid user ID is required.' });
+      return;
+    }
+
+    try {
+      const { data: meRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+      const myId = typeof meRow?.id === 'string' ? meRow.id : null;
+
+      let isAcceptedFriend = false;
+      let isBlocked = false;
+      if (myId && myId !== targetId) {
+        const { data: rel } = await supabaseAdmin
+          .from('friendships')
+          .select('status')
+          .or(
+            `and(requester_id.eq.${myId},addressee_id.eq.${targetId}),and(requester_id.eq.${targetId},addressee_id.eq.${myId})`
+          )
+          .maybeSingle();
+        if (rel?.status === 'accepted') isAcceptedFriend = true;
+        if (rel?.status === 'blocked') isBlocked = true;
+      }
+
+      if (isBlocked) {
+        res.status(404).json({ error: 'User profile unavailable.' });
+        return;
+      }
+
+      const rows = await loadSafeProfilesByIds(supabaseAdmin, [targetId]);
+      if (rows.length === 0) {
+        res.status(404).json({ error: 'User profile not found.' });
+        return;
+      }
+
+      res.json({ user: toSafePublicUser(rows[0], isAcceptedFriend || myId === targetId) });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load profile.',
+      });
+    }
+  });
+
+  // Batch safe profile lookup for DM peers & conversation members
+  router.post('/users/profiles', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase admin client not configured.' });
+      return;
+    }
+
+    const rawIds = (req.body as { ids?: unknown })?.ids;
+    const ids = Array.isArray(rawIds)
+      ? Array.from(
+          new Set(
+            rawIds
+              .filter((v): v is string => typeof v === 'string')
+              .map((v) => v.trim())
+              .filter((v) => UUID_RE.test(v))
+          )
+        ).slice(0, 100)
+      : [];
+
+    if (ids.length === 0) {
+      res.json({ profiles: [] });
+      return;
+    }
+
+    try {
+      const { data: meRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+      const myId = typeof meRow?.id === 'string' ? meRow.id : null;
+
+      const blockedIds = new Set<string>();
+      const acceptedFriendIds = new Set<string>();
+      if (myId) {
+        const { data: relRows } = await supabaseAdmin
+          .from('friendships')
+          .select('requester_id, addressee_id, status')
+          .or(`requester_id.eq.${myId},addressee_id.eq.${myId}`);
+        for (const rel of (relRows ?? []) as Array<{
+          requester_id: string;
+          addressee_id: string;
+          status: string;
+        }>) {
+          const peerId = rel.requester_id === myId ? rel.addressee_id : rel.requester_id;
+          if (rel.status === 'blocked') blockedIds.add(peerId);
+          if (rel.status === 'accepted') acceptedFriendIds.add(peerId);
+        }
+      }
+
+      const rawRows = await loadSafeProfilesByIds(supabaseAdmin, ids);
+      const profiles = rawRows
+        .filter((row) => typeof row.id === 'string' && !blockedIds.has(row.id))
+        .map((row) =>
+          toSafePublicUser(
+            row,
+            acceptedFriendIds.has(String(row.id)) || row.id === myId
+          )
+        );
+
+      res.json({ profiles });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to resolve profiles.',
+      });
+    }
+  });
+
+  // Verified friend request creation (derives requester strictly from Firebase UID)
+  router.post('/friendships/request', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase admin client not configured.' });
+      return;
+    }
+
+    const targetUserId =
+      typeof (req.body as { targetUserId?: unknown })?.targetUserId === 'string'
+        ? (req.body as { targetUserId: string }).targetUserId.trim()
+        : '';
+
+    if (!UUID_RE.test(targetUserId)) {
+      res.status(400).json({ error: 'Valid target user ID is required.' });
+      return;
+    }
+
+    try {
+      const { data: meRow, error: meErr } = await supabaseAdmin
+        .from('profiles')
+        .select('id, display_name')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+      if (meErr) throw meErr;
+      if (!meRow?.id) {
+        res.status(404).json({ error: 'Your player profile was not found.' });
+        return;
+      }
+      if (meRow.id === targetUserId) {
+        res.status(400).json({ error: 'You cannot send a friend request to yourself.' });
+        return;
+      }
+
+      const { data: targetRow, error: targetErr } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('id', targetUserId)
+        .maybeSingle();
+      if (targetErr) throw targetErr;
+      if (!targetRow?.id) {
+        res.status(404).json({ error: 'Target player account was not found.' });
+        return;
+      }
+
+      const { data: existing, error: lookupErr } = await supabaseAdmin
+        .from('friendships')
+        .select('*')
+        .or(
+          `and(requester_id.eq.${meRow.id},addressee_id.eq.${targetUserId}),and(requester_id.eq.${targetUserId},addressee_id.eq.${meRow.id})`
+        )
+        .maybeSingle();
+      if (lookupErr) throw lookupErr;
+
+      if (existing) {
+        const row = existing as { id: string; requester_id: string; addressee_id: string; status: string };
+        if (row.status === 'accepted') {
+          res.status(409).json({ error: 'You are already friends with this player.' });
+          return;
+        }
+        if (row.status === 'pending') {
+          res.status(409).json({
+            error:
+              row.addressee_id === meRow.id
+                ? 'This player already sent you a friend request. Check your incoming requests.'
+                : 'Friend request already sent.',
+          });
+          return;
+        }
+        if (row.status === 'blocked') {
+          res.status(403).json({ error: 'Unable to send a friend request to this user.' });
+          return;
+        }
+        if (row.status === 'declined') {
+          const { error: delErr } = await supabaseAdmin
+            .from('friendships')
+            .delete()
+            .eq('id', row.id);
+          if (delErr) throw delErr;
+        }
+      }
+
+      const { data: inserted, error: insertErr } = await supabaseAdmin
+        .from('friendships')
+        .insert({
+          requester_id: meRow.id,
+          addressee_id: targetUserId,
+          status: 'pending',
+        })
+        .select('*')
+        .single();
+      if (insertErr) throw insertErr;
+
+      // Ensure friend_request notification exists if DB trigger was not yet applied
+      const { data: existingNotif } = await supabaseAdmin
+        .from('notifications')
+        .select('id')
+        .eq('user_id', targetUserId)
+        .eq('type', 'friend_request')
+        .eq('entity_id', inserted.id)
+        .maybeSingle();
+
+      if (!existingNotif) {
+        await supabaseAdmin.from('notifications').insert({
+          user_id: targetUserId,
+          actor_id: meRow.id,
+          type: 'friend_request',
+          title: 'New Friend Request',
+          body: `${meRow.display_name || 'A player'} sent you a friend request on flick • Chat.`,
+          entity_id: inserted.id,
+        });
+      }
+
+      res.json({ friendship: inserted });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to send friend request.',
+      });
+    }
+  });
+
+  // Verified user block route
+  router.post('/friendships/block', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase admin client not configured.' });
+      return;
+    }
+
+    const targetUserId =
+      typeof (req.body as { targetUserId?: unknown })?.targetUserId === 'string'
+        ? (req.body as { targetUserId: string }).targetUserId.trim()
+        : '';
+
+    if (!UUID_RE.test(targetUserId)) {
+      res.status(400).json({ error: 'Valid target user ID is required.' });
+      return;
+    }
+
+    try {
+      const { data: meRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+      if (!meRow?.id) {
+        res.status(404).json({ error: 'Your player profile was not found.' });
+        return;
+      }
+      if (meRow.id === targetUserId) {
+        res.status(400).json({ error: 'You cannot block yourself.' });
+        return;
+      }
+
+      const { data: existing } = await supabaseAdmin
+        .from('friendships')
+        .select('id, requester_id, status')
+        .or(
+          `and(requester_id.eq.${meRow.id},addressee_id.eq.${targetUserId}),and(requester_id.eq.${targetUserId},addressee_id.eq.${meRow.id})`
+        )
+        .maybeSingle();
+
+      if (existing) {
+        if (existing.status === 'blocked') {
+          if (existing.requester_id !== meRow.id) {
+            res.status(403).json({ error: 'Blocked relationship cannot be modified.' });
+            return;
+          }
+          res.json({ ok: true });
+          return;
+        }
+        const { error: updErr } = await supabaseAdmin
+          .from('friendships')
+          .update({ requester_id: meRow.id, addressee_id: targetUserId, status: 'blocked' })
+          .eq('id', existing.id);
+        if (updErr) throw updErr;
+      } else {
+        const { error: insErr } = await supabaseAdmin
+          .from('friendships')
+          .insert({ requester_id: meRow.id, addressee_id: targetUserId, status: 'blocked' });
+        if (insErr) throw insErr;
+      }
+
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to block user.',
+      });
+    }
+  });
+
+  // Verified friend request response (enforces addressee-only accept/decline)
+  router.patch('/friendships/:friendshipId', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase admin client not configured.' });
+      return;
+    }
+
+    const friendshipId = typeof req.params.friendshipId === 'string' ? req.params.friendshipId.trim() : '';
+    const action = (req.body as { action?: unknown })?.action;
+    if (!UUID_RE.test(friendshipId)) {
+      res.status(400).json({ error: 'Valid friendship ID is required.' });
+      return;
+    }
+    if (action !== 'accepted' && action !== 'declined' && action !== 'blocked') {
+      res.status(400).json({ error: 'Invalid friendship action.' });
+      return;
+    }
+
+    try {
+      const { data: meRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id, display_name')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+      if (!meRow?.id) {
+        res.status(404).json({ error: 'Your player profile was not found.' });
+        return;
+      }
+
+      const { data: existing, error: fetchErr } = await supabaseAdmin
+        .from('friendships')
+        .select('*')
+        .eq('id', friendshipId)
+        .maybeSingle();
+      if (fetchErr) throw fetchErr;
+      if (!existing) {
+        res.status(404).json({ error: 'Friend request not found.' });
+        return;
+      }
+
+      const row = existing as { id: string; requester_id: string; addressee_id: string; status: string };
+      if (row.requester_id !== meRow.id && row.addressee_id !== meRow.id) {
+        res.status(403).json({ error: 'You are not part of this friendship.' });
+        return;
+      }
+
+      if (action === 'blocked') {
+        if (row.status === 'blocked') {
+          res.status(403).json({ error: 'Blocked relationship cannot be modified.' });
+          return;
+        }
+        const otherParty = row.requester_id === meRow.id ? row.addressee_id : row.requester_id;
+        const { error: blockErr } = await supabaseAdmin
+          .from('friendships')
+          .update({ requester_id: meRow.id, addressee_id: otherParty, status: 'blocked' })
+          .eq('id', friendshipId);
+        if (blockErr) throw blockErr;
+        res.json({ ok: true });
+        return;
+      }
+
+      if (row.status !== 'pending' || row.addressee_id !== meRow.id) {
+        res.status(403).json({
+          error: 'Only the recipient of a pending friend request can accept or decline it.',
+        });
+        return;
+      }
+
+      if (action === 'declined') {
+        const { error: delErr } = await supabaseAdmin
+          .from('friendships')
+          .delete()
+          .eq('id', friendshipId);
+        if (delErr) throw delErr;
+        res.json({ deleted: true });
+        return;
+      }
+
+      const { data: updated, error: updErr } = await supabaseAdmin
+        .from('friendships')
+        .update({ status: 'accepted' })
+        .eq('id', friendshipId)
+        .select('*')
+        .single();
+      if (updErr) throw updErr;
+
+      const { data: existingNotif } = await supabaseAdmin
+        .from('notifications')
+        .select('id')
+        .eq('user_id', row.requester_id)
+        .eq('type', 'friend_accepted')
+        .eq('entity_id', friendshipId)
+        .maybeSingle();
+
+      if (!existingNotif) {
+        await supabaseAdmin.from('notifications').insert({
+          user_id: row.requester_id,
+          actor_id: meRow.id,
+          type: 'friend_accepted',
+          title: meRow.display_name || 'Friend Request Accepted',
+          body: 'Your friend request was accepted!',
+          entity_id: friendshipId,
+        });
+      }
+
+      res.json({ friendship: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to update friend request.',
+      });
+    }
+  });
+
+  // Verified friendship removal / unblock route
+  router.delete('/friendships/:friendshipId', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase admin client not configured.' });
+      return;
+    }
+
+    const friendshipId = typeof req.params.friendshipId === 'string' ? req.params.friendshipId.trim() : '';
+    if (!UUID_RE.test(friendshipId)) {
+      res.status(400).json({ error: 'Valid friendship ID is required.' });
+      return;
+    }
+
+    try {
+      const { data: meRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+      if (!meRow?.id) {
+        res.status(404).json({ error: 'Your player profile was not found.' });
+        return;
+      }
+
+      const { data: existing, error: fetchErr } = await supabaseAdmin
+        .from('friendships')
+        .select('id, requester_id, addressee_id, status')
+        .eq('id', friendshipId)
+        .maybeSingle();
+      if (fetchErr) throw fetchErr;
+      if (!existing) {
+        res.status(404).json({ error: 'Friendship record not found.' });
+        return;
+      }
+
+      const isInvolved = existing.requester_id === meRow.id || existing.addressee_id === meRow.id;
+      if (!isInvolved) {
+        res.status(403).json({ error: 'You cannot modify this friendship.' });
+        return;
+      }
+      if (existing.status === 'blocked' && existing.requester_id !== meRow.id) {
+        res.status(403).json({ error: 'Only the blocker can unblock this relationship.' });
+        return;
+      }
+
+      const { error: delErr } = await supabaseAdmin
+        .from('friendships')
+        .delete()
+        .eq('id', friendshipId);
+      if (delErr) throw delErr;
+
+      res.json({ deleted: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to remove friendship.',
+      });
+    }
+  });
+
+  router.use(
+    '/shop',
+    createShopRouter({
+      authMiddleware,
+      resolveSupabaseAdmin,
+    })
+  );
+
   router.use(
     '/groups',
     createGroupsRouter({
@@ -1369,6 +2402,10 @@ export function createApiRouter(
       isVerifiedPlatformAdmin: isVerifiedPrimeFlickOwner,
     })
   );
+
+  router.use((_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
 
   return router;
 }
@@ -1392,7 +2429,19 @@ async function runStartupLiveAuthVerification(): Promise<void> {
   try {
     const backfill = await backfillFirebaseAuthenticatedRoleClaims();
     status.backfill = backfill;
-    console.info('[FLICK Auth] Startup Firebase role="authenticated" backfill:', backfill);
+    if (backfill.failed > 0) {
+      console.warn(
+        `[FLICK Auth] Startup Firebase role="authenticated" sync completed with failures (scanned=${backfill.scanned}, updated=${backfill.updated}, compliant=${backfill.alreadyCompliant}, failed=${backfill.failed}).`
+      );
+    } else if (backfill.updated > 0) {
+      console.info(
+        `[FLICK Auth] Startup Firebase role="authenticated" sync updated ${backfill.updated} account(s) (scanned=${backfill.scanned}, compliant=${backfill.alreadyCompliant}).`
+      );
+    } else {
+      console.info(
+        `[FLICK Auth] Startup Firebase role="authenticated" verified (${backfill.alreadyCompliant}/${backfill.scanned} compliant).`
+      );
+    }
 
     const adminAuth = getAdminAuth();
     const list = await adminAuth.listUsers(10);

@@ -19,3 +19,13 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+-keep class com.flickchat.app.**Plugin { *; }
+-keepclassmembers class com.flickchat.app.**Plugin {
+    @com.getcapacitor.PluginMethod <methods>;
+    @com.getcapacitor.annotation.ActivityCallback <methods>;
+    @com.getcapacitor.annotation.PermissionCallback <methods>;
+    <init>(...);
+}
+-keep class com.flickchat.app.ScreenShareService { *; }
+-keep class com.flickchat.app.ScreenShareManager { *; }

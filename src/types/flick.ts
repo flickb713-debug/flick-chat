@@ -52,12 +52,13 @@ export interface Profile {
   firebase_uid?: string | null;
   email?: string | null;
   username?: string | null;
-  flick_id: string;
+  flick_id?: string;
   display_name: string;
   avatar_url: string | null;
   banner_url: string | null;
   bio: string;
   gender: GenderOption;
+  date_of_birth?: string | null;
   status: UserStatus;
   favorite_games: string[];
   privacy_profile: PrivacyVisibility;
@@ -67,8 +68,76 @@ export interface Profile {
   app_role?: 'user' | 'admin';
   coins?: number;
   shards?: number;
+  equipped_decoration_id?: string | null;
+  equipped_profile_effect_id?: string | null;
+  last_coin_claim_at?: string | null;
   last_seen_at: string;
   created_at: string;
+}
+
+export type DecorationRarity = 'common' | 'rare' | 'epic' | 'legendary' | 'mythic';
+
+export interface AvatarDecoration {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  price_coins: number;
+  rarity: DecorationRarity;
+  is_trending: boolean;
+  is_available: boolean;
+  sort_order: number;
+  accent_color: string;
+  created_at?: string;
+}
+
+export interface UserDecoration {
+  id: string;
+  user_id: string;
+  decoration_id: string;
+  purchase_price: number;
+  purchased_at: string;
+}
+
+export type ProfileEffectId = 'bonsai_eternal' | 'spider_verse_hero' | 'venom_symbiote';
+
+export interface ProfileEffect {
+  id: ProfileEffectId | string;
+  name: string;
+  description: string;
+  category: string;
+  price_coins: number;
+  rarity: DecorationRarity;
+  badge?: string | null;
+  accent_color: string;
+  preview_key: string;
+  is_available: boolean;
+  sort_order: number;
+  created_at?: string;
+}
+
+export interface UserProfileEffect {
+  id: string;
+  user_id: string;
+  effect_id: string;
+  purchase_price: number;
+  purchased_at: string;
+}
+
+export interface ShopStatePayload {
+  catalog: AvatarDecoration[];
+  ownedDecorationIds: string[];
+  ownedRecords: UserDecoration[];
+  profileEffectsCatalog: ProfileEffect[];
+  ownedProfileEffectIds: string[];
+  ownedProfileEffectRecords: UserProfileEffect[];
+  coins: number;
+  shards: number;
+  equippedDecorationId: string | null;
+  equippedProfileEffectId: string | null;
+  lastCoinClaimAt: string | null;
+  nextCoinClaimAt: string | null;
+  migration016Applied: boolean;
 }
 
 export interface Friendship {
@@ -276,6 +345,7 @@ export interface Message {
   attachment_mime: string | null;
   attachment_size: number | null;
   duration_seconds?: number | null;
+  waveform_peaks?: number[] | null;
   reply_to_id: string | null;
   pinned_at?: string | null;
   pinned_by?: string | null;

@@ -2,7 +2,11 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
+  ArrowLeft,
   AtSign,
+  Calendar,
+  Camera,
+  Check,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -10,10 +14,15 @@ import {
   Loader2,
   Lock,
   Mail,
+  Plus,
+  RefreshCw,
+  Trash2,
   User,
   XCircle,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
+import { checkBackendConnectivity, formatNetworkFetchError } from '../lib/apiConfig';
+import { isNativeAndroid, pickNativeImageAsFile } from '../lib/capacitorBridge';
 import {
   getStartupConfigDiagnostics,
   logSafeStartupConfigDiagnostics,
@@ -23,6 +32,8 @@ import { initializeSupabaseFromRuntime, isSupabaseConfigured } from '../lib/supa
 import {
   isValidEmail,
   sanitizeUsernameInput,
+  validateAttachmentFile,
+  validateDateOfBirth,
   validatePasswordStrength,
   validateUsername,
 } from '../lib/validation';
@@ -42,6 +53,8 @@ interface AuthGateProps {
   onAuthConfirmed: (profile?: Profile) => void;
 }
 
+type SignupStep = 1 | 2 | 3 | 4 | 5 | 6;
+
 type UsernameCheckState =
   | { status: 'idle'; checkedFor: string; message: string | null; suggestions: string[] }
   | { status: 'checking'; checkedFor: string; message: string | null; suggestions: string[] }
@@ -51,13 +64,13 @@ type UsernameCheckState =
   | { status: 'error'; checkedFor: string; message: string; suggestions: string[] };
 
 const CELEBRATION_PARTICLES = [
-  { left: '34%', top: '42%', px: '-28px', delay: '0s' },
-  { left: '66%', top: '40%', px: '26px', delay: '0.15s' },
-  { left: '42%', top: '34%', px: '-16px', delay: '0.3s' },
-  { left: '58%', top: '36%', px: '18px', delay: '0.45s' },
-  { left: '50%', top: '30%', px: '4px', delay: '0.2s' },
-  { left: '38%', top: '56%', px: '-22px', delay: '0.55s' },
-  { left: '62%', top: '54%', px: '22px', delay: '0.4s' },
+  { left: '30%', top: '42%', px: '-30px', delay: '0s', color: 'bg-emerald-400/80' },
+  { left: '70%', top: '40%', px: '28px', delay: '0.15s', color: 'bg-white/80' },
+  { left: '42%', top: '32%', px: '-16px', delay: '0.3s', color: 'bg-emerald-300/80' },
+  { left: '58%', top: '34%', px: '18px', delay: '0.45s', color: 'bg-white/75' },
+  { left: '50%', top: '28%', px: '4px', delay: '0.2s', color: 'bg-emerald-400/85' },
+  { left: '36%', top: '56%', px: '-22px', delay: '0.55s', color: 'bg-white/70' },
+  { left: '64%', top: '54%', px: '22px', delay: '0.4s', color: 'bg-emerald-400/80' },
 ];
 
 const GoogleIcon: React.FC = () => (
@@ -81,6 +94,27 @@ const GoogleIcon: React.FC = () => (
   </svg>
 );
 
+function formatReadableDob(iso: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (Number.isNaN(dt.getTime())) return null;
+  return dt.toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+function getTodayIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export const AuthGate: React.FC<AuthGateProps> = ({
   reducedMotion,
   initialSuccessKind = null,
@@ -88,9 +122,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   onAuthConfirmed,
 }) => {
   const [mode, setMode] = useState<'login' | 'signup' | 'forgot'>('login');
+  const [signupStep, setSignupStep] = useState<SignupStep>(1);
+  const [stepDirection, setStepDirection] = useState<1 | -1>(1);
 
-  // Shared & Login fields
+  // Ordered 6-step Create Account & Login fields
+  const [email, setEmail] = useState('');
   const [name, setName] = useState('');
+  const [dateOfBirth, setDateOfBirth] = useState('');
   const [username, setUsername] = useState('');
   const [usernameInputNotice, setUsernameInputNotice] = useState<string | null>(null);
   const [usernameCheck, setUsernameCheck] = useState<UsernameCheckState>({
@@ -99,13 +137,18 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     message: null,
     suggestions: [],
   });
-  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [avatarFile, setAvatarFile] = useState<File | null>(null);
+  const [avatarPreviewUrl, setAvatarPreviewUrl] = useState<string | null>(null);
+  const [pickingAvatar, setPickingAvatar] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [retryingBackend, setRetryingBackend] = useState(false);
+  const [connectivityError, setConnectivityError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [successKind, setSuccessKind] = useState<'login' | 'signup' | null>(initialSuccessKind);
@@ -116,23 +159,21 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const submitLockRef = useRef(false);
   const usernameAbortRef = useRef<AbortController | null>(null);
   const usernameSeqRef = useRef(0);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const todayIso = getTodayIsoDate();
 
   useEffect(() => {
     logSafeStartupConfigDiagnostics();
     setConfigDiag(getStartupConfigDiagnostics());
 
-    if (isSupabaseConfigured) {
-      return;
-    }
     let active = true;
-    const hydrate = () => {
-      void initializeSupabaseFromRuntime(true).then(() => {
-        if (active) {
-          setConfigDiag(getStartupConfigDiagnostics());
-        }
-      });
+    const hydrate = async () => {
+      await initializeSupabaseFromRuntime(true);
+      if (active) {
+        setConfigDiag(getStartupConfigDiagnostics());
+      }
     };
-    hydrate();
+    void hydrate();
     window.addEventListener('online', hydrate);
     return () => {
       active = false;
@@ -140,19 +181,53 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    return () => {
+      if (avatarPreviewUrl && avatarPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(avatarPreviewUrl);
+      }
+    };
+  }, [avatarPreviewUrl]);
+
   const supabaseReady = configDiag.supabaseConfigured || isSupabaseConfigured;
   const firebaseReady = configDiag.firebaseConfigured && isFirebaseConfigured;
   const backendReady = firebaseReady && supabaseReady;
   const missingCoreVars = configDiag.missingPublicEnvVars;
   const missingNativeVars = configDiag.missingNativeEnvVars;
 
-  const verifyUsernameLive = useCallback(async (candidate: string) => {
+  const handleRetryConnection = async () => {
+    if (retryingBackend) return;
+    setRetryingBackend(true);
+    setConnectivityError(null);
+    setError(null);
+    try {
+      await initializeSupabaseFromRuntime(true);
+      const nextDiag = getStartupConfigDiagnostics();
+      setConfigDiag(nextDiag);
+      const health = await checkBackendConnectivity();
+      if (!health.ok) {
+        setConnectivityError(health.error || 'Backend unreachable. Please retry.');
+      } else {
+        setConnectivityError(null);
+        setInfoMsg('Connection restored.');
+        if (mode === 'signup' && signupStep === 4 && username) {
+          void verifyUsernameLive(username);
+        }
+      }
+    } catch (err) {
+      setConnectivityError(formatNetworkFetchError(err, 'FLICK CHAT backend'));
+    } finally {
+      setRetryingBackend(false);
+    }
+  };
+
+  const verifyUsernameLive = useCallback(async (candidate: string): Promise<boolean> => {
     usernameAbortRef.current?.abort();
     const seq = ++usernameSeqRef.current;
 
     if (!candidate) {
       setUsernameCheck({ status: 'idle', checkedFor: '', message: null, suggestions: [] });
-      return;
+      return false;
     }
 
     const localErr = validateUsername(candidate);
@@ -163,7 +238,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         message: localErr,
         suggestions: [],
       });
-      return;
+      return false;
     }
 
     const controller = new AbortController();
@@ -177,7 +252,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
     try {
       const result = await checkUsernameAvailability(candidate, controller.signal);
-      if (seq !== usernameSeqRef.current) return;
+      if (seq !== usernameSeqRef.current) return false;
 
       if (!result.valid) {
         setUsernameCheck({
@@ -186,37 +261,40 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           message: result.reason || 'Invalid username format.',
           suggestions: [],
         });
-        return;
+        return false;
       }
 
       if (result.available) {
         setUsernameCheck({
           status: 'available',
           checkedFor: candidate,
-          message: 'Username available',
+          message: 'Username is available',
           suggestions: [],
         });
-      } else {
-        setUsernameCheck({
-          status: 'taken',
-          checkedFor: candidate,
-          message: result.reason || 'This username is already taken.',
-          suggestions: result.suggestions.slice(0, 3),
-        });
+        return true;
       }
+
+      setUsernameCheck({
+        status: 'taken',
+        checkedFor: candidate,
+        message: result.reason || 'This username is already taken.',
+        suggestions: result.suggestions.slice(0, 5),
+      });
+      return false;
     } catch (err) {
-      if (controller.signal.aborted || seq !== usernameSeqRef.current) return;
+      if (controller.signal.aborted || seq !== usernameSeqRef.current) return false;
       setUsernameCheck({
         status: 'error',
         checkedFor: candidate,
-        message: err instanceof Error ? err.message : 'Unable to check username.',
+        message: formatNetworkFetchError(err, 'FLICK CHAT backend'),
         suggestions: [],
       });
+      return false;
     }
   }, []);
 
   useEffect(() => {
-    if (mode !== 'signup') return;
+    if (mode !== 'signup' || signupStep !== 4) return;
     if (!username) {
       usernameAbortRef.current?.abort();
       setUsernameCheck({ status: 'idle', checkedFor: '', message: null, suggestions: [] });
@@ -237,7 +315,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       void verifyUsernameLive(username);
     }, 280);
     return () => window.clearTimeout(timer);
-  }, [mode, username, verifyUsernameLive]);
+  }, [mode, signupStep, username, verifyUsernameLive]);
 
   useEffect(() => {
     return () => {
@@ -265,26 +343,135 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     void verifyUsernameLive(suggestion);
   };
 
-  const nameValid = name.trim().length >= 2 && name.trim().length <= 32;
+  const applyAvatarFile = (file: File) => {
+    const check = validateAttachmentFile(file, 'avatar');
+    if (!check.ok) {
+      setError(check.error);
+      return;
+    }
+    setError(null);
+    setAvatarFile(file);
+    if (avatarPreviewUrl && avatarPreviewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(avatarPreviewUrl);
+    }
+    setAvatarPreviewUrl(URL.createObjectURL(file));
+  };
+
+  const handleAvatarUploadTap = async () => {
+    if (pickingAvatar || submitting) return;
+    setError(null);
+    if (isNativeAndroid()) {
+      setPickingAvatar(true);
+      try {
+        const picked = await pickNativeImageAsFile();
+        if (picked) {
+          applyAvatarFile(picked);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to pick image.');
+      } finally {
+        setPickingAvatar(false);
+      }
+      return;
+    }
+    avatarInputRef.current?.click();
+  };
+
+  const handleClearAvatar = () => {
+    if (avatarPreviewUrl && avatarPreviewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(avatarPreviewUrl);
+    }
+    setAvatarFile(null);
+    setAvatarPreviewUrl(null);
+    if (avatarInputRef.current) {
+      avatarInputRef.current.value = '';
+    }
+  };
+
   const emailValid = isValidEmail(email);
+  const nameValid = name.trim().length >= 2 && name.trim().length <= 32;
+  const dobErr = dateOfBirth ? validateDateOfBirth(dateOfBirth) : 'Please select your date of birth.';
+  const dobValid = dobErr === null;
+  const usernameLocalErr = validateUsername(username);
+  const usernameVerifiedAvailable =
+    Boolean(username) &&
+    usernameLocalErr === null &&
+    usernameCheck.status === 'available' &&
+    usernameCheck.checkedFor === username;
   const passwordErr = password ? validatePasswordStrength(password) : null;
   const passwordValid = password.length >= 8 && passwordErr === null;
   const passwordsMatch = confirmPassword.length > 0 && password === confirmPassword;
-  const usernameVerifiedAvailable =
-    Boolean(username) &&
-    validateUsername(username) === null &&
-    usernameCheck.status === 'available' &&
-    usernameCheck.checkedFor === username;
 
-  const canSubmitSignup =
-    backendReady &&
-    nameValid &&
-    usernameVerifiedAvailable &&
-    emailValid &&
-    passwordValid &&
-    passwordsMatch &&
-    !submitting &&
-    !googleLoading;
+  const goToStep = (next: SignupStep) => {
+    setError(null);
+    setStepDirection(next >= signupStep ? 1 : -1);
+    setSignupStep(next);
+  };
+
+  const handleStepContinue = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    if (signupStep === 1) {
+      if (!emailValid) {
+        setError('Please enter a valid Gmail or email address.');
+        return;
+      }
+      goToStep(2);
+      return;
+    }
+
+    if (signupStep === 2) {
+      if (!nameValid) {
+        setError('Please enter your name (2-32 characters).');
+        return;
+      }
+      goToStep(3);
+      return;
+    }
+
+    if (signupStep === 3) {
+      const checkDob = validateDateOfBirth(dateOfBirth);
+      if (checkDob) {
+        setError(checkDob);
+        return;
+      }
+      goToStep(4);
+      return;
+    }
+
+    if (signupStep === 4) {
+      if (usernameLocalErr) {
+        setError(usernameLocalErr);
+        return;
+      }
+      if (usernameCheck.status === 'checking') {
+        return;
+      }
+      if (!usernameVerifiedAvailable) {
+        const ok = await verifyUsernameLive(username);
+        if (!ok) {
+          setError('Choose an available username before continuing.');
+          return;
+        }
+      }
+      goToStep(5);
+      return;
+    }
+
+    if (signupStep === 5) {
+      const pwCheck = validatePasswordStrength(password);
+      if (pwCheck) {
+        setError(pwCheck);
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        return;
+      }
+      goToStep(6);
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -293,7 +480,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setInfoMsg(null);
 
     if (!backendReady) {
-      setError('Service configuration incomplete. Verify Firebase and Supabase environment keys.');
+      setError('Service configuration incomplete. Check your Firebase and Supabase environment variables.');
       return;
     }
     if (!isValidEmail(email)) {
@@ -314,46 +501,59 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       setSuccessKind('login');
     } catch (err) {
       onPendingAuthSuccess(false);
-      setError(err instanceof Error ? err.message : 'Unable to log in. Check your credentials.');
+      setError(
+        formatNetworkFetchError(
+          err instanceof Error ? err.message : 'Unable to log in. Check your credentials.',
+          'FLICK CHAT backend'
+        )
+      );
     } finally {
       submitLockRef.current = false;
       setSubmitting(false);
     }
   };
 
-  const handleSignup = async (e: React.FormEvent) => {
+  const handleFinalSignupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitLockRef.current || submitting || googleLoading) return;
     setError(null);
     setInfoMsg(null);
 
     if (!backendReady) {
-      setError('Service configuration incomplete. Verify Firebase and Supabase environment keys.');
-      return;
-    }
-    if (!nameValid) {
-      setError('Enter your name (2-32 characters).');
-      return;
-    }
-    const uErr = validateUsername(username);
-    if (uErr) {
-      setError(uErr);
-      return;
-    }
-    if (!usernameVerifiedAvailable) {
-      setError('Choose an available username before creating your account.');
+      setError('Service configuration incomplete. Check your Firebase and Supabase environment variables.');
       return;
     }
     if (!emailValid) {
-      setError('Enter a valid email address.');
+      goToStep(1);
+      setError('Enter a valid Gmail or email address.');
       return;
     }
-    if (passwordErr) {
-      setError(passwordErr);
+    if (!nameValid) {
+      goToStep(2);
+      setError('Enter your name (2-32 characters).');
       return;
     }
-    if (!passwordsMatch) {
-      setError('Passwords do not match.');
+    const finalDobErr = validateDateOfBirth(dateOfBirth);
+    if (finalDobErr) {
+      goToStep(3);
+      setError(finalDobErr);
+      return;
+    }
+    const finalUsernameErr = validateUsername(username);
+    if (finalUsernameErr) {
+      goToStep(4);
+      setError(finalUsernameErr);
+      return;
+    }
+    if (!usernameVerifiedAvailable) {
+      goToStep(4);
+      setError('Please verify an available username.');
+      return;
+    }
+    const finalPwErr = validatePasswordStrength(password);
+    if (finalPwErr || !passwordsMatch) {
+      goToStep(5);
+      setError(finalPwErr || 'Passwords do not match.');
       return;
     }
 
@@ -367,13 +567,19 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         confirmPassword,
         displayName: name,
         username,
+        dateOfBirth,
+        avatarFile,
       });
       setSyncedProfile(res.profile);
       setSuccessKind('signup');
     } catch (err) {
       onPendingAuthSuccess(false);
-      setError(err instanceof Error ? err.message : 'Account creation failed.');
-      void verifyUsernameLive(username);
+      setError(
+        formatNetworkFetchError(
+          err instanceof Error ? err.message : 'Account creation failed.',
+          'FLICK CHAT backend'
+        )
+      );
     } finally {
       submitLockRef.current = false;
       setSubmitting(false);
@@ -408,7 +614,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setError(null);
     setInfoMsg(null);
     if (!backendReady) {
-      setError('Service configuration incomplete. Verify Firebase and Supabase environment keys.');
+      setError('Service configuration incomplete. Check your Firebase and Supabase environment variables.');
       return;
     }
     submitLockRef.current = true;
@@ -427,23 +633,37 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       }
     } catch (err) {
       onPendingAuthSuccess(false);
-      setError(err instanceof Error ? err.message : 'Google sign-in failed or was cancelled.');
+      setError(
+        formatNetworkFetchError(
+          err instanceof Error ? err.message : 'Google sign-in failed or was cancelled.',
+          'Google Sign-In'
+        )
+      );
     } finally {
       submitLockRef.current = false;
       setGoogleLoading(false);
     }
   };
 
-  // Post-Authentication Success Screen
+  const primaryWhiteBtnClass =
+    'w-full min-h-[48px] rounded-2xl bg-white hover:bg-[#EAEAEA] text-black font-display font-bold tracking-wider text-sm flex items-center justify-center gap-2 shadow-[0_8px_28px_rgba(255,255,255,0.14)] hover:shadow-[0_10px_34px_rgba(255,255,255,0.22)] transition-all duration-150 press-scale disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer';
+
+  const glassBtnClass =
+    'w-full min-h-[46px] px-4 rounded-2xl bg-white/[0.06] hover:bg-white/[0.11] border border-white/15 backdrop-blur-md text-xs font-semibold text-white flex items-center justify-center gap-2.5 transition-all duration-150 press-scale cursor-pointer disabled:opacity-50';
+
+  const inputClass =
+    'w-full min-h-[48px] rounded-2xl bg-[#111116] border border-white/10 text-sm text-white placeholder:text-[#6B6B76] transition-colors duration-150 focus:outline-none focus:border-white/45 focus:ring-1 focus:ring-[#DC2626]/40';
+
+  // Post-Authentication Cinematic Success Screen (strictly after verified backend confirmation)
   if (successKind) {
     return (
-      <div className="min-h-screen bg-[#060607] text-white flex items-center justify-center p-6 relative overflow-hidden">
+      <div className="min-h-screen bg-[#050507] text-white flex items-center justify-center p-6 relative overflow-hidden">
         <div
           aria-hidden="true"
-          className="absolute w-96 h-96 rounded-full pointer-events-none"
+          className="absolute w-[26rem] h-[26rem] rounded-full pointer-events-none"
           style={{
             background:
-              'radial-gradient(circle, rgba(220,38,38,0.16) 0%, rgba(255,255,255,0.03) 48%, transparent 72%)',
+              'radial-gradient(circle, rgba(16,185,129,0.22) 0%, rgba(255,255,255,0.04) 48%, transparent 72%)',
           }}
         />
 
@@ -452,7 +672,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             <span
               key={i}
               aria-hidden="true"
-              className="absolute w-1 h-1 rounded-full bg-white/75 fc-particle pointer-events-none"
+              className={`absolute w-1.5 h-1.5 rounded-full fc-particle pointer-events-none ${p.color}`}
               style={
                 {
                   left: p.left,
@@ -465,53 +685,72 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           ))}
 
         <motion.div
-          initial={reducedMotion ? false : { opacity: 0, scale: 0.94 }}
-          animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: reducedMotion ? 0 : 0.28, ease: [0.16, 1, 0.3, 1] }}
-          className="relative z-10 w-full max-w-sm rounded-2xl bg-[#111113] border border-[#26262B] p-8 text-center shadow-2xl"
+          initial={reducedMotion ? false : { opacity: 0, scale: 0.92, y: 12 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          transition={{ duration: reducedMotion ? 0 : 0.34, ease: [0.16, 1, 0.3, 1] }}
+          className="relative z-10 w-full max-w-sm rounded-3xl bg-[#0D0D11]/95 border border-emerald-500/30 p-8 text-center shadow-[0_24px_70px_rgba(0,0,0,0.85)] backdrop-blur-xl"
         >
-          <div className="w-20 h-20 mx-auto flex items-center justify-center">
+          <motion.div
+            initial={reducedMotion ? false : { scale: 0.65, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            transition={{ duration: reducedMotion ? 0 : 0.4, ease: [0.16, 1, 0.3, 1] }}
+            className="relative w-24 h-24 mx-auto flex items-center justify-center rounded-full bg-emerald-500/12 border border-emerald-400/35 shadow-[0_0_40px_rgba(16,185,129,0.28)]"
+          >
             <svg viewBox="0 0 80 80" className="w-20 h-20" aria-hidden="true">
               <circle
                 cx="40"
                 cy="40"
-                r="36"
+                r="34"
                 fill="none"
-                stroke="#DC2626"
-                strokeWidth="3"
+                stroke="#22C55E"
+                strokeWidth="3.2"
                 strokeLinecap="round"
                 className={reducedMotion ? '' : 'fc-check-circle'}
               />
               <path
                 d="M25 41L35.5 51.5L56 30"
                 fill="none"
-                stroke="#FFFFFF"
-                strokeWidth="4"
+                stroke="#ECFDF5"
+                strokeWidth="4.2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 className={reducedMotion ? '' : 'fc-check-tick'}
               />
             </svg>
-          </div>
+            <span
+              aria-hidden="true"
+              className="absolute -bottom-1 -right-1 text-lg leading-none select-none"
+            >
+              ✅
+            </span>
+          </motion.div>
 
-          <h1 className="mt-5 font-display text-xl font-bold text-white">
+          <h1 className="mt-6 font-display text-xl font-bold text-white leading-snug">
             {successKind === 'login'
               ? 'Welcome back to FLICK CHAT'
-              : 'Your account is ready!'}
+              : 'Your account has been successfully created!'}
           </h1>
 
-          <p className="mt-2 text-xs text-[#A1A1AA]">
-            {syncedProfile?.username
-              ? `Signed in as @${syncedProfile.username}`
-              : 'Your identity is verified and synced.'}
+          <p className="mt-2 text-sm text-[#D4D4D8]">
+            {successKind === 'login'
+              ? syncedProfile?.username
+                ? `Signed in as @${syncedProfile.username}`
+                : 'Your identity is verified and synced.'
+              : 'Welcome to FLICK CHAT.'}
           </p>
+
+          {successKind === 'signup' && syncedProfile?.username && (
+            <p className="mt-1.5 text-xs font-mono-tabular text-emerald-400">
+              @{syncedProfile.username}
+            </p>
+          )}
 
           <button
             type="button"
             onClick={() => onAuthConfirmed(syncedProfile)}
-            className="mt-6 w-full min-h-[48px] rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white font-display font-bold tracking-wider text-sm cursor-pointer press-scale"
+            className={`${primaryWhiteBtnClass} mt-7`}
           >
-            CONTINUE
+            <span>Continue to App</span>
           </button>
         </motion.div>
       </div>
@@ -519,13 +758,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   }
 
   return (
-    <div className="min-h-screen bg-[#060607] text-white flex flex-col items-center justify-center px-4 py-8 sm:px-6 lg:px-10 relative overflow-y-auto">
+    <div className="min-h-screen bg-[#050507] text-white flex flex-col items-center justify-center px-4 py-8 sm:px-6 lg:px-10 relative overflow-y-auto">
       <div
         aria-hidden="true"
-        className="pointer-events-none fixed inset-x-0 top-0 h-[360px] opacity-40"
+        className="pointer-events-none fixed inset-x-0 top-0 h-[360px] opacity-35"
         style={{
           background:
-            'radial-gradient(ellipse 60% 50% at 50% 0%, rgba(220,38,38,0.16), transparent 72%)',
+            'radial-gradient(ellipse 60% 50% at 50% 0%, rgba(220,38,38,0.14), transparent 72%)',
         }}
       />
 
@@ -535,32 +774,47 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         transition={{ duration: reducedMotion ? 0 : 0.24, ease: [0.16, 1, 0.3, 1] }}
         className="relative z-10 w-full max-w-[440px] space-y-5 my-auto"
       >
-        {/* Centered FLICK CHAT Emblem */}
+        {/* Unified Shark Emblem */}
         <div className="flex flex-col items-center">
           <BrandLogo size="lg" layout="stacked" />
         </div>
 
-        {(!backendReady || missingNativeVars.length > 0) && (
-          <div className="rounded-2xl border border-[#DC2626]/50 bg-[#111113] p-4 text-xs text-[#B3B3B3] flex items-start gap-3">
-            <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
-            <div className="leading-relaxed space-y-1">
-              <p>
-                Service configuration incomplete. Check your Firebase and Supabase environment variables.
-              </p>
-              {(missingCoreVars.length > 0 || missingNativeVars.length > 0) && (
-                <p className="text-[11px] font-mono-tabular text-[#EF4444]">
-                  Missing:{' '}
-                  {[...missingCoreVars, ...missingNativeVars].join(', ')}
+        {(!backendReady || missingNativeVars.length > 0 || connectivityError) && (
+          <div className="rounded-2xl border border-[#DC2626]/45 bg-[#101014] p-4 text-xs text-[#D4D4D8] space-y-3">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+              <div className="leading-relaxed space-y-1 flex-1 min-w-0">
+                <p>
+                  {connectivityError ||
+                    'Service configuration incomplete. Check your Firebase and Supabase environment variables.'}
                 </p>
-              )}
+                {(missingCoreVars.length > 0 || missingNativeVars.length > 0) && (
+                  <p className="text-[11px] font-mono-tabular text-[#EF4444] break-words">
+                    Missing: {[...missingCoreVars, ...missingNativeVars].join(', ')}
+                  </p>
+                )}
+              </div>
             </div>
+            <button
+              type="button"
+              disabled={retryingBackend}
+              onClick={() => void handleRetryConnection()}
+              className="w-full min-h-[38px] rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/15 text-xs font-semibold text-white flex items-center justify-center gap-2 cursor-pointer press-scale disabled:opacity-50"
+            >
+              {retryingBackend ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>{retryingBackend ? 'Checking connection...' : 'Retry Connection'}</span>
+            </button>
           </div>
         )}
 
-        <div className="rounded-2xl bg-[#111113] border border-[#242429] p-5 sm:p-7 shadow-[0_24px_64px_rgba(0,0,0,0.75)]">
-          {/* Mode Switcher Tabs (Login | Create Account) */}
+        <div className="rounded-3xl bg-[#0D0D11]/95 border border-white/10 p-5 sm:p-7 shadow-[0_28px_72px_rgba(0,0,0,0.82)] backdrop-blur-xl">
+          {/* High-contrast White/Glass Mode Switcher (Login | Create Account) */}
           {mode !== 'forgot' && (
-            <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#09090B] border border-[#222227] mb-5">
+            <div className="grid grid-cols-2 gap-1.5 p-1.5 rounded-2xl bg-[#070709] border border-white/10 mb-5">
               <button
                 type="button"
                 onClick={() => {
@@ -568,10 +822,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   setError(null);
                   setInfoMsg(null);
                 }}
-                className={`min-h-[40px] rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap ${
+                className={`min-h-[42px] rounded-xl text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap press-scale ${
                   mode === 'login'
-                    ? 'bg-[#1D1D22] text-white border border-[#2E2E36]'
-                    : 'text-[#8E8E98] hover:text-white border border-transparent'
+                    ? 'bg-white text-black shadow-[0_6px_20px_rgba(255,255,255,0.16)]'
+                    : 'text-[#A1A1AA] hover:text-white border border-transparent'
                 }`}
               >
                 Login
@@ -583,10 +837,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   setError(null);
                   setInfoMsg(null);
                 }}
-                className={`min-h-[40px] rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap ${
+                className={`min-h-[42px] rounded-xl text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap press-scale ${
                   mode === 'signup'
-                    ? 'bg-[#DC2626] text-white border border-[#EF4444]/40'
-                    : 'text-[#8E8E98] hover:text-white border border-transparent'
+                    ? 'bg-white text-black shadow-[0_6px_20px_rgba(255,255,255,0.16)]'
+                    : 'text-[#A1A1AA] hover:text-white border border-transparent'
                 }`}
               >
                 Create Account
@@ -601,14 +855,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 initial={reducedMotion ? false : { opacity: 0, x: -10 }}
                 animate={{ opacity: 1, x: 0 }}
                 exit={reducedMotion ? undefined : { opacity: 0, x: 10 }}
-                transition={{ duration: reducedMotion ? 0 : 0.16, ease: [0.16, 1, 0.3, 1] }}
+                transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
                 className="space-y-4"
               >
                 <div>
                   <h1 className="font-display text-xl font-bold text-white tracking-tight">
                     Welcome back
                   </h1>
-                  <p className="text-xs text-[#9E9EA8] mt-1">
+                  <p className="text-xs text-[#A1A1AA] mt-1">
                     Sign in to join your squads, friends, and chats.
                   </p>
                 </div>
@@ -616,17 +870,29 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 {error && (
                   <div
                     role="alert"
-                    className="rounded-xl border border-[#EF4444]/45 bg-[#EF4444]/10 px-3.5 py-2.5 text-xs text-white flex items-start gap-2"
+                    className="rounded-2xl border border-[#EF4444]/40 bg-[#EF4444]/10 px-3.5 py-3 text-xs text-white space-y-2"
                   >
-                    <XCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
-                    <span>{error}</span>
+                    <div className="flex items-start gap-2">
+                      <XCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                      <span>{error}</span>
+                    </div>
+                    {error.toLowerCase().includes('retry') && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRetryConnection()}
+                        className="min-h-[32px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Retry</span>
+                      </button>
+                    )}
                   </div>
                 )}
 
                 {infoMsg && (
                   <div
                     role="status"
-                    className="rounded-xl border border-white/20 bg-[#18181B] px-3.5 py-2.5 text-xs text-white"
+                    className="rounded-2xl border border-white/15 bg-white/[0.06] px-3.5 py-2.5 text-xs text-white"
                   >
                     {infoMsg}
                   </div>
@@ -634,7 +900,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
                 <form onSubmit={handleLogin} className="space-y-3.5">
                   <div>
-                    <label htmlFor="login-email" className="block text-xs font-medium text-[#C4C4CC] mb-1.5">
+                    <label htmlFor="login-email" className="block text-xs font-medium text-[#D4D4D8] mb-1.5">
                       Email
                     </label>
                     <div className="relative">
@@ -646,15 +912,15 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                         autoComplete="email"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        placeholder="you@domain.com"
-                        className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] transition-colors duration-150 focus:outline-none focus:border-[#DC2626]"
+                        placeholder="you@gmail.com"
+                        className={`${inputClass} pl-10 pr-3.5`}
                       />
                     </div>
                   </div>
 
                   <div>
                     <div className="flex items-center justify-between mb-1.5">
-                      <label htmlFor="login-password" className="block text-xs font-medium text-[#C4C4CC]">
+                      <label htmlFor="login-password" className="block text-xs font-medium text-[#D4D4D8]">
                         Password
                       </label>
                       <button
@@ -679,13 +945,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="••••••••"
-                        className="w-full min-h-[46px] pl-10 pr-11 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] transition-colors duration-150 focus:outline-none focus:border-[#DC2626]"
+                        className={`${inputClass} pl-10 pr-11`}
                       />
                       <button
                         type="button"
                         aria-label={showPassword ? 'Hide password' : 'Show password'}
                         onClick={() => setShowPassword((v) => !v)}
-                        className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center text-[#9E9EA8] hover:text-white cursor-pointer"
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center text-[#A1A1AA] hover:text-white cursor-pointer"
                       >
                         {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
@@ -695,7 +961,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   <button
                     type="submit"
                     disabled={submitting || googleLoading}
-                    className="w-full min-h-[48px] rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white press-scale font-display font-bold tracking-wider text-sm flex items-center justify-center gap-2 disabled:opacity-55 cursor-pointer"
+                    className={primaryWhiteBtnClass}
                   >
                     {submitting ? (
                       <>
@@ -709,8 +975,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 </form>
 
                 <div className="relative py-1">
-                  <div className="border-t border-[#242429]" />
-                  <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-[#111113] px-3 text-[11px] text-[#71717A]">
+                  <div className="border-t border-white/10" />
+                  <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-[#0D0D11] px-3 text-[11px] text-[#71717A]">
                     or
                   </span>
                 </div>
@@ -719,7 +985,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   type="button"
                   disabled={submitting || googleLoading}
                   onClick={() => void handleGoogleAuth()}
-                  className="w-full min-h-[46px] px-4 rounded-xl bg-[#18181C] hover:bg-[#202026] border border-[#2A2A32] text-xs font-semibold text-white flex items-center justify-center gap-2.5 press-scale cursor-pointer disabled:opacity-55"
+                  className={glassBtnClass}
                 >
                   {googleLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleIcon />}
                   <span>Continue with Google</span>
@@ -733,301 +999,635 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 initial={reducedMotion ? false : { opacity: 0, x: 10 }}
                 animate={{ opacity: 1, x: 0 }}
                 exit={reducedMotion ? undefined : { opacity: 0, x: -10 }}
-                transition={{ duration: reducedMotion ? 0 : 0.16, ease: [0.16, 1, 0.3, 1] }}
+                transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
                 className="space-y-4"
               >
-                <div>
-                  <h1 className="font-display text-xl font-bold text-white tracking-tight">
-                    Create Account
-                  </h1>
-                  <p className="text-xs text-[#9E9EA8] mt-1">
-                    Join FLICK CHAT and claim a unique username.
-                  </p>
+                {/* 6-Step Progress Bar & Navigation Header */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 min-h-[28px]">
+                    {signupStep > 1 ? (
+                      <button
+                        type="button"
+                        onClick={() => goToStep((signupStep - 1) as SignupStep)}
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-[#A1A1AA] hover:text-white transition-colors cursor-pointer min-h-[32px] pr-2"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        <span>Back</span>
+                      </button>
+                    ) : (
+                      <span className="text-[11px] uppercase tracking-widest text-[#EF4444] font-semibold">
+                        FLICK CHAT ID
+                      </span>
+                    )}
+                    <span className="text-[11px] font-mono-tabular text-[#A1A1AA]">
+                      Step {signupStep} of 6
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-6 gap-1.5" aria-label="Account setup progress">
+                    {([1, 2, 3, 4, 5, 6] as SignupStep[]).map((stepIdx) => (
+                      <span
+                        key={stepIdx}
+                        className={`h-1 rounded-full transition-all duration-200 ${
+                          stepIdx < signupStep
+                            ? 'bg-white'
+                            : stepIdx === signupStep
+                            ? 'bg-[#EF4444]'
+                            : 'bg-white/12'
+                        }`}
+                      />
+                    ))}
+                  </div>
                 </div>
 
                 {error && (
                   <div
                     role="alert"
-                    className="rounded-xl border border-[#EF4444]/45 bg-[#EF4444]/10 px-3.5 py-2.5 text-xs text-white flex items-start gap-2"
+                    className="rounded-2xl border border-[#EF4444]/40 bg-[#EF4444]/10 px-3.5 py-2.5 text-xs text-white flex items-start gap-2"
                   >
                     <XCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
-                    <span>{error}</span>
+                    <span className="flex-1">{error}</span>
                   </div>
                 )}
 
-                <form onSubmit={handleSignup} className="space-y-3.5">
-                  {/* 1. Name */}
-                  <div>
-                    <label htmlFor="signup-name" className="block text-xs font-medium text-[#C4C4CC] mb-1.5">
-                      Name
-                    </label>
-                    <div className="relative">
-                      <User className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        id="signup-name"
-                        type="text"
-                        required
-                        minLength={2}
-                        maxLength={32}
-                        autoComplete="name"
-                        value={name}
-                        onChange={(e) => {
-                          setName(e.target.value);
-                          setError(null);
-                        }}
-                        placeholder="Your name"
-                        className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] transition-colors duration-150 focus:outline-none focus:border-[#DC2626]"
-                      />
-                    </div>
-                  </div>
-
-                  {/* 2. Enter Username (immediately below Name) */}
-                  <div>
-                    <label
-                      htmlFor="signup-username"
-                      className="block text-xs font-medium text-[#C4C4CC] mb-1.5"
+                <AnimatePresence mode="wait">
+                  {signupStep === 1 && (
+                    <motion.form
+                      key="signup-step-1"
+                      onSubmit={handleStepContinue}
+                      initial={reducedMotion ? false : { opacity: 0, x: stepDirection * 18 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={reducedMotion ? undefined : { opacity: 0, x: -stepDirection * 18 }}
+                      transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+                      className="space-y-4"
                     >
-                      Enter Username
-                    </label>
-                    <div className="relative">
-                      <AtSign className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        id="signup-username"
-                        type="text"
-                        required
-                        maxLength={24}
-                        autoComplete="username"
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck={false}
-                        value={username}
-                        onKeyDown={(e) => {
-                          if (e.key === ' ') {
-                            e.preventDefault();
-                            setUsernameInputNotice('Spaces are not allowed in usernames.');
-                          }
-                        }}
-                        onChange={(e) => handleUsernameChange(e.target.value)}
-                        placeholder="awais_99882"
-                        className={`w-full min-h-[46px] pl-10 pr-10 rounded-xl bg-[#09090B] border text-sm font-mono-tabular text-white placeholder:text-[#63636B] transition-colors duration-150 focus:outline-none ${
-                          usernameCheck.status === 'available' && usernameCheck.checkedFor === username
-                            ? 'border-emerald-500/80 focus:border-emerald-400'
-                            : usernameCheck.status === 'taken' || usernameCheck.status === 'invalid'
-                            ? 'border-[#EF4444]/80 focus:border-[#EF4444]'
-                            : 'border-[#27272D] focus:border-[#DC2626]'
-                        }`}
-                      />
-                      <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none">
-                        {usernameCheck.status === 'checking' && (
-                          <Loader2 className="w-4 h-4 text-[#A1A1AA] animate-spin" />
-                        )}
-                        {usernameCheck.status === 'available' &&
-                          usernameCheck.checkedFor === username && (
-                            <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                          )}
-                        {(usernameCheck.status === 'taken' ||
-                          usernameCheck.status === 'invalid' ||
-                          usernameCheck.status === 'error') && (
-                          <XCircle className="w-4 h-4 text-[#EF4444]" />
+                      <div>
+                        <h1 className="font-display text-xl font-bold text-white tracking-tight">
+                          Create Account
+                        </h1>
+                        <p className="text-xs text-[#A1A1AA] mt-1">
+                          Start with your Gmail to join FLICK CHAT.
+                        </p>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="signup-email"
+                          className="block text-xs font-medium text-[#D4D4D8] mb-1.5"
+                        >
+                          Enter your Gmail
+                        </label>
+                        <div className="relative">
+                          <Mail className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            id="signup-email"
+                            type="email"
+                            required
+                            autoComplete="email"
+                            value={email}
+                            onChange={(e) => {
+                              setEmail(e.target.value);
+                              setError(null);
+                            }}
+                            placeholder="you@gmail.com"
+                            className={`${inputClass} pl-10 pr-3.5`}
+                          />
+                        </div>
+                      </div>
+
+                      <button type="submit" disabled={!emailValid} className={primaryWhiteBtnClass}>
+                        <span>Continue</span>
+                      </button>
+
+                      <div className="relative py-1">
+                        <div className="border-t border-white/10" />
+                        <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-[#0D0D11] px-3 text-[11px] text-[#71717A]">
+                          or
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={submitting || googleLoading}
+                        onClick={() => void handleGoogleAuth()}
+                        className={glassBtnClass}
+                      >
+                        {googleLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleIcon />}
+                        <span>Continue with Google</span>
+                      </button>
+                    </motion.form>
+                  )}
+
+                  {signupStep === 2 && (
+                    <motion.form
+                      key="signup-step-2"
+                      onSubmit={handleStepContinue}
+                      initial={reducedMotion ? false : { opacity: 0, x: stepDirection * 18 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={reducedMotion ? undefined : { opacity: 0, x: -stepDirection * 18 }}
+                      transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+                      className="space-y-4"
+                    >
+                      <div>
+                        <h1 className="font-display text-xl font-bold text-white tracking-tight">
+                          What&apos;s your name?
+                        </h1>
+                        <p className="text-xs text-[#A1A1AA] mt-1">
+                          This display name appears on your FLICK CHAT profile.
+                        </p>
+                      </div>
+
+                      <div>
+                        <label htmlFor="signup-name" className="sr-only">
+                          Enter your name
+                        </label>
+                        <div className="relative">
+                          <User className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            id="signup-name"
+                            type="text"
+                            required
+                            minLength={2}
+                            maxLength={32}
+                            autoComplete="name"
+                            value={name}
+                            onChange={(e) => {
+                              setName(e.target.value);
+                              setError(null);
+                            }}
+                            placeholder="Enter your name"
+                            className={`${inputClass} pl-10 pr-3.5`}
+                          />
+                        </div>
+                      </div>
+
+                      <button type="submit" disabled={!nameValid} className={primaryWhiteBtnClass}>
+                        <span>Continue</span>
+                      </button>
+                    </motion.form>
+                  )}
+
+                  {signupStep === 3 && (
+                    <motion.form
+                      key="signup-step-3"
+                      onSubmit={handleStepContinue}
+                      initial={reducedMotion ? false : { opacity: 0, x: stepDirection * 18 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={reducedMotion ? undefined : { opacity: 0, x: -stepDirection * 18 }}
+                      transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+                      className="space-y-4"
+                    >
+                      <div>
+                        <h1 className="font-display text-xl font-bold text-white tracking-tight">
+                          When were you born?
+                        </h1>
+                        <p className="text-xs text-[#A1A1AA] mt-1">
+                          Used only for account age verification and kept private.
+                        </p>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="signup-dob"
+                          className="block text-xs font-medium text-[#D4D4D8] mb-1.5"
+                        >
+                          Enter your date of birth
+                        </label>
+                        <div className="relative">
+                          <Calendar className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            id="signup-dob"
+                            type="date"
+                            required
+                            min="1900-01-01"
+                            max={todayIso}
+                            value={dateOfBirth}
+                            onChange={(e) => {
+                              setDateOfBirth(e.target.value);
+                              setError(null);
+                            }}
+                            style={{ colorScheme: 'dark' }}
+                            className={`${inputClass} pl-10 pr-3.5 font-mono-tabular`}
+                          />
+                        </div>
+                        {dateOfBirth && dobValid && formatReadableDob(dateOfBirth) && (
+                          <p className="mt-1.5 text-[11px] text-emerald-400">
+                            Selected: {formatReadableDob(dateOfBirth)}
+                          </p>
                         )}
                       </div>
-                    </div>
 
-                    {/* Live Availability Status + Helper */}
-                    <div className="mt-1.5 min-h-[18px] space-y-2">
-                      {usernameInputNotice && (
-                        <p className="text-[11px] text-[#EF4444]">{usernameInputNotice}</p>
-                      )}
+                      <button type="submit" disabled={!dobValid} className={primaryWhiteBtnClass}>
+                        <span>Continue</span>
+                      </button>
+                    </motion.form>
+                  )}
 
-                      {usernameCheck.status === 'idle' && !usernameInputNotice && (
-                        <p className="text-[11px] text-[#71717A]">
-                          English letters, numbers, and underscores only (no spaces).
+                  {signupStep === 4 && (
+                    <motion.form
+                      key="signup-step-4"
+                      onSubmit={handleStepContinue}
+                      initial={reducedMotion ? false : { opacity: 0, x: stepDirection * 18 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={reducedMotion ? undefined : { opacity: 0, x: -stepDirection * 18 }}
+                      transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+                      className="space-y-4"
+                    >
+                      <div>
+                        <h1 className="font-display text-xl font-bold text-white tracking-tight">
+                          Choose your username
+                        </h1>
+                        <p className="text-xs text-[#A1A1AA] mt-1">
+                          Pick a unique handle so friends can find you easily.
                         </p>
-                      )}
+                      </div>
 
-                      {usernameCheck.status === 'checking' && (
-                        <p className="text-[11px] text-[#A1A1AA] flex items-center gap-1.5">
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                          <span>Checking availability...</span>
-                        </p>
-                      )}
+                      <div>
+                        <label htmlFor="signup-username" className="sr-only">
+                          Enter your username
+                        </label>
+                        <div className="relative">
+                          <AtSign className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            id="signup-username"
+                            type="text"
+                            required
+                            maxLength={24}
+                            autoComplete="username"
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            value={username}
+                            onKeyDown={(e) => {
+                              if (e.key === ' ') {
+                                e.preventDefault();
+                                setUsernameInputNotice('Spaces are not allowed in usernames.');
+                              }
+                            }}
+                            onChange={(e) => handleUsernameChange(e.target.value)}
+                            placeholder="Enter your username"
+                            className={`w-full min-h-[48px] pl-10 pr-10 rounded-2xl bg-[#111116] border text-sm font-mono-tabular text-white placeholder:text-[#6B6B76] transition-colors duration-150 focus:outline-none ${
+                              usernameCheck.status === 'available' && usernameCheck.checkedFor === username
+                                ? 'border-emerald-500/80 focus:border-emerald-400'
+                                : usernameCheck.status === 'taken' || usernameCheck.status === 'invalid'
+                                ? 'border-[#EF4444]/80 focus:border-[#EF4444]'
+                                : 'border-white/10 focus:border-white/45'
+                            }`}
+                          />
+                          <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none">
+                            {usernameCheck.status === 'checking' && (
+                              <Loader2 className="w-4 h-4 text-[#A1A1AA] animate-spin" />
+                            )}
+                            {usernameCheck.status === 'available' &&
+                              usernameCheck.checkedFor === username && (
+                                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                              )}
+                            {(usernameCheck.status === 'taken' ||
+                              usernameCheck.status === 'invalid' ||
+                              usernameCheck.status === 'error') && (
+                              <XCircle className="w-4 h-4 text-[#EF4444]" />
+                            )}
+                          </div>
+                        </div>
 
-                      {usernameCheck.status === 'available' &&
-                        usernameCheck.checkedFor === username && (
-                          <p className="text-[11px] text-emerald-400 font-medium flex items-center gap-1.5">
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                            <span>{usernameCheck.message}</span>
-                          </p>
-                        )}
+                        <div className="mt-2 min-h-[20px] space-y-2.5">
+                          {usernameInputNotice && (
+                            <p className="text-[11px] text-[#EF4444]">{usernameInputNotice}</p>
+                          )}
 
-                      {(usernameCheck.status === 'invalid' || usernameCheck.status === 'error') &&
-                        usernameCheck.message && (
-                          <p className="text-[11px] text-[#EF4444] font-medium flex items-center gap-1.5">
-                            <XCircle className="w-3.5 h-3.5 shrink-0" />
-                            <span>{usernameCheck.message}</span>
-                          </p>
-                        )}
+                          {usernameCheck.status === 'idle' && !usernameInputNotice && (
+                            <p className="text-[11px] text-[#71717A]">
+                              Use 3-24 English letters, numbers, or underscores (no spaces).
+                            </p>
+                          )}
 
-                      {usernameCheck.status === 'taken' && (
-                        <div className="space-y-2 pt-0.5">
-                          <p className="text-[11px] text-[#EF4444] font-medium flex items-center gap-1.5">
-                            <XCircle className="w-3.5 h-3.5 shrink-0" />
-                            <span>{usernameCheck.message}</span>
-                          </p>
+                          {usernameCheck.status === 'checking' && (
+                            <p className="text-[11px] text-[#A1A1AA] flex items-center gap-1.5">
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              <span>Checking availability...</span>
+                            </p>
+                          )}
 
-                          {usernameCheck.suggestions.length > 0 && (
-                            <div className="space-y-1.5">
-                              <p className="text-[11px] text-[#9E9EA8]">Available suggestions:</p>
-                              <div
-                                className="flex flex-wrap gap-2"
-                                role="group"
-                                aria-label="Username suggestions"
+                          {usernameCheck.status === 'available' &&
+                            usernameCheck.checkedFor === username && (
+                              <p className="text-[11px] text-emerald-400 font-medium flex items-center gap-1.5">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>{usernameCheck.message}</span>
+                              </p>
+                            )}
+
+                          {usernameCheck.status === 'invalid' && usernameCheck.message && (
+                            <p className="text-[11px] text-[#EF4444] font-medium flex items-center gap-1.5">
+                              <XCircle className="w-3.5 h-3.5 shrink-0" />
+                              <span>{usernameCheck.message}</span>
+                            </p>
+                          )}
+
+                          {usernameCheck.status === 'error' && usernameCheck.message && (
+                            <div className="rounded-xl border border-[#EF4444]/35 bg-[#EF4444]/10 p-2.5 text-[11px] text-[#FCA5A5] space-y-2">
+                              <p>{usernameCheck.message}</p>
+                              <button
+                                type="button"
+                                onClick={() => void verifyUsernameLive(username)}
+                                className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold inline-flex items-center gap-1 cursor-pointer"
                               >
-                                {usernameCheck.suggestions.slice(0, 3).map((suggestion) => (
-                                  <button
-                                    key={suggestion}
-                                    type="button"
-                                    onClick={() => handleSelectSuggestion(suggestion)}
-                                    className="min-h-[34px] px-3 rounded-lg bg-[#18181D] hover:bg-[#222229] border border-[#2C2C35] hover:border-emerald-400/70 font-mono-tabular text-xs font-medium text-white transition-colors cursor-pointer press-scale whitespace-nowrap"
+                                <RefreshCw className="w-3 h-3" />
+                                <span>Retry Check</span>
+                              </button>
+                            </div>
+                          )}
+
+                          {usernameCheck.status === 'taken' && (
+                            <div className="rounded-2xl border border-white/10 bg-[#131319] p-3 space-y-2.5">
+                              <p className="text-[11px] text-[#EF4444] font-medium flex items-center gap-1.5">
+                                <XCircle className="w-3.5 h-3.5 shrink-0" />
+                                <span>{usernameCheck.message}</span>
+                              </p>
+
+                              {usernameCheck.suggestions.length > 0 && (
+                                <div className="space-y-1.5">
+                                  <p className="text-[11px] text-[#A1A1AA]">
+                                    Available suggestions (tap to use):
+                                  </p>
+                                  <div
+                                    className="flex flex-wrap gap-2"
+                                    role="group"
+                                    aria-label="Username suggestions"
                                   >
-                                    {suggestion}
-                                  </button>
-                                ))}
-                              </div>
+                                    {usernameCheck.suggestions.map((suggestion) => (
+                                      <button
+                                        key={suggestion}
+                                        type="button"
+                                        onClick={() => handleSelectSuggestion(suggestion)}
+                                        className="min-h-[34px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.14] border border-white/15 hover:border-emerald-400/70 font-mono-tabular text-xs font-medium text-white transition-all cursor-pointer press-scale whitespace-nowrap"
+                                      >
+                                        @{suggestion}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
-                      )}
-                    </div>
-                  </div>
+                      </div>
 
-                  {/* 3. Email */}
-                  <div>
-                    <label htmlFor="signup-email" className="block text-xs font-medium text-[#C4C4CC] mb-1.5">
-                      Email
-                    </label>
-                    <div className="relative">
-                      <Mail className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        id="signup-email"
-                        type="email"
-                        required
-                        autoComplete="email"
-                        value={email}
-                        onChange={(e) => {
-                          setEmail(e.target.value);
-                          setError(null);
-                        }}
-                        placeholder="you@domain.com"
-                        className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] transition-colors duration-150 focus:outline-none focus:border-[#DC2626]"
-                      />
-                    </div>
-                  </div>
-
-                  {/* 4. Password */}
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label htmlFor="signup-pw" className="block text-xs font-medium text-[#C4C4CC]">
-                        Password
-                      </label>
                       <button
-                        type="button"
-                        onClick={() => setShowPassword((v) => !v)}
-                        className="text-[11px] text-[#9E9EA8] hover:text-white cursor-pointer"
+                        type="submit"
+                        disabled={!usernameVerifiedAvailable || (usernameCheck as { status: string }).status === 'checking'}
+                        className={primaryWhiteBtnClass}
                       >
-                        {showPassword ? 'Hide' : 'Show'}
+                        {usernameCheck.status === 'checking' ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Checking...</span>
+                          </>
+                        ) : (
+                          <span>Continue</span>
+                        )}
                       </button>
-                    </div>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        id="signup-pw"
-                        type={showPassword ? 'text' : 'password'}
-                        required
-                        minLength={8}
-                        autoComplete="new-password"
-                        value={password}
-                        onChange={(e) => {
-                          setPassword(e.target.value);
-                          setError(null);
-                        }}
-                        placeholder="8+ chars with a letter and number"
-                        className="w-full min-h-[46px] pl-10 pr-11 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] transition-colors duration-150 focus:outline-none focus:border-[#DC2626]"
-                      />
+                    </motion.form>
+                  )}
+
+                  {signupStep === 5 && (
+                    <motion.form
+                      key="signup-step-5"
+                      onSubmit={handleStepContinue}
+                      initial={reducedMotion ? false : { opacity: 0, x: stepDirection * 18 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={reducedMotion ? undefined : { opacity: 0, x: -stepDirection * 18 }}
+                      transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+                      className="space-y-4"
+                    >
+                      <div>
+                        <h1 className="font-display text-xl font-bold text-white tracking-tight">
+                          Create your password
+                        </h1>
+                        <p className="text-xs text-[#A1A1AA] mt-1">
+                          Use at least 8 characters with letters and numbers.
+                        </p>
+                      </div>
+
+                      <div className="space-y-3">
+                        <div>
+                          <label htmlFor="signup-pw" className="sr-only">
+                            Enter your password
+                          </label>
+                          <div className="relative">
+                            <Lock className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <input
+                              id="signup-pw"
+                              type={showPassword ? 'text' : 'password'}
+                              required
+                              minLength={8}
+                              autoComplete="new-password"
+                              value={password}
+                              onChange={(e) => {
+                                setPassword(e.target.value);
+                                setError(null);
+                              }}
+                              placeholder="Enter your password"
+                              className={`${inputClass} pl-10 pr-11`}
+                            />
+                            <button
+                              type="button"
+                              aria-label={showPassword ? 'Hide password' : 'Show password'}
+                              onClick={() => setShowPassword((v) => !v)}
+                              className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center text-[#A1A1AA] hover:text-white cursor-pointer"
+                            >
+                              {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                            </button>
+                          </div>
+                          {passwordErr && (
+                            <p className="mt-1 text-[11px] text-[#EF4444]">{passwordErr}</p>
+                          )}
+                        </div>
+
+                        <div>
+                          <label htmlFor="signup-cpw" className="sr-only">
+                            Confirm password
+                          </label>
+                          <div className="relative">
+                            <Lock className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <input
+                              id="signup-cpw"
+                              type={showConfirmPassword ? 'text' : 'password'}
+                              required
+                              minLength={8}
+                              autoComplete="new-password"
+                              value={confirmPassword}
+                              onChange={(e) => {
+                                setConfirmPassword(e.target.value);
+                                setError(null);
+                              }}
+                              placeholder="Confirm password"
+                              className={`${inputClass} pl-10 pr-11`}
+                            />
+                            <button
+                              type="button"
+                              aria-label={
+                                showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'
+                              }
+                              onClick={() => setShowConfirmPassword((v) => !v)}
+                              className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center text-[#A1A1AA] hover:text-white cursor-pointer"
+                            >
+                              {showConfirmPassword ? (
+                                <EyeOff className="w-4 h-4" />
+                              ) : (
+                                <Eye className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
+                          {confirmPassword.length > 0 && !passwordsMatch && (
+                            <p className="mt-1 text-[11px] text-[#EF4444]">
+                              Passwords do not match.
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="rounded-2xl bg-[#111116] border border-white/10 p-3 space-y-1.5 text-[11px]">
+                          <div
+                            className={`flex items-center gap-2 ${
+                              password.length >= 8 ? 'text-emerald-400' : 'text-[#71717A]'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5 shrink-0" />
+                            <span>At least 8 characters</span>
+                          </div>
+                          <div
+                            className={`flex items-center gap-2 ${
+                              /[A-Za-z]/.test(password) && /[0-9]/.test(password)
+                                ? 'text-emerald-400'
+                                : 'text-[#71717A]'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5 shrink-0" />
+                            <span>Includes letters and numbers</span>
+                          </div>
+                          <div
+                            className={`flex items-center gap-2 ${
+                              passwordsMatch ? 'text-emerald-400' : 'text-[#71717A]'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5 shrink-0" />
+                            <span>Passwords match</span>
+                          </div>
+                        </div>
+                      </div>
+
                       <button
-                        type="button"
-                        aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        onClick={() => setShowPassword((v) => !v)}
-                        className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center text-[#9E9EA8] hover:text-white cursor-pointer"
+                        type="submit"
+                        disabled={!passwordValid || !passwordsMatch}
+                        className={primaryWhiteBtnClass}
                       >
-                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        <span>Continue</span>
                       </button>
-                    </div>
-                    {passwordErr && (
-                      <p className="mt-1 text-[11px] text-[#EF4444]">{passwordErr}</p>
-                    )}
-                  </div>
+                    </motion.form>
+                  )}
 
-                  {/* 5. Confirm Password */}
-                  <div>
-                    <label htmlFor="signup-cpw" className="block text-xs font-medium text-[#C4C4CC] mb-1.5">
-                      Confirm Password
-                    </label>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-[#71717A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  {signupStep === 6 && (
+                    <motion.form
+                      key="signup-step-6"
+                      onSubmit={handleFinalSignupSubmit}
+                      initial={reducedMotion ? false : { opacity: 0, x: stepDirection * 18 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={reducedMotion ? undefined : { opacity: 0, x: -stepDirection * 18 }}
+                      transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+                      className="space-y-5"
+                    >
+                      <div className="text-center">
+                        <h1 className="font-display text-xl font-bold text-white tracking-tight">
+                          Choose your avatar
+                        </h1>
+                        <p className="text-xs text-[#A1A1AA] mt-1">
+                          Upload a profile picture now or add one later in settings.
+                        </p>
+                      </div>
+
                       <input
-                        id="signup-cpw"
-                        type={showPassword ? 'text' : 'password'}
-                        required
-                        minLength={8}
-                        autoComplete="new-password"
-                        value={confirmPassword}
+                        ref={avatarInputRef}
+                        id="signup-avatar"
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,image/gif"
+                        className="sr-only"
                         onChange={(e) => {
-                          setConfirmPassword(e.target.value);
-                          setError(null);
+                          const file = e.target.files?.[0];
+                          if (file) {
+                            applyAvatarFile(file);
+                          }
                         }}
-                        placeholder="Repeat password"
-                        className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] transition-colors duration-150 focus:outline-none focus:border-[#DC2626]"
                       />
-                    </div>
-                    {confirmPassword.length > 0 && !passwordsMatch && (
-                      <p className="mt-1 text-[11px] text-[#EF4444]">Passwords do not match.</p>
-                    )}
-                  </div>
 
-                  {/* 6. Create Account button */}
-                  <button
-                    type="submit"
-                    disabled={!canSubmitSignup}
-                    className="w-full min-h-[48px] mt-1 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white press-scale font-display font-bold tracking-wider text-sm flex items-center justify-center gap-2 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-                  >
-                    {submitting ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>CREATING ACCOUNT...</span>
-                      </>
-                    ) : (
-                      <span>CREATE ACCOUNT</span>
-                    )}
-                  </button>
-                </form>
+                      <div className="flex flex-col items-center gap-3 py-2">
+                        <motion.button
+                          type="button"
+                          whileHover={reducedMotion ? undefined : { scale: 1.03 }}
+                          whileTap={reducedMotion ? undefined : { scale: 0.96 }}
+                          onClick={() => void handleAvatarUploadTap()}
+                          disabled={pickingAvatar || submitting}
+                          aria-label={avatarPreviewUrl ? 'Change avatar image' : 'Upload avatar image'}
+                          className="relative w-32 h-32 rounded-full bg-white text-black flex items-center justify-center shadow-[0_14px_40px_rgba(255,255,255,0.18)] ring-4 ring-white/15 hover:ring-white/30 transition-all cursor-pointer overflow-hidden group"
+                        >
+                          {pickingAvatar ? (
+                            <Loader2 className="w-8 h-8 text-black animate-spin" />
+                          ) : avatarPreviewUrl ? (
+                            <>
+                              <motion.img
+                                key={avatarPreviewUrl}
+                                initial={reducedMotion ? false : { opacity: 0, scale: 0.9 }}
+                                animate={{ opacity: 1, scale: 1 }}
+                                transition={{ duration: reducedMotion ? 0 : 0.22 }}
+                                src={avatarPreviewUrl}
+                                alt="Selected avatar preview"
+                                className="w-full h-full object-cover"
+                              />
+                              <div className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                                <Camera className="w-6 h-6 text-white" />
+                              </div>
+                            </>
+                          ) : (
+                            <Plus className="w-10 h-10 text-black stroke-[2.5]" />
+                          )}
+                        </motion.button>
 
-                <div className="relative py-1">
-                  <div className="border-t border-[#242429]" />
-                  <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-[#111113] px-3 text-[11px] text-[#71717A]">
-                    or
-                  </span>
-                </div>
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => void handleAvatarUploadTap()}
+                            className="text-xs font-medium text-[#D4D4D8] hover:text-white cursor-pointer"
+                          >
+                            {avatarPreviewUrl ? 'Change photo' : 'Tap + to upload'}
+                          </button>
+                          {avatarPreviewUrl && (
+                            <button
+                              type="button"
+                              onClick={handleClearAvatar}
+                              className="text-xs font-medium text-[#EF4444] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Remove</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
 
-                <button
-                  type="button"
-                  disabled={submitting || googleLoading}
-                  onClick={() => void handleGoogleAuth()}
-                  className="w-full min-h-[46px] px-4 rounded-xl bg-[#18181C] hover:bg-[#202026] border border-[#2A2A32] text-xs font-semibold text-white flex items-center justify-center gap-2.5 press-scale cursor-pointer disabled:opacity-55"
-                >
-                  {googleLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleIcon />}
-                  <span>Continue with Google</span>
-                </button>
+                      <button
+                        type="submit"
+                        disabled={submitting || googleLoading || !backendReady}
+                        className={primaryWhiteBtnClass}
+                      >
+                        {submitting ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Creating Account...</span>
+                          </>
+                        ) : (
+                          <span>Create Account</span>
+                        )}
+                      </button>
+                    </motion.form>
+                  )}
+                </AnimatePresence>
               </motion.div>
             )}
 
@@ -1044,12 +1644,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   <KeyRound className="w-5 h-5 text-[#EF4444]" />
                   <h1 className="font-display text-lg font-bold text-white">Reset Password</h1>
                 </div>
-                <p className="text-xs text-[#9E9EA8]">
+                <p className="text-xs text-[#A1A1AA]">
                   Enter your account email and we will send a password recovery link.
                 </p>
 
                 {error && (
-                  <div className="rounded-xl border border-[#EF4444]/45 bg-[#EF4444]/10 px-3.5 py-2.5 text-xs text-white">
+                  <div className="rounded-2xl border border-[#EF4444]/40 bg-[#EF4444]/10 px-3.5 py-2.5 text-xs text-white">
                     {error}
                   </div>
                 )}
@@ -1061,12 +1661,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="Enter account email"
-                    className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#09090B] border border-[#27272D] text-sm text-white placeholder:text-[#63636B] focus:outline-none focus:border-[#DC2626]"
+                    className={`${inputClass} px-3.5`}
                   />
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="w-full min-h-[46px] rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white font-display font-bold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                    className={primaryWhiteBtnClass}
                   >
                     {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : 'SEND RESET LINK'}
                   </button>

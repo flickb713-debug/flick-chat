@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { isSafeMediaUrl } from '../lib/validation';
 import type { UserStatus } from '../types/flick';
+import {
+  AnimatedAvatarDecoration,
+  isSupportedDecorationId,
+} from './AnimatedAvatarDecoration';
 
 interface AvatarProps {
   src?: string | null;
@@ -10,6 +14,8 @@ interface AvatarProps {
   status?: UserStatus;
   showStatus?: boolean;
   ring?: boolean;
+  decorationId?: string | null;
+  animatedDecoration?: boolean;
   className?: string;
 }
 
@@ -29,7 +35,27 @@ const STATUS_COLOR: Record<UserStatus, string> = {
   offline: 'bg-[#525252]',
 };
 
-export const Avatar: React.FC<AvatarProps> = ({
+export const Avatar: React.FC<AvatarProps> = (props) => {
+  if (isSupportedDecorationId(props.decorationId)) {
+    return (
+      <AnimatedAvatarDecoration
+        avatarUrl={props.src}
+        decorationId={props.decorationId}
+        size={props.size}
+        animated={props.animatedDecoration ?? true}
+        name={props.name}
+        shape={props.shape}
+        status={props.status}
+        showStatus={props.showStatus}
+        ring={props.ring}
+        className={props.className}
+      />
+    );
+  }
+  return <BaseAvatar {...props} />;
+};
+
+const BaseAvatar: React.FC<AvatarProps> = ({
   src,
   name,
   size = 'md',

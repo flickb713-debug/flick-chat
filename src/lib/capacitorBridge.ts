@@ -1,4 +1,4 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { Keyboard } from '@capacitor/keyboard';
 import { SplashScreen } from '@capacitor/splash-screen';
@@ -6,8 +6,124 @@ import { StatusBar, Style } from '@capacitor/status-bar';
 import { Camera, CameraResultType, CameraSource } from '@capacitor/camera';
 import { PushNotifications } from '@capacitor/push-notifications';
 
+export interface NativeGoogleSignInResult {
+  idToken: string;
+  email?: string;
+  displayName?: string;
+  photoUrl?: string;
+}
+
+interface FlickGoogleAuthPluginInterface {
+  signIn(options?: { serverClientId?: string }): Promise<NativeGoogleSignInResult>;
+  signOut(): Promise<void>;
+}
+
+interface FlickDevicePluginInterface {
+  ensureCallPermissions(options: {
+    camera: boolean;
+    microphone: boolean;
+  }): Promise<{ camera: string; microphone: string }>;
+  configureVoiceAudio(options: {
+    active: boolean;
+    speaker?: boolean;
+  }): Promise<{ voiceModeActive: boolean; speakerphoneOn: boolean }>;
+}
+
+const FlickGoogleAuth = registerPlugin<FlickGoogleAuthPluginInterface>('FlickGoogleAuth');
+const FlickDevice = registerPlugin<FlickDevicePluginInterface>('FlickDevice');
+
 export function isNativeAndroid(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+}
+
+export async function ensureNativeCallPermissions(options: {
+  camera: boolean;
+  microphone: boolean;
+}): Promise<{ cameraGranted: boolean; microphoneGranted: boolean }> {
+  if (!isNativeAndroid()) {
+    return { cameraGranted: true, microphoneGranted: true };
+  }
+  try {
+    const result = await FlickDevice.ensureCallPermissions({
+      camera: options.camera,
+      microphone: options.microphone,
+    });
+    return {
+      cameraGranted: !options.camera || result.camera === 'granted',
+      microphoneGranted: !options.microphone || result.microphone === 'granted',
+    };
+  } catch {
+    // Allow browser WebView fallback if native bridge isn't registered (e.g. mocked tests)
+    return { cameraGranted: true, microphoneGranted: true };
+  }
+}
+
+export async function configureNativeVoiceAudio(active: boolean, speaker = true): Promise<void> {
+  if (!isNativeAndroid()) return;
+  try {
+    await FlickDevice.configureVoiceAudio({ active, speaker });
+  } catch {
+    // Ignore native audio routing errors on unsupported emulators
+  }
+}
+
+export async function nativeGoogleSignIn(
+  serverClientId?: string
+): Promise<NativeGoogleSignInResult> {
+  if (!isNativeAndroid()) {
+    throw new Error('Native Google Sign-In plugin is only available on Android.');
+  }
+  return FlickGoogleAuth.signIn(
+    serverClientId ? { serverClientId } : undefined
+  );
+}
+
+export async function nativeGoogleSignOut(): Promise<void> {
+  if (!isNativeAndroid()) return;
+  try {
+    await FlickGoogleAuth.signOut();
+  } catch {
+    // Ignore native credential clear errors
+  }
+}
+
+export async function subscribeDeepLinkAuthCallback(
+  onAuthCallbackUrl: (url: string) => void
+): Promise<() => void> {
+  if (!Capacitor.isNativePlatform()) {
+    return () => {};
+  }
+
+  let removed = false;
+  const handledUrls = new Set<string>();
+  const dispatchOnce = (rawUrl: string | undefined | null) => {
+    if (!rawUrl || removed) return;
+    if (!rawUrl.startsWith('flickchat://auth')) return;
+    if (handledUrls.has(rawUrl)) return;
+    handledUrls.add(rawUrl);
+    onAuthCallbackUrl(rawUrl);
+  };
+
+  try {
+    const launch = await CapApp.getLaunchUrl();
+    dispatchOnce(launch?.url);
+  } catch {
+    // Ignore launch URL lookup errors
+  }
+
+  try {
+    const listener = await CapApp.addListener('appUrlOpen', (event) => {
+      dispatchOnce(event.url);
+    });
+    return () => {
+      removed = true;
+      void listener.remove();
+    };
+  } catch {
+    return () => {
+      removed = true;
+    };
+  }
 }
 
 export async function initializeCapacitorRuntime(

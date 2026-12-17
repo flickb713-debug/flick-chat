@@ -7,6 +7,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(FlickDevicePlugin.class);
+        registerPlugin(FlickGoogleAuthPlugin.class);
+        registerPlugin(ScreenSharePlugin.class);
+        registerPlugin(VoiceRecorderPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

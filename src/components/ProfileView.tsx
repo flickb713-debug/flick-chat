@@ -7,6 +7,7 @@ import {
   Bell,
   BellRing,
   Camera,
+  ChevronRight,
   Coins,
   Gamepad2,
   Gem,
@@ -32,9 +33,21 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { AnimatedAvatarDecoration } from './AnimatedAvatarDecoration';
 import { Avatar } from './Avatar';
 import { BrandLogo } from './BrandLogo';
+import { ChangeAvatarDecorationSheet } from './ChangeAvatarDecorationSheet';
+import { ChangeProfileEffectSheet } from './ChangeProfileEffectSheet';
 import { NavBoxCard } from './NavBoxCard';
+import { ProfileEffectOverlay } from './ProfileEffectOverlay';
+import type { ShopSubView } from './ShopView';
+import {
+  DEFAULT_AVATAR_DECORATIONS,
+  DEFAULT_PROFILE_EFFECTS,
+  FLICK_AVATAR_PRESETS,
+  getDecorationMeta,
+  getProfileEffectMeta,
+} from '../data/shopCatalog';
 import {
   isNativeAndroid,
   pickNativeImageAsFile,
@@ -43,12 +56,16 @@ import {
 import { isSafeMediaUrl } from '../lib/validation';
 import { extractApiErrorMessage } from '../services/flickApi';
 import type {
+  AvatarDecoration,
   Friendship,
   GenderOption,
   MotionPreferences,
   NotificationPrefs,
   PrivacyVisibility,
   Profile,
+  ProfileEffect,
+  UserDecoration,
+  UserProfileEffect,
   UserStatus,
 } from '../types/flick';
 
@@ -78,11 +95,25 @@ interface ProfileViewProps {
   recommendedPlayers?: Profile[];
   blockedFriendships: Friendship[];
   motionPrefs: MotionPreferences;
+  shopCatalog?: AvatarDecoration[];
+  profileEffectsCatalog?: ProfileEffect[];
+  coins?: number;
+  ownedDecorationIds?: string[];
+  ownedDecorationRecords?: UserDecoration[];
+  equippedDecorationId?: string | null;
+  ownedProfileEffectIds?: string[];
+  ownedProfileEffectRecords?: UserProfileEffect[];
+  equippedProfileEffectId?: string | null;
+  initialSubView?: ProfileSubView;
   requestedSettingsSection?: { section: SettingsSectionId; nonce: number } | null;
+  requestedSubView?: { view: ProfileSubView; nonce: number } | null;
   onUpdateMotionPrefs: (next: MotionPreferences) => void;
+  onOpenShop?: (initialView?: ShopSubView, decorationId?: string | null) => void;
+  onSelectAvatarPreset?: (avatarUrl: string) => Promise<void>;
+  onEquipDecoration?: (decorationId: string | null) => Promise<void>;
+  onEquipProfileEffect?: (effectId: string | null) => Promise<void>;
   onSaveProfile: (updates: {
     display_name: string;
-    flick_id: string;
     bio: string;
     gender: GenderOption;
     status: UserStatus;
@@ -169,8 +200,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   recommendedPlayers = [],
   blockedFriendships,
   motionPrefs,
+  shopCatalog = DEFAULT_AVATAR_DECORATIONS,
+  profileEffectsCatalog = DEFAULT_PROFILE_EFFECTS,
+  coins,
+  ownedDecorationIds = [],
+  ownedDecorationRecords = [],
+  equippedDecorationId,
+  ownedProfileEffectIds = [],
+  ownedProfileEffectRecords = [],
+  equippedProfileEffectId,
+  initialSubView = 'overview',
   requestedSettingsSection,
+  requestedSubView,
   onUpdateMotionPrefs,
+  onOpenShop,
+  onSelectAvatarPreset,
+  onEquipDecoration,
+  onEquipProfileEffect,
   onSaveProfile,
   onUploadAvatar,
   onUploadBanner,
@@ -186,7 +232,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onStartDm,
   onOpenFriendProfile,
 }) => {
-  const [view, setView] = useState<ProfileSubView>('overview');
+  const [view, setView] = useState<ProfileSubView>(initialSubView);
   const [editReturnTo, setEditReturnTo] = useState<'overview' | 'settings'>('overview');
   const [settingsTab, setSettingsTab] = useState<SettingsSectionId | null>('account');
 
@@ -219,6 +265,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadingBanner, setUploadingBanner] = useState(false);
+  const [stagedBannerFile, setStagedBannerFile] = useState<File | null>(null);
+  const [stagedBannerPreviewUrl, setStagedBannerPreviewUrl] = useState<string | null>(null);
+  const [selectAvatarOpen, setSelectAvatarOpen] = useState(false);
+  const [changeDecorationSheetOpen, setChangeDecorationSheetOpen] = useState(false);
+  const [changeEffectSheetOpen, setChangeEffectSheetOpen] = useState(false);
+  const [editComingSoonRow, setEditComingSoonRow] = useState<
+    'Profile Effect' | 'Profile Frame' | 'Nameplate' | null
+  >(null);
+  const [draftAvatarUrl, setDraftAvatarUrl] = useState<string>(profile.avatar_url ?? '');
+  const [draftDecorationId, setDraftDecorationId] = useState<string | null>(
+    equippedDecorationId ?? profile.equipped_decoration_id ?? null
+  );
+  const [savingAvatarSelection, setSavingAvatarSelection] = useState(false);
   const [bannerLoadFailed, setBannerLoadFailed] = useState(false);
   const [defaultBannerFailed, setDefaultBannerFailed] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -272,6 +331,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   }, [requestedSettingsSection?.nonce]);
 
   useEffect(() => {
+    if (!requestedSubView) return;
+    setFriendError(null);
+    setFriendFeedback(null);
+    setError(null);
+    setFeedback(null);
+    setView(requestedSubView.view);
+  }, [requestedSubView?.nonce]);
+
+  useEffect(() => {
     if (!logoutConfirmOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !loggingOut) {
@@ -290,6 +358,30 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const reduced = motionPrefs.reducedMotion;
   const trimmedBio = (profile.bio ?? '').trim();
+  const effectiveCoins = coins ?? profile.coins ?? 1000;
+  const activeDecorationId =
+    equippedDecorationId !== undefined
+      ? equippedDecorationId
+      : profile.equipped_decoration_id ?? null;
+  const activeDecoration =
+    shopCatalog.find((d) => d.id === activeDecorationId) ??
+    getDecorationMeta(activeDecorationId);
+  const activeProfileEffectId =
+    equippedProfileEffectId !== undefined
+      ? equippedProfileEffectId
+      : profile.equipped_profile_effect_id ?? null;
+  const activeProfileEffect =
+    profileEffectsCatalog.find((e) => e.id === activeProfileEffectId) ??
+    getProfileEffectMeta(activeProfileEffectId);
+  const ownedCatalogItems = shopCatalog.filter((item) => ownedDecorationIds.includes(item.id));
+
+  useEffect(() => {
+    return () => {
+      if (stagedBannerPreviewUrl) {
+        URL.revokeObjectURL(stagedBannerPreviewUrl);
+      }
+    };
+  }, [stagedBannerPreviewUrl]);
 
   const acceptedFriends = friendships.filter((f) => f.status === 'accepted' && f.peer);
   const incomingRequests = friendships.filter(
@@ -330,7 +422,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       const others = found.filter((p) => p.id !== profile.id);
       setFriendSearchResults(others);
       if (others.length === 0) {
-        setFriendFeedback('No matching player found.');
+        setFriendFeedback('No player found with that username.');
       }
     } catch (err) {
       setFriendError(extractApiErrorMessage(err, 'Unable to search players.'));
@@ -418,7 +510,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         .filter(Boolean);
       await onSaveProfile({
         display_name: displayName.trim(),
-        flick_id: profile.flick_id,
         bio: bio.trim(),
         gender,
         status,
@@ -466,7 +557,90 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
-  const renderBannerBackground = () => {
+  const stageBannerFile = (file: File) => {
+    if (stagedBannerPreviewUrl) {
+      URL.revokeObjectURL(stagedBannerPreviewUrl);
+    }
+    setStagedBannerFile(file);
+    setStagedBannerPreviewUrl(URL.createObjectURL(file));
+    setBannerLoadFailed(false);
+    setError(null);
+    setFeedback('Banner ready for preview — click Save Banner to apply.');
+  };
+
+  const handleSaveStagedBanner = async () => {
+    if (!stagedBannerFile) return;
+    setUploadingBanner(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await onUploadBanner(stagedBannerFile);
+      if (stagedBannerPreviewUrl) {
+        URL.revokeObjectURL(stagedBannerPreviewUrl);
+      }
+      setStagedBannerFile(null);
+      setStagedBannerPreviewUrl(null);
+      setBannerLoadFailed(false);
+      setFeedback('Profile banner saved.');
+    } catch (err) {
+      setError(extractApiErrorMessage(err, 'Unable to upload banner.'));
+    } finally {
+      setUploadingBanner(false);
+    }
+  };
+
+  const openSelectAvatarModal = () => {
+    setDraftAvatarUrl(profile.avatar_url ?? '');
+    setDraftDecorationId(activeDecorationId ?? null);
+    setSelectAvatarOpen(true);
+  };
+
+  const handleSaveAvatarAndDecoration = async () => {
+    setSavingAvatarSelection(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const normalizedDraftUrl = draftAvatarUrl.trim();
+      if (normalizedDraftUrl && normalizedDraftUrl !== (profile.avatar_url ?? '')) {
+        if (onSelectAvatarPreset) {
+          await onSelectAvatarPreset(normalizedDraftUrl);
+        }
+      }
+      if ((draftDecorationId ?? null) !== (activeDecorationId ?? null)) {
+        if (onEquipDecoration) {
+          await onEquipDecoration(draftDecorationId ?? null);
+        }
+      }
+      setSelectAvatarOpen(false);
+      setFeedback('Avatar and decoration updated.');
+    } catch (err) {
+      setError(extractApiErrorMessage(err, 'Unable to save avatar selection.'));
+    } finally {
+      setSavingAvatarSelection(false);
+    }
+  };
+
+  const handleSaveDecorationFromSheet = async (decorationId: string | null) => {
+    if (!onEquipDecoration) return;
+    setError(null);
+    setFeedback(null);
+    await onEquipDecoration(decorationId);
+    setFeedback(
+      decorationId ? 'Avatar decoration updated.' : 'Avatar decoration removed.'
+    );
+  };
+
+  const renderBannerBackground = (allowStagedPreview = false) => {
+    if (allowStagedPreview && stagedBannerPreviewUrl) {
+      return (
+        <img
+          src={stagedBannerPreviewUrl}
+          alt="Staged profile banner preview"
+          className="w-full h-full object-cover object-center"
+        />
+      );
+    }
+
     if (!bannerLoadFailed && isSafeMediaUrl(profile.banner_url)) {
       return (
         <img
@@ -899,6 +1073,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             shape="circle"
             status={player.status}
             showStatus
+            decorationId={player.equipped_decoration_id}
           />
           <div className="min-w-0">
             <p className="text-sm font-semibold text-white truncate">{player.display_name}</p>
@@ -980,8 +1155,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               {/* Profile Header: Wide Banner + Overlapping Circular Avatar + Centered FLICK CHAT Logo + Name + Smaller Username */}
               <section
                 aria-label="Profile header"
-                className="rounded-3xl bg-[#111113] border border-[#242429] overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.65)]"
+                className="relative rounded-3xl bg-[#111113] border border-[#242429] overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.65)]"
               >
+                <ProfileEffectOverlay
+                  effectId={activeProfileEffectId}
+                  animated={!reduced}
+                  className="z-20"
+                />
                 <div className="relative w-full h-44 sm:h-56 lg:h-64 bg-[#0A0A0C] overflow-hidden">
                   {renderBannerBackground()}
                   <div className="absolute inset-0 bg-gradient-to-t from-[#111113] via-black/30 to-transparent" />
@@ -990,7 +1170,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     type="button"
                     onClick={() => openEditProfile('overview')}
                     aria-label="Edit banner and avatar"
-                    className="absolute top-3.5 right-3.5 min-h-[40px] px-3.5 rounded-xl bg-black/75 backdrop-blur-md border border-white/20 hover:border-white text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale"
+                    className="relative z-30 ml-auto m-3.5 min-h-[40px] px-3.5 rounded-xl bg-black/75 backdrop-blur-md border border-white/20 hover:border-white text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale float-right"
                   >
                     <Pencil className="w-3.5 h-3.5" />
                     <span>Edit</span>
@@ -1008,6 +1188,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         shape="circle"
                         status={profile.status}
                         showStatus
+                        decorationId={activeDecorationId}
                       />
                     </div>
                   </div>
@@ -1134,6 +1315,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                                     shape="circle"
                                     status={friend.status}
                                     showStatus
+                                    decorationId={friend.equipped_decoration_id}
                                   />
                                 </div>
                               );
@@ -1145,6 +1327,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                               : `${acceptedFriends[0].peer!.display_name} + ${acceptedFriends.length - 1} more`}
                           </span>
                         </div>
+                      ) : acceptedCount > 0 ? (
+                        <p className="text-xs text-[#B3B3B3]">
+                          Tap to view connected friends
+                        </p>
                       ) : (
                         <p className="text-xs text-[#71717A]">
                           No friends yet — tap to view or add friends
@@ -1164,6 +1350,112 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Dedicated Profile Avatar & Avatar Decoration Section */}
+              <section
+                aria-label="Your Avatar and Avatar Decoration"
+                className="rounded-3xl bg-[#111113] border border-[#242429] p-5 sm:p-6 space-y-5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1F1F25] pb-4">
+                  <div>
+                    <h2 className="font-display text-base sm:text-lg font-bold text-white">
+                      Your Avatar &amp; Avatar Decoration
+                    </h2>
+                    <p className="text-xs text-[#9E9EA8]">
+                      Customize how your avatar appears across chats, voice rooms, and friends lists.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onOpenShop?.('home', 'inferno_eternal_fire')}
+                      className="min-h-[40px] px-4 rounded-full bg-[#18181D] hover:bg-[#222229] border border-[#2D2D36] text-xs font-semibold text-white cursor-pointer press-scale"
+                    >
+                      Open Fire Aura Shop
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
+                  {/* Your Avatar */}
+                  <div className="md:col-span-4 rounded-2xl bg-[#0A0A0C] border border-[#22222A] p-4 flex items-center gap-4">
+                    <AnimatedAvatarDecoration
+                      avatarUrl={profile.avatar_url}
+                      decorationId={activeDecorationId}
+                      name={profile.display_name}
+                      size={74}
+                      animated={!reduced}
+                    />
+                    <div className="min-w-0">
+                      <p className="text-[11px] uppercase tracking-wider text-[#8E8E98]">
+                        Your Avatar
+                      </p>
+                      <p className="font-display text-sm font-bold text-white truncate">
+                        {profile.display_name}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => openEditProfile('overview')}
+                        className="mt-1.5 text-xs font-semibold text-[#EF4444] hover:text-white cursor-pointer"
+                      >
+                        Customize Profile →
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Avatar Decoration */}
+                  <div className="md:col-span-5 rounded-2xl bg-[#0A0A0C] border border-[#22222A] p-4 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <AnimatedAvatarDecoration
+                        avatarUrl={profile.avatar_url}
+                        decorationId={activeDecorationId ?? 'inferno_eternal_fire'}
+                        name={profile.display_name}
+                        size={60}
+                        animated={!reduced}
+                      />
+                      <div className="min-w-0">
+                        <p className="text-[11px] uppercase tracking-wider text-[#8E8E98]">
+                          Avatar Decoration
+                        </p>
+                        <p className="font-display text-sm font-bold text-white truncate">
+                          {activeDecoration ? activeDecoration.name : 'No Decoration Equipped'}
+                        </p>
+                        <p className="text-xs font-semibold mt-0.5 text-[#EF4444]">
+                          {activeDecoration ? 'Equipped' : 'Not Equipped'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setChangeDecorationSheetOpen(true)}
+                      className="min-h-[40px] px-4 rounded-full bg-[#18181D] hover:bg-[#DC2626] border border-[#2E2E36] hover:border-[#DC2626] text-xs font-bold text-white cursor-pointer press-scale transition-colors shrink-0"
+                    >
+                      Change decoration
+                    </button>
+                  </div>
+
+                  {/* Get More Decorations CTA */}
+                  <div className="md:col-span-3 rounded-2xl bg-gradient-to-br from-[#19070A] to-[#0B0B0E] border border-[#DC2626]/45 p-4 flex flex-col justify-between gap-3 h-full">
+                    <div className="space-y-1">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-[#EF4444]">
+                        FIRE AURA
+                      </p>
+                      <p className="text-xs text-[#C4C4CC]">
+                        Equip or unlock the animated Fire Aura ring in the Shop.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenShop?.('home', 'inferno_eternal_fire')}
+                      className="w-full min-h-[42px] px-4 rounded-full bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer press-scale shadow-[0_8px_22px_-8px_rgba(220,38,38,0.75)]"
+                    >
+                      <ShoppingBag className="w-4 h-4" />
+                      <span>Open Shop</span>
+                    </button>
+                  </div>
+                </div>
+              </section>
 
               {feedback && (
                 <div className="p-3.5 rounded-2xl bg-[#18181C] border border-white/20 text-xs text-white text-center">
@@ -1209,30 +1501,22 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
               <nav
                 aria-label="Profile floating navigation"
-                className="pointer-events-auto rounded-2xl bg-[#111113]/95 backdrop-blur-xl border border-[#292932] shadow-[0_16px_40px_rgba(0,0,0,0.8)] p-1.5"
+                className="pointer-events-auto rounded-full bg-[#101014]/95 backdrop-blur-xl border border-[#2A2A34] shadow-[0_16px_40px_rgba(0,0,0,0.85)] p-1.5"
               >
                 <div className="grid grid-cols-4 gap-1 items-center">
                   <button
                     type="button"
-                    onClick={() => setComingSoonFeature('Coins')}
-                    className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors duration-150 press-scale cursor-pointer ${
-                      comingSoonFeature === 'Coins'
-                        ? 'bg-[#DC2626]/15 border border-[#DC2626]/50 text-white'
-                        : 'text-[#B3B3B3] hover:text-white hover:bg-[#1A1A20]'
-                    }`}
+                    onClick={() => onOpenShop?.('home')}
+                    className="min-h-[48px] rounded-full flex flex-col items-center justify-center gap-0.5 px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 press-scale cursor-pointer text-white/90 hover:text-white hover:bg-[#1B1B22]"
                   >
                     <Coins className="w-[18px] h-[18px] text-amber-400" />
-                    <span>Coins</span>
+                    <span className="font-mono-tabular">{effectiveCoins} Coins</span>
                   </button>
 
                   <button
                     type="button"
-                    onClick={() => setComingSoonFeature('Shop')}
-                    className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors duration-150 press-scale cursor-pointer ${
-                      comingSoonFeature === 'Shop'
-                        ? 'bg-[#DC2626]/15 border border-[#DC2626]/50 text-white'
-                        : 'text-[#B3B3B3] hover:text-white hover:bg-[#1A1A20]'
-                    }`}
+                    onClick={() => onOpenShop?.('home')}
+                    className="min-h-[48px] rounded-full flex flex-col items-center justify-center gap-0.5 px-2 text-[11px] font-semibold whitespace-nowrap transition-all duration-150 press-scale cursor-pointer bg-[#DC2626] hover:bg-[#EF4444] text-white shadow-[0_6px_18px_-6px_rgba(220,38,38,0.85)]"
                   >
                     <ShoppingBag className="w-[18px] h-[18px] text-white" />
                     <span>Shop</span>
@@ -1241,10 +1525,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setComingSoonFeature('Shards')}
-                    className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors duration-150 press-scale cursor-pointer ${
+                    className={`min-h-[48px] rounded-full flex flex-col items-center justify-center gap-1 px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 press-scale cursor-pointer ${
                       comingSoonFeature === 'Shards'
-                        ? 'bg-[#DC2626]/15 border border-[#DC2626]/50 text-white'
-                        : 'text-[#B3B3B3] hover:text-white hover:bg-[#1A1A20]'
+                        ? 'bg-[#DC2626]/20 border border-[#DC2626]/60 text-white'
+                        : 'text-white/90 hover:text-white hover:bg-[#1B1B22]'
                     }`}
                   >
                     <Gem className="w-[18px] h-[18px] text-[#EF4444]" />
@@ -1260,7 +1544,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           : 'account'
                       )
                     }
-                    className="min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 px-1.5 text-[11px] font-medium text-[#B3B3B3] hover:text-white hover:bg-[#1A1A20] whitespace-nowrap transition-colors duration-150 press-scale cursor-pointer"
+                    className="min-h-[48px] rounded-full flex flex-col items-center justify-center gap-1 px-2 text-[11px] font-medium text-white/90 hover:text-white hover:bg-[#1B1B22] whitespace-nowrap transition-all duration-150 press-scale cursor-pointer"
                   >
                     <Settings className="w-[18px] h-[18px]" />
                     <span>Settings</span>
@@ -1346,6 +1630,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           shape="circle"
                           status={friend.status}
                           showStatus
+                          decorationId={friend.equipped_decoration_id}
                         />
                         <div className="min-w-0">
                           <p className="text-sm font-semibold text-white truncate">
@@ -1431,6 +1716,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           src={req.peer?.avatar_url}
                           name={req.peer?.display_name || 'Player'}
                           shape="circle"
+                          decorationId={req.peer?.equipped_decoration_id}
                         />
                         <div className="min-w-0">
                           <p className="text-sm font-semibold text-white truncate">
@@ -1487,6 +1773,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           src={req.peer?.avatar_url}
                           name={req.peer?.display_name || 'Player'}
                           shape="circle"
+                          decorationId={req.peer?.equipped_decoration_id}
                         />
                         <div className="min-w-0">
                           <p className="text-sm font-semibold text-white truncate">
@@ -1551,7 +1838,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   type="text"
                   value={friendSearchQuery}
                   onChange={(e) => setFriendSearchQuery(e.target.value)}
-                  placeholder="Search by name or username..."
+                  placeholder="Search by username..."
                   className="w-full min-h-[46px] pl-10 pr-3.5 rounded-2xl bg-[#111113] border border-[#242429] text-sm text-white placeholder:text-[#63636B] focus:outline-none focus:border-[#DC2626]"
                 />
               </div>
@@ -1637,52 +1924,120 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </div>
             )}
 
-            {/* Banner & Overlapping Circular Avatar Upload */}
-            <div className="rounded-3xl bg-[#111113] border border-[#242429] overflow-hidden pb-6">
-              <div className="relative h-36 sm:h-44 bg-[#0A0A0C] overflow-hidden">
-                {renderBannerBackground()}
-                <div className="absolute inset-0 bg-black/30" />
-
-                <label className="absolute top-3 right-3 min-h-[40px] px-3.5 rounded-xl bg-black/80 backdrop-blur-md border border-white/25 hover:border-white text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale">
-                  {uploadingBanner ? (
-                    <Loader2 className="w-4 h-4 text-white animate-spin" />
-                  ) : (
-                    <ImagePlus className="w-4 h-4 text-white" />
+            {/* Section 1: User Banner (Upload, Live Preview, Save Changes) */}
+            <section
+              aria-label="User Banner"
+              className="rounded-3xl bg-[#111113] border border-[#242429] overflow-hidden"
+            >
+              <div className="px-5 py-3.5 border-b border-[#1F1F25] flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-sm font-bold text-white">User Banner</h2>
+                  <p className="text-[11px] text-[#8E8E98]">
+                    Upload and preview your profile banner before saving.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="min-h-[38px] px-3.5 rounded-xl bg-[#18181D] hover:bg-[#222229] border border-[#2D2D36] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer press-scale">
+                    <ImagePlus className="w-3.5 h-3.5 text-[#EF4444]" />
+                    <span>Upload Banner</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      disabled={uploadingBanner}
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (f) stageBannerFile(f);
+                      }}
+                    />
+                  </label>
+                  {stagedBannerFile && (
+                    <button
+                      type="button"
+                      disabled={uploadingBanner}
+                      onClick={() => void handleSaveStagedBanner()}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer press-scale disabled:opacity-50"
+                    >
+                      {uploadingBanner ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5" />
+                      )}
+                      <span>Save Changes</span>
+                    </button>
                   )}
-                  <span>{uploadingBanner ? 'Uploading...' : 'Change Banner'}</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    disabled={uploadingBanner}
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      e.target.value = '';
-                      if (f) void handleBannerFile(f);
-                    }}
-                  />
-                </label>
+                </div>
               </div>
 
-              <div className="flex flex-col items-center -mt-[56px] sm:-mt-[64px] relative z-10 px-4">
-                <div className="relative inline-flex">
-                  <div className="rounded-full p-1 bg-[#111113]">
-                    <Avatar
-                      src={profile.avatar_url}
-                      name={displayName || profile.display_name}
-                      size="2xl"
-                      shape="circle"
-                    />
+              <div className="relative h-36 sm:h-44 bg-[#0A0A0C] overflow-hidden">
+                {renderBannerBackground(true)}
+                <div className="absolute inset-0 bg-black/25" />
+                {stagedBannerFile && (
+                  <span className="absolute bottom-3 left-3 px-2.5 py-1 rounded-lg bg-black/80 border border-[#DC2626]/60 text-[11px] font-semibold text-white">
+                    Previewing new banner
+                  </span>
+                )}
+              </div>
+            </section>
+
+            {/* Section 2: Logo / Avatar + Equipped Decoration + Select Profile Avatar */}
+            <section
+              aria-label="Logo and Avatar"
+              className="rounded-3xl bg-[#111113] border border-[#242429] p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-sm font-bold text-white">Logo / Avatar</h2>
+                  <p className="text-[11px] text-[#8E8E98]">
+                    Your current avatar and equipped decoration across FLICK CHAT.
+                  </p>
+                </div>
+                {activeDecoration && (
+                  <span className="text-xs font-semibold text-[#EF4444]">
+                    {activeDecoration.name}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-5 pt-1">
+                <div className="flex items-center gap-4">
+                  <AnimatedAvatarDecoration
+                    avatarUrl={profile.avatar_url}
+                    decorationId={activeDecorationId}
+                    name={displayName || profile.display_name}
+                    size={96}
+                    animated={!reduced}
+                  />
+                  <div className="space-y-1">
+                    <p className="font-display text-base font-bold text-white">
+                      {displayName || profile.display_name}
+                    </p>
+                    <p className="text-xs text-[#9E9EA8]">
+                      {activeDecoration
+                        ? `Equipped: ${activeDecoration.name}`
+                        : 'No avatar decoration equipped'}
+                    </p>
                   </div>
-                  <label
-                    aria-label="Change Avatar"
-                    className="absolute bottom-1 right-1 w-11 h-11 rounded-full bg-white hover:bg-[#E5E5E5] text-black border-[3px] border-[#111113] flex items-center justify-center cursor-pointer shadow-lg press-scale"
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+                  <button
+                    type="button"
+                    onClick={openSelectAvatarModal}
+                    className="flex-1 sm:flex-initial min-h-[42px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer press-scale"
                   >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Select Profile Avatar</span>
+                  </button>
+
+                  <label className="flex-1 sm:flex-initial min-h-[42px] px-4 rounded-xl bg-[#18181D] hover:bg-[#222229] border border-[#2D2D36] text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer press-scale">
                     {uploadingAvatar ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
-                      <Camera className="w-4 h-4" />
+                      <Camera className="w-3.5 h-3.5" />
                     )}
+                    <span>Edit Avatar</span>
                     <input
                       type="file"
                       accept="image/*"
@@ -1696,21 +2051,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     />
                   </label>
                 </div>
-
-                {isNativeAndroid() && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const file = await pickNativeImageAsFile();
-                      if (file) await handleAvatarFile(file);
-                    }}
-                    className="mt-3 text-xs font-medium text-white hover:underline cursor-pointer"
-                  >
-                    Pick Avatar from Android Camera / Gallery
-                  </button>
-                )}
               </div>
-            </div>
+
+              {isNativeAndroid() && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const file = await pickNativeImageAsFile();
+                    if (file) await handleAvatarFile(file);
+                  }}
+                  className="text-xs font-medium text-white hover:underline cursor-pointer"
+                >
+                  Pick Avatar from Android Camera / Gallery
+                </button>
+              )}
+            </section>
 
             {/* Edit Profile Form (strictly NO username field & NO FLICK-ID) */}
             <form
@@ -1808,6 +2163,142 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </button>
               </div>
             </form>
+
+            {/* Customization Section at the BOTTOM of Edit Profile (4 Full-Width Navigation Cards) */}
+            <section
+              aria-label="Profile Customization Settings"
+              className="space-y-4 pt-1 pb-4"
+            >
+              {/* 1. Avatar Decoration (opens redesigned Shop) */}
+              <div className="space-y-1.5">
+                <p className="text-xs font-semibold text-[#A1A1AA] px-1">
+                  Avatar Decoration
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onOpenShop?.('home', 'inferno_eternal_fire')}
+                  className="group w-full min-h-[64px] px-4 py-3 rounded-2xl bg-[#111114] hover:bg-[#17171C] border border-[#26262E] hover:border-[#DC2626]/60 flex items-center justify-between gap-3.5 transition-colors cursor-pointer press-scale text-left"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-[#0A0A0D] border border-[#24242C] flex items-center justify-center shrink-0 overflow-visible">
+                      {activeDecorationId ? (
+                        <AnimatedAvatarDecoration
+                          avatarUrl={profile.avatar_url}
+                          centerMode="transparent"
+                          decorationId={activeDecorationId}
+                          name={activeDecoration?.name ?? 'FIRE AURA'}
+                          size={30}
+                          animated={!reduced}
+                        />
+                      ) : (
+                        <Ban className="w-5 h-5 text-[#8E8E98]" />
+                      )}
+                    </div>
+                    <span className="text-sm font-semibold text-white truncate">
+                      {activeDecoration ? activeDecoration.name : 'None'}
+                    </span>
+                  </div>
+                  <ChevronRight className="w-5 h-5 text-[#8E8E98] group-hover:text-white transition-colors shrink-0" />
+                </button>
+              </div>
+
+              {/* 2. Profile Effect */}
+              <div className="space-y-1.5">
+                <p className="text-xs font-semibold text-[#A1A1AA] px-1">
+                  Profile Effect
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setChangeEffectSheetOpen(true)}
+                  className="group w-full min-h-[64px] px-4 py-3 rounded-2xl bg-[#111114] hover:bg-[#17171C] border border-[#26262E] hover:border-[#DC2626]/60 flex items-center justify-between gap-3.5 transition-colors cursor-pointer press-scale text-left"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="relative w-10 h-10 rounded-xl bg-[#0A0A0D] border border-[#24242C] flex items-center justify-center shrink-0 overflow-hidden">
+                      {activeProfileEffect ? (
+                        <>
+                          <ProfileEffectOverlay
+                            effectId={activeProfileEffect.id}
+                            variant="compact"
+                            animated={!reduced}
+                          />
+                          <Sparkles
+                            className="relative z-10 w-4 h-4"
+                            style={{ color: activeProfileEffect.accent_color || '#EF4444' }}
+                          />
+                        </>
+                      ) : (
+                        <Ban className="w-5 h-5 text-[#8E8E98]" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <span className="block text-sm font-semibold text-white truncate">
+                        {activeProfileEffect ? activeProfileEffect.name : 'None'}
+                      </span>
+                      <span className="block text-[11px] text-[#8E8E98]">
+                        {activeProfileEffect
+                          ? `${activeProfileEffect.rarity} · Tap to change`
+                          : 'Tap to equip or browse Shop'}
+                      </span>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-5 h-5 text-[#8E8E98] group-hover:text-white transition-colors shrink-0" />
+                </button>
+              </div>
+
+              {/* 3. Profile Frame */}
+              <div className="space-y-1.5">
+                <p className="text-xs font-semibold text-[#A1A1AA] px-1">
+                  Profile Frame
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setEditComingSoonRow('Profile Frame')}
+                  className="group w-full min-h-[64px] px-4 py-3 rounded-2xl bg-[#111114] hover:bg-[#16161B] border border-[#26262E] hover:border-[#34343F] flex items-center justify-between gap-3.5 transition-colors cursor-pointer press-scale text-left"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-[#0A0A0D] border border-[#24242C] flex items-center justify-center text-[#8E8E98] shrink-0">
+                      <Ban className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <span className="block text-sm font-semibold text-white">None</span>
+                      {editComingSoonRow === 'Profile Frame' && (
+                        <span className="block text-[11px] text-[#EF4444]">
+                          Profile Frame — Coming Soon
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <ChevronRight className="w-5 h-5 text-[#8E8E98] group-hover:text-white transition-colors shrink-0" />
+                </button>
+              </div>
+
+              {/* 4. Nameplate */}
+              <div className="space-y-1.5">
+                <p className="text-xs font-semibold text-[#A1A1AA] px-1">
+                  Nameplate
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setEditComingSoonRow('Nameplate')}
+                  className="group w-full min-h-[64px] px-4 py-3 rounded-2xl bg-[#111114] hover:bg-[#16161B] border border-[#26262E] hover:border-[#34343F] flex items-center justify-between gap-3.5 transition-colors cursor-pointer press-scale text-left"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-[#0A0A0D] border border-[#24242C] flex items-center justify-center text-[#8E8E98] shrink-0">
+                      <Ban className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <span className="block text-sm font-semibold text-white">None</span>
+                      {editComingSoonRow === 'Nameplate' && (
+                        <span className="block text-[11px] text-[#EF4444]">
+                          Nameplate — Coming Soon
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <ChevronRight className="w-5 h-5 text-[#8E8E98] group-hover:text-white transition-colors shrink-0" />
+                </button>
+              </div>
+            </section>
           </motion.div>
         )}
 
@@ -1978,6 +2469,218 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* ================================================================
+          SELECT PROFILE AVATAR MODAL (INSIDE EDIT PROFILE)
+          ================================================================ */}
+      {selectAvatarOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Select Profile Avatar"
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-3xl bg-[#0D0D11] border border-[#292932] p-5 sm:p-6 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between gap-3 border-b border-[#22222A] pb-3.5">
+              <div>
+                <h2 className="font-display text-lg font-bold text-white">
+                  Select Profile Avatar
+                </h2>
+                <p className="text-xs text-[#9E9EA8]">
+                  Preview avatars with your owned decorations before saving.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectAvatarOpen(false)}
+                aria-label="Close Select Profile Avatar"
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-[#16161B] border border-[#2D2D36] flex items-center justify-center text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Live Combined Preview */}
+            <div className="rounded-2xl bg-gradient-to-b from-[#160709] to-[#08080A] border border-[#DC2626]/35 p-6 flex flex-col items-center justify-center gap-3">
+              <AnimatedAvatarDecoration
+                avatarUrl={draftAvatarUrl || profile.avatar_url}
+                decorationId={draftDecorationId}
+                name={displayName || profile.display_name}
+                size={120}
+                animated={!reduced}
+              />
+              <p className="text-xs text-[#B3B3BD]">
+                {draftDecorationId
+                  ? `Previewing: ${
+                      getDecorationMeta(draftDecorationId)?.name ?? draftDecorationId
+                    }`
+                  : 'Previewing without decoration'}
+              </p>
+            </div>
+
+            {/* Available Avatars */}
+            <div className="space-y-2.5">
+              <p className="text-xs font-bold uppercase tracking-wider text-[#9E9EA8]">
+                Current &amp; Available Avatars
+              </p>
+              <div className="grid grid-cols-3 sm:grid-cols-4 gap-3">
+                {profile.avatar_url && (
+                  <button
+                    type="button"
+                    onClick={() => setDraftAvatarUrl(profile.avatar_url!)}
+                    className={`p-2.5 rounded-2xl border flex flex-col items-center gap-2 cursor-pointer transition-colors ${
+                      draftAvatarUrl === profile.avatar_url
+                        ? 'bg-[#DC2626]/15 border-[#DC2626]'
+                        : 'bg-[#121216] border-[#26262E] hover:border-white/35'
+                    }`}
+                  >
+                    <Avatar src={profile.avatar_url} name={profile.display_name} size="md" shape="circle" />
+                    <span className="text-[11px] font-semibold text-white truncate max-w-full">
+                      Current
+                    </span>
+                  </button>
+                )}
+
+                {FLICK_AVATAR_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => setDraftAvatarUrl(preset.url)}
+                    className={`p-2.5 rounded-2xl border flex flex-col items-center gap-2 cursor-pointer transition-colors ${
+                      draftAvatarUrl === preset.url
+                        ? 'bg-[#DC2626]/15 border-[#DC2626]'
+                        : 'bg-[#121216] border-[#26262E] hover:border-white/35'
+                    }`}
+                  >
+                    <Avatar src={preset.url} name={preset.label} size="md" shape="circle" />
+                    <span className="text-[11px] font-semibold text-white truncate max-w-full">
+                      {preset.label}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Owned Avatar Decorations */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold uppercase tracking-wider text-[#9E9EA8]">
+                  Owned Avatar Decorations ({ownedCatalogItems.length})
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectAvatarOpen(false);
+                    onOpenShop?.('all_decorations');
+                  }}
+                  className="text-xs font-semibold text-[#EF4444] hover:text-white cursor-pointer"
+                >
+                  Get More in Shop →
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setDraftDecorationId(null)}
+                  className={`p-3 rounded-2xl border flex flex-col items-center justify-center gap-2 cursor-pointer transition-colors ${
+                    draftDecorationId === null
+                      ? 'bg-[#DC2626]/15 border-[#DC2626]'
+                      : 'bg-[#121216] border-[#26262E] hover:border-white/35'
+                  }`}
+                >
+                  <Avatar
+                    src={draftAvatarUrl || profile.avatar_url}
+                    name={profile.display_name}
+                    size="md"
+                    shape="circle"
+                  />
+                  <span className="text-xs font-semibold text-white">None</span>
+                </button>
+
+                {ownedCatalogItems.map((dec) => (
+                  <button
+                    key={dec.id}
+                    type="button"
+                    onClick={() => setDraftDecorationId(dec.id)}
+                    className={`p-3 rounded-2xl border flex flex-col items-center gap-2 cursor-pointer transition-colors ${
+                      draftDecorationId === dec.id
+                        ? 'bg-[#DC2626]/15 border-[#DC2626]'
+                        : 'bg-[#121216] border-[#26262E] hover:border-white/35'
+                    }`}
+                  >
+                    <AnimatedAvatarDecoration
+                      avatarUrl={draftAvatarUrl || profile.avatar_url}
+                      decorationId={dec.id}
+                      name={profile.display_name}
+                      size={48}
+                      animated={!reduced}
+                    />
+                    <span className="text-[11px] font-semibold text-white text-center line-clamp-1">
+                      {dec.name}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-2 border-t border-[#22222A]">
+              <button
+                type="button"
+                onClick={() => setSelectAvatarOpen(false)}
+                className="min-h-[44px] px-4 rounded-xl bg-[#18181D] border border-[#2D2D36] text-xs font-semibold text-[#C4C4CC] hover:text-white cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingAvatarSelection}
+                onClick={() => void handleSaveAvatarAndDecoration()}
+                className="min-h-[44px] px-5 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-bold flex items-center gap-2 cursor-pointer press-scale disabled:opacity-50"
+              >
+                <Save className="w-4 h-4" />
+                <span>{savingAvatarSelection ? 'Saving...' : 'Select & Save'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================
+          CHANGE AVATAR DECORATION BOTTOM SHEET
+          ================================================================ */}
+      <ChangeAvatarDecorationSheet
+        open={changeDecorationSheetOpen}
+        profile={profile}
+        catalog={shopCatalog}
+        ownedDecorationIds={ownedDecorationIds}
+        ownedRecords={ownedDecorationRecords}
+        equippedDecorationId={activeDecorationId ?? null}
+        reducedMotion={reduced}
+        onClose={() => setChangeDecorationSheetOpen(false)}
+        onSave={handleSaveDecorationFromSheet}
+        onOpenShop={() => onOpenShop?.('all_decorations')}
+      />
+
+      {/* ================================================================
+          CHANGE PROFILE EFFECT BOTTOM SHEET
+          ================================================================ */}
+      <ChangeProfileEffectSheet
+        open={changeEffectSheetOpen}
+        profile={profile}
+        catalog={profileEffectsCatalog}
+        ownedEffectIds={ownedProfileEffectIds}
+        ownedRecords={ownedProfileEffectRecords}
+        equippedEffectId={activeProfileEffectId ?? null}
+        reducedMotion={reduced}
+        onClose={() => setChangeEffectSheetOpen(false)}
+        onSave={async (effectId) => {
+          if (onEquipProfileEffect) {
+            await onEquipProfileEffect(effectId);
+          }
+        }}
+        onOpenShop={() => onOpenShop?.('effects')}
+      />
     </div>
   );
 };

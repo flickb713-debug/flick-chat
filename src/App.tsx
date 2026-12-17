@@ -16,9 +16,18 @@ import {
   MediaLightboxModal,
 } from './components/Modals';
 import { NotificationsView } from './components/NotificationsView';
-import { ProfileView, type SettingsSectionId } from './components/ProfileView';
+import {
+  ProfileView,
+  type ProfileSubView,
+  type SettingsSectionId,
+} from './components/ProfileView';
+import { ShopView, type ShopSubView } from './components/ShopView';
+import { DEFAULT_AVATAR_DECORATIONS, DEFAULT_PROFILE_EFFECTS } from './data/shopCatalog';
 import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
-import { initializeCapacitorRuntime } from './lib/capacitorBridge';
+import {
+  initializeCapacitorRuntime,
+  subscribeDeepLinkAuthCallback,
+} from './lib/capacitorBridge';
 import { logSafeStartupConfigDiagnostics } from './lib/configDiagnostics';
 import { firebaseAuth } from './lib/firebase';
 import {
@@ -29,10 +38,13 @@ import {
   setSupabaseBridgeToken,
   supabase,
 } from './lib/supabase';
+import { CallOverlay } from './components/CallOverlay';
+import { callManager, type CallSession } from './lib/callManager';
 import { joinGroupVoiceRoom, type VoiceRoomSession } from './lib/voiceRoom';
 import * as api from './services/flickApi';
 import type {
   AppNotification,
+  AvatarDecoration,
   CommunityAnnouncement,
   Conversation,
   Friendship,
@@ -42,7 +54,10 @@ import type {
   Message,
   MotionPreferences,
   Profile,
+  ProfileEffect,
   TeamRecruitment,
+  UserDecoration,
+  UserProfileEffect,
   VoiceParticipant,
 } from './types/flick';
 
@@ -106,6 +121,7 @@ export default function App() {
   const [isMuted, setIsMuted] = useState(false);
   const [isDeafened, setIsDeafened] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [callSession, setCallSession] = useState<CallSession | null>(null);
 
   // Modals
   const [addFriendOpen, setAddFriendOpen] = useState(false);
@@ -120,8 +136,24 @@ export default function App() {
   const [lightboxMedia, setLightboxMedia] = useState<{ url: string; alt: string } | null>(null);
 
   const [globalNotice, setGlobalNotice] = useState<string | null>(null);
+  const [shopOpen, setShopOpen] = useState(false);
+  const [shopInitialView, setShopInitialView] = useState<ShopSubView>('home');
+  const [shopInitialDecorationId, setShopInitialDecorationId] = useState<string | null>(null);
+  const [shopCatalog, setShopCatalog] = useState<AvatarDecoration[]>(DEFAULT_AVATAR_DECORATIONS);
+  const [profileEffectsCatalog, setProfileEffectsCatalog] =
+    useState<ProfileEffect[]>(DEFAULT_PROFILE_EFFECTS);
+  const [ownedDecorationIds, setOwnedDecorationIds] = useState<string[]>([]);
+  const [ownedDecorationRecords, setOwnedDecorationRecords] = useState<UserDecoration[]>([]);
+  const [ownedProfileEffectIds, setOwnedProfileEffectIds] = useState<string[]>([]);
+  const [ownedProfileEffectRecords, setOwnedProfileEffectRecords] = useState<UserProfileEffect[]>([]);
+  const [lastCoinClaimAt, setLastCoinClaimAt] = useState<string | null>(null);
+
   const [requestedSettingsSection, setRequestedSettingsSection] = useState<{
     section: SettingsSectionId;
+    nonce: number;
+  } | null>(null);
+  const [requestedProfileSubView, setRequestedProfileSubView] = useState<{
+    view: ProfileSubView;
     nonce: number;
   } | null>(null);
 
@@ -188,6 +220,7 @@ export default function App() {
   // URL Routing
   const navigateToTab = useCallback(
     (nextTab: MainTab) => {
+      setShopOpen(false);
       if (nextTab === activeTab) return;
       setTabDirection(TAB_ORDER[nextTab] >= TAB_ORDER[activeTab] ? 1 : -1);
       setActiveTab(nextTab);
@@ -220,6 +253,12 @@ export default function App() {
   useEffect(() => {
     let cleanup = () => {};
     void initializeCapacitorRuntime(() => {
+      if (callSession) {
+        if (callSession.state === 'failed') {
+          callManager.cleanup();
+        }
+        return true;
+      }
       if (lightboxMedia) {
         setLightboxMedia(null);
         return true;
@@ -252,6 +291,10 @@ export default function App() {
         setJoinGroupOpen(false);
         return true;
       }
+      if (shopOpen) {
+        setShopOpen(false);
+        return true;
+      }
       if (activeTab === 'home' && activeConversationId) {
         setActiveConversationId(null);
         return true;
@@ -274,9 +317,11 @@ export default function App() {
     addFriendOpen,
     createGroupOpen,
     joinGroupOpen,
+    shopOpen,
     activeTab,
     activeConversationId,
     navigateToTab,
+    callSession,
   ]);
 
   const conversationsRef = useRef<Conversation[]>([]);
@@ -301,7 +346,7 @@ export default function App() {
   );
 
   const loadWorkspaceData = useCallback(async (uid: string) => {
-    const [myProf, friends, convRes, notifs, discover, discoverGroups] = await Promise.all([
+    const [myProf, friends, convRes, notifs, discover, discoverGroups, shopRes] = await Promise.all([
       api.fetchMyProfile(uid),
       api.fetchFriendships(uid),
       api.fetchConversations(uid),
@@ -310,8 +355,41 @@ export default function App() {
       firebaseAuth?.currentUser
         ? api.fetchDiscoverCommunities().catch(() => null)
         : Promise.resolve(null),
+      firebaseAuth?.currentUser
+        ? api.fetchShopState().catch(() => null)
+        : Promise.resolve(null),
     ]);
-    if (myProf) setProfile(myProf);
+    if (shopRes) {
+      if (Array.isArray(shopRes.catalog) && shopRes.catalog.length > 0) {
+        setShopCatalog(shopRes.catalog);
+      }
+      if (Array.isArray(shopRes.profileEffectsCatalog) && shopRes.profileEffectsCatalog.length > 0) {
+        setProfileEffectsCatalog(shopRes.profileEffectsCatalog);
+      }
+      setOwnedDecorationIds(Array.isArray(shopRes.ownedDecorationIds) ? shopRes.ownedDecorationIds : []);
+      setOwnedDecorationRecords(Array.isArray(shopRes.ownedRecords) ? shopRes.ownedRecords : []);
+      setOwnedProfileEffectIds(
+        Array.isArray(shopRes.ownedProfileEffectIds) ? shopRes.ownedProfileEffectIds : []
+      );
+      setOwnedProfileEffectRecords(
+        Array.isArray(shopRes.ownedProfileEffectRecords) ? shopRes.ownedProfileEffectRecords : []
+      );
+      setLastCoinClaimAt(shopRes.lastCoinClaimAt ?? null);
+    }
+    if (myProf) {
+      setProfile({
+        ...myProf,
+        ...(shopRes
+          ? {
+              coins: shopRes.coins,
+              shards: shopRes.shards,
+              equipped_decoration_id: shopRes.equippedDecorationId,
+              equipped_profile_effect_id: shopRes.equippedProfileEffectId ?? null,
+              last_coin_claim_at: shopRes.lastCoinClaimAt,
+            }
+          : {}),
+      });
+    }
     setFriendships(friends);
     setConversations(convRes.memberConversations);
     setPublicGroups(
@@ -331,10 +409,35 @@ export default function App() {
     let mounted = true;
     let unsubscribeAuth: (() => void) | undefined;
     let unsubscribeIdToken: (() => void) | undefined;
+    let unsubscribeDeepLink: (() => void) | undefined;
 
     const initAuth = async () => {
       await initializeSupabaseFromRuntime();
       logSafeStartupConfigDiagnostics();
+
+      unsubscribeDeepLink = await subscribeDeepLinkAuthCallback(async () => {
+        if (!mounted || !firebaseAuth) return;
+        const redirectRes = await api.consumeGoogleRedirectResult();
+        if (redirectRes && mounted) {
+          pendingAuthSuccessRef.current = true;
+          setPendingAuthSuccess(true);
+          setRedirectSuccessKind(redirectRes.isNewUser ? 'signup' : 'login');
+          return;
+        }
+        if (firebaseAuth.currentUser && !pendingAuthSuccessRef.current && isSupabaseConfigured) {
+          try {
+            const synced = await api.syncFirebaseSessionWithBackend(firebaseAuth.currentUser);
+            if (!mounted) return;
+            setProfile(synced.profile);
+            setSessionUserId(synced.profile.id);
+            await loadWorkspaceData(synced.profile.id);
+          } catch (err) {
+            if (mounted) {
+              setGlobalNotice(api.formatWorkspaceAuthError(err, null));
+            }
+          }
+        }
+      });
 
       if (!firebaseAuth) {
         if (mounted) setAuthReady(true);
@@ -414,6 +517,7 @@ export default function App() {
       mounted = false;
       unsubscribeAuth?.();
       unsubscribeIdToken?.();
+      unsubscribeDeepLink?.();
     };
   }, [loadWorkspaceData]);
 
@@ -459,6 +563,92 @@ export default function App() {
     [sessionUserId, resolveActiveChannelId]
   );
 
+  const handleStartDm = useCallback(
+    async (targetUserId: string) => {
+      if (!profile) return;
+      const existing = conversations.find(
+        (c) => c.type === 'dm' && c.members?.some((m) => m.user_id === targetUserId)
+      );
+
+      const targetFriendProfile =
+        friendships.find(
+          (f) =>
+            (f.requester_id === targetUserId || f.addressee_id === targetUserId) &&
+            Boolean(f.peer)
+        )?.peer ?? null;
+
+      if (existing) {
+        if (activeTab !== 'home') {
+          setActiveTab('home');
+        }
+        await handleSelectConversation(existing.id);
+        return;
+      }
+
+      try {
+        const convId = await api.createOrGetDm(targetUserId);
+
+        setConversations((prev) => {
+          if (prev.some((c) => c.id === convId)) return prev;
+          const newDm: Conversation = {
+            id: convId,
+            name: null,
+            type: 'dm',
+            dm_pair_key: null,
+            description: '',
+            icon_url: null,
+            banner_url: null,
+            invite_code: null,
+            is_public: false,
+            voice_room_enabled: false,
+            announcements_only: false,
+            created_by: profile.id,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+            peer: targetFriendProfile ?? undefined,
+            members: [
+              {
+                conversation_id: convId,
+                user_id: profile.id,
+                role: 'member',
+                joined_at: new Date().toISOString(),
+                last_read_at: new Date().toISOString(),
+                muted: false,
+                profile,
+              },
+              {
+                conversation_id: convId,
+                user_id: targetUserId,
+                role: 'member',
+                joined_at: new Date().toISOString(),
+                last_read_at: new Date().toISOString(),
+                muted: false,
+                profile: targetFriendProfile ?? undefined,
+              },
+            ],
+            channels: [],
+            unread_count: 0,
+            last_message: null,
+          };
+          return [newDm, ...prev];
+        });
+
+        if (activeTab !== 'home') {
+          setActiveTab('home');
+        }
+
+        await handleSelectConversation(convId);
+
+        void api.fetchConversations(profile.id).then((res) => {
+          setConversations(res.memberConversations);
+        });
+      } catch (err) {
+        setGlobalNotice(api.extractApiErrorMessage(err, 'Failed to open conversation.'));
+      }
+    },
+    [profile, conversations, friendships, activeTab, handleSelectConversation]
+  );
+
   const handleSelectChannel = useCallback(
     async (convId: string, channelId: string) => {
       if (!sessionUserId) return;
@@ -500,6 +690,7 @@ export default function App() {
       .channel(`flick-user:${sessionUserId}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'friendships' }, () => {
         void api.fetchFriendships(sessionUserId).then(setFriendships);
+        void api.fetchRecommendedPlayers(sessionUserId).then(setRecommendedPlayers);
       })
       .on(
         'postgres_changes',
@@ -521,11 +712,73 @@ export default function App() {
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, () => {
         void api.fetchFriendships(sessionUserId).then(setFriendships);
+        void api.fetchRecommendedPlayers(sessionUserId).then(setRecommendedPlayers);
       })
       .subscribe();
 
     return () => {
       void globalChannel.unsubscribe();
+    };
+  }, [sessionUserId]);
+
+  // Global 1:1 Voice & Video Call session + incoming call inbox listener
+  useEffect(() => {
+    const unsubSession = callManager.subscribe(setCallSession);
+    if (!profile) {
+      callManager.stopListeningForIncomingCalls();
+      return () => {
+        unsubSession();
+      };
+    }
+    const stopInbox = callManager.listenForIncomingCalls(profile);
+    return () => {
+      unsubSession();
+      stopInbox();
+    };
+  }, [profile]);
+
+  const profileStatusRef = useRef(profile?.status);
+  useEffect(() => {
+    profileStatusRef.current = profile?.status;
+  }, [profile?.status]);
+
+  // Keep real presence status accurate across active usage, tab switching, and exit
+  useEffect(() => {
+    if (!sessionUserId || !supabase) return;
+
+    const syncPresence = (nextStatus: 'online' | 'away' | 'offline') => {
+      const currentStatus = profileStatusRef.current;
+      if (nextStatus !== 'offline' && (currentStatus === 'dnd' || currentStatus === 'offline')) {
+        return;
+      }
+      void api.updatePresenceStatus(sessionUserId, nextStatus).catch(() => {});
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncPresence('online');
+      } else {
+        syncPresence('away');
+      }
+    };
+
+    const handlePageHide = () => {
+      syncPresence('offline');
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+
+    const heartbeat = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        syncPresence('online');
+      }
+    }, 120_000);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.clearInterval(heartbeat);
     };
   }, [sessionUserId]);
 
@@ -635,7 +888,7 @@ export default function App() {
       messageType?: 'text' | 'announcement';
       replyToId?: string | null;
       attachmentFile?: File | null;
-      voiceBlob?: { file: File; durationSeconds: number } | null;
+      voiceBlob?: { file: File; durationSeconds: number; waveformPeaks?: number[] } | null;
       channelId?: string | null;
     }
   ) => {
@@ -865,11 +1118,7 @@ export default function App() {
                   onOpenJoinGroup={() => setJoinGroupOpen(true)}
                   onOpenDiscoverCreate={(kind) => setDiscoverCreateKind(kind)}
                   onOpenFriendProfile={(p) => setInspectedProfile(p)}
-                  onStartDm={async (targetUserId) => {
-                    const convId = await api.createOrGetDm(targetUserId);
-                    await loadWorkspaceData(profile.id);
-                    await handleSelectConversation(convId);
-                  }}
+                  onStartDm={handleStartDm}
                   onSendFriendRequest={async (targetUserId) => {
                     await api.sendFriendRequest(profile.id, targetUserId);
                     await loadWorkspaceData(profile.id);
@@ -987,6 +1236,21 @@ export default function App() {
                     await api.clearAllNotifications(profile.id);
                   }}
                   onOpenEntity={(notif) => {
+                    if (notif.type === 'friend_accepted' && notif.actor_id) {
+                      void (async () => {
+                        try {
+                          const convId = await api.createOrGetDm(notif.actor_id!);
+                          await loadWorkspaceData(profile.id);
+                          navigateToTab('home');
+                          await handleSelectConversation(convId);
+                        } catch (err) {
+                          setGlobalNotice(
+                            api.extractApiErrorMessage(err, 'Unable to open direct message.')
+                          );
+                        }
+                      })();
+                      return;
+                    }
                     if (notif.entity_id) {
                       navigateToTab('home');
                       void handleSelectConversation(notif.entity_id);
@@ -1029,73 +1293,204 @@ export default function App() {
                 }}
                 className="h-full w-full"
               >
-                <ProfileView
-                  profile={profile}
-                  friendsCount={friendsCount}
-                  communitiesCount={communitiesCount}
-                  friendships={friendships}
-                  recommendedPlayers={recommendedPlayers}
-                  blockedFriendships={blockedFriendships}
-                  motionPrefs={motionPrefs}
-                  requestedSettingsSection={requestedSettingsSection}
-                  onUpdateMotionPrefs={setMotionPrefs}
-                  onSaveProfile={async (updates) => {
-                    const updated = await api.updateMyProfile(profile.id, updates);
-                    setProfile(updated);
-                  }}
-                  onUploadAvatar={async (file) => {
-                    const url = await api.uploadPublicAsset('avatars', profile.id, file);
-                    const updated = await api.updateMyProfile(profile.id, { avatar_url: url });
-                    setProfile(updated);
-                  }}
-                  onUploadBanner={async (file) => {
-                    const url = await api.uploadPublicAsset('banners', profile.id, file);
-                    const updated = await api.updateMyProfile(profile.id, { banner_url: url });
-                    setProfile(updated);
-                  }}
-                  onUnblockUser={async (friendshipId) => {
-                    await api.removeFriendship(friendshipId);
-                    await loadWorkspaceData(profile.id);
-                  }}
-                  onSavePushToken={async (token) => {
-                    await api.updateMyProfile(profile.id, { push_token: token });
-                  }}
-                  onChangePassword={async (pw) => {
-                    await api.updatePassword(pw);
-                  }}
-                  onLogout={async () => {
-                    await handleLeaveVoice();
-                    await api.signOutAccount();
-                    setProfile(null);
-                    setSessionUserId(null);
-                  }}
-                  onDeleteAccount={async () => {
-                    await handleLeaveVoice();
-                    await api.deleteMyAccount();
-                    setProfile(null);
-                    setSessionUserId(null);
-                  }}
-                  onSearchUsers={api.searchProfileByFlickId}
-                  onSendFriendRequest={async (targetUserId) => {
-                    await api.sendFriendRequest(profile.id, targetUserId);
-                    await loadWorkspaceData(profile.id);
-                  }}
-                  onRespondFriendRequest={async (friendshipId, action) => {
-                    await api.respondFriendRequest(friendshipId, action);
-                    await loadWorkspaceData(profile.id);
-                  }}
-                  onCancelFriendRequest={async (friendshipId) => {
-                    await api.removeFriendship(friendshipId);
-                    await loadWorkspaceData(profile.id);
-                  }}
-                  onStartDm={async (targetUserId) => {
-                    const convId = await api.createOrGetDm(targetUserId);
-                    await loadWorkspaceData(profile.id);
-                    navigateToTab('home');
-                    await handleSelectConversation(convId);
-                  }}
-                  onOpenFriendProfile={(p) => setInspectedProfile(p)}
-                />
+                {shopOpen ? (
+                  <ShopView
+                    profile={profile}
+                    catalog={shopCatalog}
+                    profileEffectsCatalog={profileEffectsCatalog}
+                    coins={profile.coins ?? 1000}
+                    ownedDecorationIds={ownedDecorationIds}
+                    ownedProfileEffectIds={ownedProfileEffectIds}
+                    equippedDecorationId={profile.equipped_decoration_id ?? null}
+                    equippedProfileEffectId={profile.equipped_profile_effect_id ?? null}
+                    lastCoinClaimAt={lastCoinClaimAt ?? profile.last_coin_claim_at ?? null}
+                    reducedMotion={motionPrefs.reducedMotion}
+                    initialView={shopInitialView}
+                    initialDecorationId={shopInitialDecorationId}
+                    onClose={() => setShopOpen(false)}
+                    onPurchase={async (decorationId) => {
+                      const res = await api.purchaseDecoration(decorationId);
+                      setOwnedDecorationIds(res.ownedDecorationIds);
+                      setOwnedDecorationRecords(Array.isArray(res.inventory) ? res.inventory : []);
+                      setProfile((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              coins: res.coins,
+                              equipped_decoration_id: res.equippedDecorationId,
+                            }
+                          : prev
+                      );
+                    }}
+                    onEquip={async (decorationId) => {
+                      const res = await api.equipDecoration(decorationId);
+                      setProfile((prev) =>
+                        prev
+                          ? { ...prev, equipped_decoration_id: res.equippedDecorationId }
+                          : prev
+                      );
+                    }}
+                    onPurchaseProfileEffect={async (effectId) => {
+                      const res = await api.purchaseProfileEffect(effectId);
+                      setOwnedProfileEffectIds(res.ownedProfileEffectIds);
+                      setOwnedProfileEffectRecords(
+                        Array.isArray(res.inventory) ? res.inventory : []
+                      );
+                      setProfile((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              coins: res.coins,
+                              equipped_profile_effect_id: res.equippedProfileEffectId,
+                            }
+                          : prev
+                      );
+                    }}
+                    onEquipProfileEffect={async (effectId) => {
+                      const res = await api.equipProfileEffect(effectId);
+                      setProfile((prev) =>
+                        prev
+                          ? { ...prev, equipped_profile_effect_id: res.equippedProfileEffectId }
+                          : prev
+                      );
+                    }}
+                    onClaimCoins={async () => {
+                      const res = await api.claimDailyCoins();
+                      setLastCoinClaimAt(res.lastCoinClaimAt);
+                      setProfile((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              coins: res.coins,
+                              last_coin_claim_at: res.lastCoinClaimAt,
+                            }
+                          : prev
+                      );
+                      return {
+                        awarded: res.awarded,
+                        coins: res.coins,
+                        nextClaimAt: res.nextClaimAt,
+                      };
+                    }}
+                  />
+                ) : (
+                  <ProfileView
+                    profile={profile}
+                    friendsCount={friendsCount}
+                    communitiesCount={communitiesCount}
+                    friendships={friendships}
+                    recommendedPlayers={recommendedPlayers}
+                    blockedFriendships={blockedFriendships}
+                    motionPrefs={motionPrefs}
+                    shopCatalog={shopCatalog}
+                    profileEffectsCatalog={profileEffectsCatalog}
+                    coins={profile.coins ?? 1000}
+                    ownedDecorationIds={ownedDecorationIds}
+                    ownedDecorationRecords={ownedDecorationRecords}
+                    equippedDecorationId={profile.equipped_decoration_id ?? null}
+                    ownedProfileEffectIds={ownedProfileEffectIds}
+                    ownedProfileEffectRecords={ownedProfileEffectRecords}
+                    equippedProfileEffectId={profile.equipped_profile_effect_id ?? null}
+                    requestedSettingsSection={requestedSettingsSection}
+                    requestedSubView={requestedProfileSubView}
+                    onUpdateMotionPrefs={setMotionPrefs}
+                    onOpenShop={(initialView = 'home', decorationId = null) => {
+                      setShopInitialView(initialView);
+                      setShopInitialDecorationId(decorationId);
+                      setShopOpen(true);
+                    }}
+                    onSelectAvatarPreset={async (avatarUrl) => {
+                      const updated = await api.updateMyProfile(profile.id, { avatar_url: avatarUrl });
+                      setProfile(updated);
+                    }}
+                    onEquipDecoration={async (decorationId) => {
+                      const res = await api.equipDecoration(decorationId);
+                      setProfile((prev) =>
+                        prev
+                          ? { ...prev, equipped_decoration_id: res.equippedDecorationId }
+                          : prev
+                      );
+                    }}
+                    onEquipProfileEffect={async (effectId) => {
+                      const res = await api.equipProfileEffect(effectId);
+                      setProfile((prev) =>
+                        prev
+                          ? { ...prev, equipped_profile_effect_id: res.equippedProfileEffectId }
+                          : prev
+                      );
+                    }}
+                    onSaveProfile={async (updates) => {
+                      const updated = await api.updateMyProfile(profile.id, updates);
+                      setProfile(updated);
+                    }}
+                    onUploadAvatar={async (file) => {
+                      const url = await api.uploadPublicAsset('avatars', profile.id, file);
+                      const updated = await api.updateMyProfile(profile.id, { avatar_url: url });
+                      setProfile(updated);
+                    }}
+                    onUploadBanner={async (file) => {
+                      const url = await api.uploadPublicAsset('banners', profile.id, file);
+                      const updated = await api.updateMyProfile(profile.id, { banner_url: url });
+                      setProfile(updated);
+                    }}
+                    onUnblockUser={async (friendshipId) => {
+                      await api.removeFriendship(friendshipId);
+                      await loadWorkspaceData(profile.id);
+                    }}
+                    onSavePushToken={async (token) => {
+                      await api.updateMyProfile(profile.id, { push_token: token });
+                    }}
+                    onChangePassword={async (pw) => {
+                      await api.updatePassword(pw);
+                    }}
+                    onLogout={async () => {
+                      callManager.cleanup();
+                      callManager.stopListeningForIncomingCalls();
+                      await handleLeaveVoice();
+                      await api.signOutAccount();
+                      setShopOpen(false);
+                      setOwnedDecorationIds([]);
+                      setOwnedDecorationRecords([]);
+                      setOwnedProfileEffectIds([]);
+                      setOwnedProfileEffectRecords([]);
+                      setProfile(null);
+                      setSessionUserId(null);
+                    }}
+                    onDeleteAccount={async () => {
+                      callManager.cleanup();
+                      callManager.stopListeningForIncomingCalls();
+                      await handleLeaveVoice();
+                      await api.deleteMyAccount();
+                      setShopOpen(false);
+                      setOwnedDecorationIds([]);
+                      setOwnedDecorationRecords([]);
+                      setOwnedProfileEffectIds([]);
+                      setOwnedProfileEffectRecords([]);
+                      setProfile(null);
+                      setSessionUserId(null);
+                    }}
+                    onSearchUsers={api.searchUsersByUsername}
+                    onSendFriendRequest={async (targetUserId) => {
+                      await api.sendFriendRequest(profile.id, targetUserId);
+                      await loadWorkspaceData(profile.id);
+                    }}
+                    onRespondFriendRequest={async (friendshipId, action) => {
+                      await api.respondFriendRequest(friendshipId, action);
+                      await loadWorkspaceData(profile.id);
+                    }}
+                    onCancelFriendRequest={async (friendshipId) => {
+                      await api.removeFriendship(friendshipId);
+                      await loadWorkspaceData(profile.id);
+                    }}
+                    onStartDm={async (targetUserId) => {
+                      const convId = await api.createOrGetDm(targetUserId);
+                      await loadWorkspaceData(profile.id);
+                      navigateToTab('home');
+                      await handleSelectConversation(convId);
+                    }}
+                    onOpenFriendProfile={(p) => setInspectedProfile(p)}
+                  />
+                )}
               </motion.div>
             )}
           </AnimatePresence>
@@ -1109,7 +1504,8 @@ export default function App() {
         reducedMotion={motionPrefs.reducedMotion}
         currentUserId={profile.id}
         friendships={friendships}
-        onSearchFlickId={api.searchProfileByFlickId}
+        onSearchUsername={api.searchUsersByUsername}
+        onFetchRecommended={(uid) => api.fetchRecommendedPlayers(uid)}
         onSendRequest={async (targetUserId) => {
           await api.sendFriendRequest(profile.id, targetUserId);
           await loadWorkspaceData(profile.id);
@@ -1118,19 +1514,42 @@ export default function App() {
           await api.respondFriendRequest(friendshipId, action);
           await loadWorkspaceData(profile.id);
         }}
+        onOpenFriendProfile={(p) => setInspectedProfile(p)}
+        onOpenAllFriends={() => {
+          setAddFriendOpen(false);
+          setRequestedProfileSubView({ view: 'friends', nonce: Date.now() });
+          navigateToTab('profile');
+        }}
+        onOpenAllRequests={() => {
+          setAddFriendOpen(false);
+          setRequestedProfileSubView({ view: 'requests', nonce: Date.now() });
+          navigateToTab('profile');
+        }}
+        onStartDm={async (targetUserId) => {
+          setAddFriendOpen(false);
+          await handleStartDm(targetUserId);
+        }}
       />
 
       <FriendProfileModal
         profile={inspectedProfile}
+        currentUserId={profile.id}
         friendship={friendships.find(
           (f) => f.requester_id === inspectedProfile?.id || f.addressee_id === inspectedProfile?.id
         )}
         onClose={() => setInspectedProfile(null)}
         reducedMotion={motionPrefs.reducedMotion}
         onStartDm={async (targetUserId) => {
-          const convId = await api.createOrGetDm(targetUserId);
+          setInspectedProfile(null);
+          await handleStartDm(targetUserId);
+        }}
+        onSendFriendRequest={async (targetUserId) => {
+          await api.sendFriendRequest(profile.id, targetUserId);
           await loadWorkspaceData(profile.id);
-          await handleSelectConversation(convId);
+        }}
+        onRespondFriendRequest={async (friendshipId, action) => {
+          await api.respondFriendRequest(friendshipId, action);
+          await loadWorkspaceData(profile.id);
         }}
         onRemoveFriend={async (friendshipId) => {
           await api.removeFriendship(friendshipId);
@@ -1280,6 +1699,8 @@ export default function App() {
       />
 
       <MediaLightboxModal media={lightboxMedia} onClose={() => setLightboxMedia(null)} />
+
+      <CallOverlay session={callSession} currentUser={profile} />
     </div>
   );
 }

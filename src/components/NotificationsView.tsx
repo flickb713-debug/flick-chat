@@ -171,7 +171,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         {filtered.length === 0 ? (
           <div className="py-16 text-center fc-card space-y-2">
             <Bell className="w-8 h-8 text-[#777777] mx-auto" />
-            <p className="font-display text-base font-semibold text-white">No notifications</p>
+            <p className="font-display text-base font-semibold text-white">You&apos;re all caught up</p>
             <p className="text-xs text-[#B3B3B3]">
               Live alerts for this category will appear here automatically.
             </p>
@@ -195,7 +195,12 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
               >
                 <div className="flex items-start gap-3.5">
                   {notif.actor ? (
-                    <Avatar src={notif.actor.avatar_url} name={notif.actor.display_name} size="md" />
+                    <Avatar
+                      src={notif.actor.avatar_url}
+                      name={notif.actor.display_name}
+                      size="md"
+                      decorationId={notif.actor.equipped_decoration_id}
+                    />
                   ) : (
                     <div className="w-11 h-11 rounded-xl bg-black border border-[#292929] flex items-center justify-center shrink-0">
                       {getIcon(notif.type)}
@@ -208,13 +213,21 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                         {!notif.is_read && (
                           <span className="w-2 h-2 rounded-full bg-white shrink-0" />
                         )}
-                        <span className="truncate">{notif.title}</span>
+                        <span className="truncate">
+                          {notif.type === 'friend_accepted' && notif.actor?.display_name
+                            ? notif.actor.display_name
+                            : notif.title}
+                        </span>
                       </h2>
                       <span className="text-[11px] font-mono-tabular text-[#777777] shrink-0">
                         {formatRelativeTime(notif.created_at)}
                       </span>
                     </div>
-                    <p className="text-xs text-[#B3B3B3] mt-1 leading-relaxed">{notif.body}</p>
+                    <p className="text-xs text-[#B3B3B3] mt-1 leading-relaxed">
+                      {notif.type === 'friend_accepted'
+                        ? 'Your friend request was accepted!'
+                        : notif.body}
+                    </p>
 
                     <div className="mt-3 flex flex-wrap items-center gap-2">
                       {notif.type === 'friend_request' && notif.entity_id && !notif.is_read && (
@@ -234,6 +247,20 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                             Reject
                           </button>
                         </>
+                      )}
+
+                      {notif.type === 'friend_accepted' && (notif.actor_id || notif.entity_id) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void onMarkRead(notif.id);
+                            onOpenEntity(notif);
+                          }}
+                          className="min-h-[34px] px-3.5 rounded-lg bg-[#18181D] hover:bg-[#222229] border border-white/25 hover:border-white/50 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale transition-colors"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          <span>Message</span>
+                        </button>
                       )}
 
                       {(notif.type === 'dm_message' ||

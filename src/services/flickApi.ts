@@ -4,7 +4,9 @@ import {
   deleteUser,
   getAdditionalUserInfo,
   getRedirectResult,
+  GoogleAuthProvider,
   sendPasswordResetEmail,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
@@ -13,11 +15,22 @@ import {
   updateProfile as firebaseUpdateProfile,
   type User as FirebaseUser,
 } from 'firebase/auth';
-import { getApiBaseUrl, isNativeApp, resolveApiUrl } from '../lib/apiConfig';
+import {
+  apiFetchWithRetry,
+  formatNetworkFetchError,
+  getApiBaseUrl,
+  isNativeApp,
+} from '../lib/apiConfig';
+import {
+  isNativeAndroid,
+  nativeGoogleSignIn,
+  nativeGoogleSignOut,
+} from '../lib/capacitorBridge';
 import { firebaseAuth, googleAuthProvider } from '../lib/firebase';
 import {
   clearSupabaseBridgeToken,
   getFreshFirebaseIdToken,
+  getGoogleWebClientId,
   getLastSupabaseRequestDiagnostic,
   initializeSupabaseFromRuntime,
   inspectFirebaseIdTokenClaims,
@@ -33,15 +46,17 @@ import {
   generateCollisionResistantSuffix,
   isSafeMediaUrl,
   isValidEmail,
-  isValidFlickId,
-  normalizeFlickId,
   resolveSafeImageContentType,
+  sanitizeUsernameSearchQuery,
   validateAttachmentFile,
+  validateDateOfBirth,
   validatePasswordStrength,
   validateUsername,
+  validateUsernameSearchQuery,
 } from '../lib/validation';
 import type {
   AppNotification,
+  AvatarDecoration,
   CommunityAnnouncement,
   Conversation,
   ConversationMember,
@@ -59,7 +74,9 @@ import type {
   Message,
   MessageReaction,
   Profile,
+  ShopStatePayload,
   TeamRecruitment,
+  UserDecoration,
   UserStatus,
   VoiceParticipant,
 } from '../types/flick';
@@ -203,23 +220,31 @@ export async function checkUsernameAvailability(
     };
   }
 
-  const res = await fetch(
-    resolveApiUrl(`/api/auth/username-check?username=${encodeURIComponent(username)}`),
-    { method: 'GET', signal }
-  );
-  const data = (await res.json().catch(() => ({}))) as Partial<UsernameCheckResult> & {
-    error?: string;
-  };
-  if (!res.ok) {
-    throw new Error(data.error || 'Unable to verify username availability.');
+  try {
+    const res = await apiFetchWithRetry(
+      `/api/auth/username-check?username=${encodeURIComponent(username)}`,
+      { method: 'GET', signal, headers: { Accept: 'application/json' } },
+      { retries: 1, timeoutMs: 10_000, contextLabel: 'FLICK CHAT backend' }
+    );
+    const data = (await res.json().catch(() => ({}))) as Partial<UsernameCheckResult> & {
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(data.error || 'Unable to verify username availability.');
+    }
+    return {
+      valid: Boolean(data.valid),
+      available: Boolean(data.available),
+      normalized: typeof data.normalized === 'string' ? data.normalized : username,
+      reason: typeof data.reason === 'string' ? data.reason : null,
+      suggestions: Array.isArray(data.suggestions) ? data.suggestions.slice(0, 5) : [],
+    };
+  } catch (err) {
+    if (signal?.aborted) {
+      throw err;
+    }
+    throw new Error(formatNetworkFetchError(err, 'FLICK CHAT backend'));
   }
-  return {
-    valid: Boolean(data.valid),
-    available: Boolean(data.available),
-    normalized: typeof data.normalized === 'string' ? data.normalized : username,
-    reason: typeof data.reason === 'string' ? data.reason : null,
-    suggestions: Array.isArray(data.suggestions) ? data.suggestions.slice(0, 3) : [],
-  };
 }
 
 export function formatWorkspaceAuthError(
@@ -254,7 +279,13 @@ export function formatWorkspaceAuthError(
 
 export async function syncFirebaseSessionWithBackend(
   fbUser: FirebaseUser,
-  options?: { displayName?: string; username?: string; gender?: GenderOption }
+  options?: {
+    displayName?: string;
+    username?: string;
+    gender?: GenderOption;
+    dateOfBirth?: string;
+    avatarUrl?: string;
+  }
 ): Promise<{
   profile: Profile;
   linkedExisting: boolean;
@@ -270,18 +301,25 @@ export async function syncFirebaseSessionWithBackend(
     (await getFreshFirebaseIdToken(false)) ?? (await fbUser.getIdToken(false));
   const initialDiag = inspectFirebaseIdTokenClaims(idToken, 5_000);
 
-  const response = await fetch(resolveApiUrl('/api/auth/session'), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
+  const response = await apiFetchWithRetry(
+    '/api/auth/session',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        displayName: options?.displayName,
+        username: options?.username,
+        gender: options?.gender,
+        dateOfBirth: options?.dateOfBirth,
+        avatarUrl: options?.avatarUrl,
+      }),
     },
-    body: JSON.stringify({
-      displayName: options?.displayName,
-      username: options?.username,
-      gender: options?.gender,
-    }),
-  });
+    { retries: 1, timeoutMs: 15_000, contextLabel: 'FLICK CHAT backend' }
+  );
 
   const data = (await response.json().catch(() => ({}))) as {
     profile?: Profile;
@@ -350,12 +388,20 @@ export async function signUpWithEmail(params: {
   confirmPassword: string;
   displayName: string;
   username: string;
+  dateOfBirth?: string;
+  avatarFile?: File | null;
   gender?: GenderOption;
 }): Promise<{ profile: Profile; firebaseUser: FirebaseUser }> {
   const auth = requireFirebaseAuth();
   const displayName = params.displayName.trim();
   if (displayName.length < 2 || displayName.length > 32) {
     throw new Error('Name must be between 2 and 32 characters.');
+  }
+  if (params.dateOfBirth !== undefined && params.dateOfBirth.trim() !== '') {
+    const dobErr = validateDateOfBirth(params.dateOfBirth);
+    if (dobErr) {
+      throw new Error(dobErr);
+    }
   }
   const usernameErr = validateUsername(params.username);
   if (usernameErr) {
@@ -368,6 +414,12 @@ export async function signUpWithEmail(params: {
   if (pwErr) throw new Error(pwErr);
   if (params.password !== params.confirmPassword) {
     throw new Error('Passwords do not match.');
+  }
+  if (params.avatarFile) {
+    const fileCheck = validateAttachmentFile(params.avatarFile, 'avatar');
+    if (!fileCheck.ok) {
+      throw new Error(fileCheck.error);
+    }
   }
 
   // Verify username availability against the actual database before creating Firebase Auth user
@@ -385,21 +437,45 @@ export async function signUpWithEmail(params: {
       params.email.trim(),
       params.password
     );
+    let profileCreated = false;
     try {
       await firebaseUpdateProfile(credential.user, { displayName });
       const synced = await syncFirebaseSessionWithBackend(credential.user, {
         displayName,
         username: availability.normalized,
+        dateOfBirth: params.dateOfBirth?.trim() || undefined,
         gender: params.gender ?? 'prefer_not_to_say',
       });
-      return { profile: synced.profile, firebaseUser: credential.user };
+      profileCreated = true;
+
+      let finalProfile = synced.profile;
+      if (params.avatarFile) {
+        const avatarUrl = await uploadPublicAsset('avatars', finalProfile.id, params.avatarFile);
+        finalProfile = await updateMyProfile(finalProfile.id, { avatar_url: avatarUrl });
+        await firebaseUpdateProfile(credential.user, { photoURL: avatarUrl }).catch(() => {});
+      }
+
+      return { profile: finalProfile, firebaseUser: credential.user };
     } catch (syncErr) {
-      // Clean up brand-new Firebase Auth user if backend rejects duplicate username on race condition
+      if (profileCreated) {
+        const idToken = await credential.user.getIdToken().catch(() => null);
+        if (idToken) {
+          await apiFetchWithRetry(
+            '/api/auth/account',
+            {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${idToken}` },
+            },
+            { retries: 0, timeoutMs: 8_000 }
+          ).catch(() => {});
+        }
+      }
       await deleteUser(credential.user).catch(() => {});
+      clearSupabaseBridgeToken();
       throw syncErr;
     }
   } catch (err) {
-    throw new Error(formatFirebaseAuthError(err));
+    throw new Error(formatNetworkFetchError(formatFirebaseAuthError(err), 'FLICK CHAT backend'));
   }
 }
 
@@ -420,7 +496,7 @@ export async function signInWithEmail(
     const synced = await syncFirebaseSessionWithBackend(credential.user);
     return { profile: synced.profile, firebaseUser: credential.user };
   } catch (err) {
-    throw new Error(formatFirebaseAuthError(err));
+    throw new Error(formatNetworkFetchError(formatFirebaseAuthError(err), 'FLICK CHAT backend'));
   }
 }
 
@@ -446,6 +522,38 @@ export async function signInWithGoogle(): Promise<{
   redirecting: boolean;
 }> {
   const auth = requireFirebaseAuth();
+
+  if (isNativeAndroid()) {
+    try {
+      await initializeSupabaseFromRuntime();
+      const webClientId =
+        getGoogleWebClientId() ||
+        ((import.meta.env.VITE_GOOGLE_WEB_CLIENT_ID as string | undefined)?.trim() ?? '');
+
+      const nativeCred = await nativeGoogleSignIn(webClientId || undefined);
+      const credential = GoogleAuthProvider.credential(nativeCred.idToken);
+      const result = await signInWithCredential(auth, credential);
+      const info = getAdditionalUserInfo(result);
+      const synced = await syncFirebaseSessionWithBackend(result.user, {
+        displayName: nativeCred.displayName || result.user.displayName || undefined,
+        avatarUrl: nativeCred.photoUrl || result.user.photoURL || undefined,
+      });
+      return {
+        profile: synced.profile,
+        isNewUser: Boolean(info?.isNewUser),
+        redirecting: false,
+      };
+    } catch (err) {
+      const errObj = err as { code?: unknown; message?: unknown };
+      const code = typeof errObj?.code === 'string' ? errObj.code : '';
+      const msg = err instanceof Error ? err.message : String(errObj?.message ?? '');
+      if (code === 'CANCELLED' || msg.toLowerCase().includes('cancel')) {
+        throw new Error('Google sign-in was cancelled.');
+      }
+      throw new Error(formatNetworkFetchError(formatFirebaseAuthError(err), 'Google Sign-In'));
+    }
+  }
+
   try {
     const result = await signInWithPopup(auth, googleAuthProvider);
     const info = getAdditionalUserInfo(result);
@@ -457,22 +565,12 @@ export async function signInWithGoogle(): Promise<{
     };
   } catch (err) {
     if (err instanceof FirebaseError) {
-      if (isNativeApp()) {
-        if (
-          err.code === 'auth/popup-blocked' ||
-          err.code === 'auth/operation-not-supported-in-this-environment' ||
-          err.code === 'auth/unauthorized-domain'
-        ) {
-          throw new Error(
-            'Google web popup sign-in is blocked inside Android WebView. Please sign in with Email & Password in the Android app.'
-          );
-        }
-      } else if (err.code === 'auth/popup-blocked') {
+      if (err.code === 'auth/popup-blocked') {
         await signInWithRedirect(auth, googleAuthProvider);
         return { profile: null, isNewUser: false, redirecting: true };
       }
     }
-    throw new Error(formatFirebaseAuthError(err));
+    throw new Error(formatNetworkFetchError(formatFirebaseAuthError(err), 'FLICK CHAT backend'));
   }
 }
 
@@ -499,17 +597,22 @@ export async function signOutAccount(): Promise<void> {
   try {
     if (auth.currentUser) {
       const idToken = await auth.currentUser.getIdToken();
-      await fetch(resolveApiUrl('/api/auth/presence'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
+      await apiFetchWithRetry(
+        '/api/auth/presence',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ status: 'offline' }),
         },
-        body: JSON.stringify({ status: 'offline' }),
-      }).catch(() => {});
+        { retries: 0, timeoutMs: 6_000 }
+      ).catch(() => {});
     }
   } finally {
     clearSupabaseBridgeToken();
+    await nativeGoogleSignOut();
     await signOut(auth);
   }
 }
@@ -538,12 +641,16 @@ export async function deleteMyAccount(): Promise<void> {
   }
 
   const idToken = await user.getIdToken();
-  const res = await fetch(resolveApiUrl('/api/auth/account'), {
-    method: 'DELETE',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
+  const res = await apiFetchWithRetry(
+    '/api/auth/account',
+    {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
     },
-  });
+    { retries: 0, timeoutMs: 12_000 }
+  );
   const data = (await res.json().catch(() => ({}))) as { error?: string };
   if (!res.ok) {
     throw new Error(data.error || 'Failed to delete account data.');
@@ -555,16 +662,59 @@ export async function deleteMyAccount(): Promise<void> {
     // If Firebase Admin already deleted the user server-side, client deleteUser may fail safely
   }
   clearSupabaseBridgeToken();
+  await nativeGoogleSignOut();
   await signOut(auth).catch(() => {});
 }
 
 function normalizeClientProfile(row: Profile): Profile {
   const prefs = row.notification_prefs as unknown as Record<string, unknown> | undefined;
+  const shopPrefs =
+    prefs && typeof prefs.shop === 'object' && prefs.shop !== null
+      ? (prefs.shop as Record<string, unknown>)
+      : undefined;
   const fallbackUsername =
     typeof prefs?.username === 'string' && prefs.username.trim() ? prefs.username.trim() : null;
+  const rawCoins =
+    typeof row.coins === 'number' && Number.isFinite(row.coins)
+      ? row.coins
+      : typeof shopPrefs?.coins === 'number' && Number.isFinite(shopPrefs.coins)
+      ? shopPrefs.coins
+      : 1000;
+  const rawShards =
+    typeof row.shards === 'number' && Number.isFinite(row.shards)
+      ? row.shards
+      : typeof shopPrefs?.shards === 'number' && Number.isFinite(shopPrefs.shards)
+      ? shopPrefs.shards
+      : 0;
+  const rawEquipped =
+    typeof row.equipped_decoration_id === 'string' && row.equipped_decoration_id.trim()
+      ? row.equipped_decoration_id.trim()
+      : typeof shopPrefs?.equipped_decoration_id === 'string' &&
+        shopPrefs.equipped_decoration_id.trim()
+      ? shopPrefs.equipped_decoration_id.trim()
+      : null;
+  const rawProfileEffect =
+    typeof row.equipped_profile_effect_id === 'string' && row.equipped_profile_effect_id.trim()
+      ? row.equipped_profile_effect_id.trim()
+      : typeof shopPrefs?.equipped_profile_effect_id === 'string' &&
+        shopPrefs.equipped_profile_effect_id.trim()
+      ? shopPrefs.equipped_profile_effect_id.trim()
+      : null;
+  const rawLastClaim =
+    typeof row.last_coin_claim_at === 'string' && row.last_coin_claim_at.trim()
+      ? row.last_coin_claim_at.trim()
+      : typeof shopPrefs?.last_coin_claim_at === 'string' && shopPrefs.last_coin_claim_at.trim()
+      ? shopPrefs.last_coin_claim_at.trim()
+      : null;
+
   return {
     ...row,
     username: row.username?.trim() || fallbackUsername || null,
+    coins: Math.max(0, Math.floor(rawCoins)),
+    shards: Math.max(0, Math.floor(rawShards)),
+    equipped_decoration_id: rawEquipped,
+    equipped_profile_effect_id: rawProfileEffect,
+    last_coin_claim_at: rawLastClaim,
   };
 }
 
@@ -582,6 +732,39 @@ export async function fetchMyProfile(userId: string): Promise<Profile | null> {
   return normalizeClientProfile(data as Profile);
 }
 
+export async function fetchUserProfile(userId: string): Promise<Profile | null> {
+  if (!userId) return null;
+  const client = requireSupabaseClient();
+  try {
+    const map = await fetchPublicProfilesMap(client, [userId]);
+    const found = map.get(userId);
+    if (found) return found;
+  } catch {
+    // Fallback below
+  }
+  const fbUser = firebaseAuth?.currentUser;
+  if (fbUser) {
+    try {
+      const idToken = await fbUser.getIdToken();
+      const res = await apiFetchWithRetry(
+        `/api/users/profile/${encodeURIComponent(userId)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${idToken}` },
+        },
+        { retries: 0, timeoutMs: 8_000 }
+      );
+      if (res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { user?: Profile };
+        if (body.user) return normalizeClientProfile(body.user);
+      }
+    } catch {
+      // Ignore fallback error
+    }
+  }
+  return null;
+}
+
 export async function updateMyProfile(
   userId: string,
   updates: Partial<
@@ -594,7 +777,6 @@ export async function updateMyProfile(
       | 'avatar_url'
       | 'banner_url'
       | 'push_token'
-      | 'flick_id'
       | 'privacy_profile'
       | 'show_online_status'
       | 'notification_prefs'
@@ -608,12 +790,32 @@ export async function updateMyProfile(
     last_seen_at: new Date().toISOString(),
   };
 
-  if (typeof updates.flick_id === 'string') {
-    const normalized = normalizeFlickId(updates.flick_id);
-    if (!isValidFlickId(normalized)) {
-      throw new Error('FLICK ID must match FLICK-XXXX (4-12 alphanumeric chars).');
+  if (updates.notification_prefs && typeof updates.notification_prefs === 'object') {
+    const { data: currentRow } = await client
+      .from('profiles')
+      .select('notification_prefs')
+      .eq('id', userId)
+      .maybeSingle();
+
+    const existingPrefs =
+      currentRow?.notification_prefs && typeof currentRow.notification_prefs === 'object'
+        ? (currentRow.notification_prefs as Record<string, unknown>)
+        : {};
+
+    const mergedPrefs: Record<string, unknown> = {
+      ...existingPrefs,
+      ...(updates.notification_prefs as unknown as Record<string, unknown>),
+    };
+    if (typeof existingPrefs.username === 'string' && existingPrefs.username.trim()) {
+      mergedPrefs.username = existingPrefs.username.trim();
     }
-    payload.flick_id = normalized;
+    if (existingPrefs.shop && typeof existingPrefs.shop === 'object') {
+      mergedPrefs.shop = existingPrefs.shop;
+    }
+    if (typeof existingPrefs.date_of_birth === 'string' && existingPrefs.date_of_birth.trim()) {
+      mergedPrefs.date_of_birth = existingPrefs.date_of_birth.trim();
+    }
+    payload.notification_prefs = mergedPrefs;
   }
 
   const { data, error } = await client
@@ -631,14 +833,18 @@ export async function updateMyProfile(
   const fbUser = firebaseAuth?.currentUser;
   if (fbUser) {
     const idToken = await fbUser.getIdToken();
-    const res = await fetch(resolveApiUrl('/api/profile'), {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
+    const res = await apiFetchWithRetry(
+      '/api/profile',
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify(payload),
       },
-      body: JSON.stringify(payload),
-    });
+      { retries: 1, timeoutMs: 12_000 }
+    );
     const body = (await res.json().catch(() => ({}))) as { profile?: Profile; error?: string };
     if (res.ok && body.profile) {
       return normalizeClientProfile(body.profile);
@@ -659,111 +865,446 @@ export async function updatePresenceStatus(userId: string, status: UserStatus) {
     .eq('id', userId);
 }
 
+const PUBLIC_PROFILE_COLUMNS_LEGACY =
+  'id, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, last_seen_at, created_at';
+const PUBLIC_PROFILE_COLUMNS_PRE_018 =
+  'id, username, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, equipped_decoration_id, last_seen_at, created_at';
 const PUBLIC_PROFILE_COLUMNS =
-  'id, flick_id, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, last_seen_at, created_at';
-const PUBLIC_PROFILE_COLUMNS_WITH_USERNAME =
-  'id, username, flick_id, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, last_seen_at, created_at';
+  'id, username, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, equipped_decoration_id, equipped_profile_effect_id, last_seen_at, created_at';
+
+async function fetchBackendProfilesByIdsFallback(ids: string[]): Promise<Map<string, Profile>> {
+  const fbUser = firebaseAuth?.currentUser;
+  if (!fbUser || ids.length === 0) return new Map();
+  try {
+    const idToken = await fbUser.getIdToken();
+    const res = await apiFetchWithRetry(
+      '/api/users/profiles',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ ids }),
+      },
+      { retries: 0, timeoutMs: 8_000 }
+    );
+    if (!res.ok) return new Map();
+    const body = (await res.json().catch(() => ({}))) as { profiles?: Profile[] };
+    const profiles = Array.isArray(body.profiles) ? body.profiles : [];
+    return new Map(profiles.map((p) => [p.id, normalizeClientProfile(p)]));
+  } catch {
+    return new Map();
+  }
+}
 
 async function fetchPublicProfilesMap(
   client: NonNullable<typeof supabase>,
   ids: string[]
 ): Promise<Map<string, Profile>> {
-  if (ids.length === 0) return new Map();
-  const withUsername = await client
-    .from('profiles_public')
-    .select(PUBLIC_PROFILE_COLUMNS_WITH_USERNAME)
-    .in('id', ids);
+  const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+  if (uniqueIds.length === 0) return new Map();
 
-  if (!withUsername.error) {
-    return new Map(((withUsername.data ?? []) as Profile[]).map((p) => [p.id, p]));
+  const map = new Map<string, Profile>();
+  try {
+    const withEffects = await client
+      .from('profiles_public')
+      .select(PUBLIC_PROFILE_COLUMNS)
+      .in('id', uniqueIds);
+
+    if (!withEffects.error) {
+      for (const p of (withEffects.data ?? []) as Profile[]) {
+        map.set(p.id, normalizeClientProfile(p));
+      }
+    } else {
+      const pre018 = await client
+        .from('profiles_public')
+        .select(PUBLIC_PROFILE_COLUMNS_PRE_018)
+        .in('id', uniqueIds);
+      if (!pre018.error) {
+        for (const p of (pre018.data ?? []) as Profile[]) {
+          map.set(p.id, normalizeClientProfile(p));
+        }
+      } else {
+        const { data, error } = await client
+          .from('profiles_public')
+          .select(PUBLIC_PROFILE_COLUMNS_LEGACY)
+          .in('id', uniqueIds);
+        if (error) throw error;
+        for (const p of (data ?? []) as Profile[]) {
+          map.set(p.id, normalizeClientProfile(p));
+        }
+      }
+    }
+  } catch {
+    // Fallback below will populate missing profiles via verified backend endpoint
   }
 
-  const { data, error } = await client
-    .from('profiles_public')
-    .select(PUBLIC_PROFILE_COLUMNS)
-    .in('id', ids);
-  if (error) throw error;
-  return new Map(((data ?? []) as Profile[]).map((p) => [p.id, p]));
+  const missingIds = uniqueIds.filter((id) => !map.has(id));
+  if (missingIds.length > 0 && firebaseAuth?.currentUser) {
+    const backendMap = await fetchBackendProfilesByIdsFallback(missingIds);
+    for (const [id, profile] of backendMap.entries()) {
+      map.set(id, profile);
+    }
+  }
+
+  return map;
 }
 
-export async function searchProfileByFlickId(query: string): Promise<Profile[]> {
+function escapePostgrestLikeValue(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+async function fetchBackendUserSearchFallback(cleanedUsername: string): Promise<Profile[] | null> {
+  const fbUser = firebaseAuth?.currentUser;
+  if (!fbUser) return null;
+  try {
+    const idToken = await fbUser.getIdToken();
+    const res = await apiFetchWithRetry(
+      `/api/users/search?q=${encodeURIComponent(cleanedUsername)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+        },
+      },
+      { retries: 0, timeoutMs: 8_000 }
+    );
+    if (!res.ok) return null;
+    const body = (await res.json().catch(() => ({}))) as { users?: Profile[] };
+    return Array.isArray(body.users) ? body.users.map((u) => normalizeClientProfile(u)) : [];
+  } catch {
+    return null;
+  }
+}
+
+async function fetchBackendDiscoverFallback(): Promise<Profile[] | null> {
+  const fbUser = firebaseAuth?.currentUser;
+  if (!fbUser) return null;
+  try {
+    const idToken = await fbUser.getIdToken();
+    const res = await apiFetchWithRetry(
+      '/api/users/discover',
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+        },
+      },
+      { retries: 0, timeoutMs: 8_000 }
+    );
+    if (!res.ok) return null;
+    const body = (await res.json().catch(() => ({}))) as { users?: Profile[] };
+    return Array.isArray(body.users) ? body.users.map((u) => normalizeClientProfile(u)) : [];
+  } catch {
+    return null;
+  }
+}
+
+export async function searchUsersByUsername(query: string): Promise<Profile[]> {
   const client = requireSupabaseClient();
-  const raw = query.trim();
-  const cleaned = raw.toUpperCase();
+  const cleaned = sanitizeUsernameSearchQuery(query);
   if (!cleaned) return [];
 
-  const withUsername = await client
-    .from('profiles_public')
-    .select(PUBLIC_PROFILE_COLUMNS_WITH_USERNAME)
-    .or(`username.ilike.%${raw}%,display_name.ilike.%${raw}%,flick_id.ilike.%${cleaned}%`)
-    .limit(15);
-
-  if (!withUsername.error) {
-    return (withUsername.data ?? []) as Profile[];
+  const validationError = validateUsernameSearchQuery(cleaned);
+  if (validationError) {
+    throw new Error(validationError);
   }
 
-  const { data, error } = await client
-    .from('profiles_public')
-    .select(PUBLIC_PROFILE_COLUMNS)
-    .or(`flick_id.ilike.%${cleaned}%,display_name.ilike.%${raw}%`)
-    .limit(15);
-  if (error) throw error;
-  return (data ?? []) as Profile[];
+  const escaped = escapePostgrestLikeValue(cleaned);
+  const [exactRes, partialRes] = await Promise.all([
+    client
+      .from('profiles_public')
+      .select(PUBLIC_PROFILE_COLUMNS)
+      .ilike('username', escaped)
+      .limit(10),
+    client
+      .from('profiles_public')
+      .select(PUBLIC_PROFILE_COLUMNS)
+      .ilike('username', `%${escaped}%`)
+      .limit(25),
+  ]);
+
+  const byId = new Map<string, Profile>();
+  let directQuerySucceeded = !exactRes.error || !partialRes.error;
+
+  for (const row of (exactRes.data ?? []) as Profile[]) {
+    const normalized = normalizeClientProfile(row);
+    if (normalized.username) byId.set(normalized.id, normalized);
+  }
+  for (const row of (partialRes.data ?? []) as Profile[]) {
+    const normalized = normalizeClientProfile(row);
+    if (normalized.username) byId.set(normalized.id, normalized);
+  }
+
+  // Fallback to verified backend profile search when profiles_public lacks the username column
+  // or when existing users have usernames recorded prior to Migration 008/012.
+  if (!directQuerySucceeded || byId.size === 0) {
+    const fallbackUsers = await fetchBackendUserSearchFallback(cleaned);
+    if (fallbackUsers) {
+      for (const user of fallbackUsers) {
+        if (user.username) byId.set(user.id, user);
+      }
+      directQuerySucceeded = true;
+    }
+  }
+
+  if (!directQuerySucceeded) {
+    throw exactRes.error || partialRes.error || new Error('Unable to search usernames.');
+  }
+
+  const lowerTerm = cleaned.toLowerCase();
+  return Array.from(byId.values())
+    .filter((row) => row.username && row.username.toLowerCase().includes(lowerTerm))
+    .sort((a, b) => {
+      const aUser = (a.username || '').toLowerCase();
+      const bUser = (b.username || '').toLowerCase();
+      const aExact = aUser === lowerTerm;
+      const bExact = bUser === lowerTerm;
+      if (aExact !== bExact) return aExact ? -1 : 1;
+
+      const aPrefix = aUser.startsWith(lowerTerm);
+      const bPrefix = bUser.startsWith(lowerTerm);
+      if (aPrefix !== bPrefix) return aPrefix ? -1 : 1;
+
+      const aOnline = a.status === 'online';
+      const bOnline = b.status === 'online';
+      if (aOnline !== bOnline) return aOnline ? -1 : 1;
+
+      return aUser.localeCompare(bUser);
+    });
 }
 
 export async function fetchRecommendedPlayers(currentUserId: string): Promise<Profile[]> {
   const client = requireSupabaseClient();
+  let rows: Profile[] = [];
+  let directSucceeded = false;
+
   const withUsername = await client
-    .from('profiles_public')
-    .select(PUBLIC_PROFILE_COLUMNS_WITH_USERNAME)
-    .neq('id', currentUserId)
-    .order('last_seen_at', { ascending: false })
-    .limit(12);
-
-  if (!withUsername.error) {
-    return (withUsername.data ?? []) as Profile[];
-  }
-
-  const { data, error } = await client
     .from('profiles_public')
     .select(PUBLIC_PROFILE_COLUMNS)
     .neq('id', currentUserId)
     .order('last_seen_at', { ascending: false })
-    .limit(12);
-  if (error) throw error;
-  return (data ?? []) as Profile[];
+    .limit(24);
+
+  if (!withUsername.error) {
+    rows = ((withUsername.data ?? []) as Profile[]).map((r) => normalizeClientProfile(r));
+    directSucceeded = true;
+  }
+
+  if (!directSucceeded || rows.length === 0) {
+    const fallback = await fetchBackendDiscoverFallback();
+    if (fallback) {
+      rows = fallback.filter((p) => p.id !== currentUserId);
+      directSucceeded = true;
+    }
+  }
+
+  if (!directSucceeded) {
+    const { data, error } = await client
+      .from('profiles_public')
+      .select(PUBLIC_PROFILE_COLUMNS_LEGACY)
+      .neq('id', currentUserId)
+      .order('last_seen_at', { ascending: false })
+      .limit(24);
+    if (error) throw error;
+    rows = ((data ?? []) as Profile[]).map((r) => normalizeClientProfile(r));
+  }
+
+  return rows.sort((a, b) => {
+    const aOnline = a.status === 'online';
+    const bOnline = b.status === 'online';
+    if (aOnline !== bOnline) return aOnline ? -1 : 1;
+    return b.last_seen_at.localeCompare(a.last_seen_at);
+  });
+}
+
+async function fetchBackendFriendshipsFallback(): Promise<Friendship[] | null> {
+  const fbUser = firebaseAuth?.currentUser;
+  if (!fbUser) return null;
+  try {
+    const idToken = await fbUser.getIdToken();
+    const res = await apiFetchWithRetry(
+      '/api/friendships',
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${idToken}` },
+      },
+      { retries: 0, timeoutMs: 8_000 }
+    );
+    if (!res.ok) return null;
+    const body = (await res.json().catch(() => ({}))) as { friendships?: Friendship[] };
+    if (!Array.isArray(body.friendships)) return null;
+    return body.friendships.map((f) => ({
+      ...f,
+      peer: f.peer ? normalizeClientProfile(f.peer) : undefined,
+    }));
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchFriendships(userId: string): Promise<Friendship[]> {
   const client = requireSupabaseClient();
-  const { data, error } = await client
-    .from('friendships')
-    .select('*')
-    .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`)
-    .order('updated_at', { ascending: false });
-  if (error) throw error;
+  let rows: Friendship[] = [];
+  let queryFailed = false;
 
-  const rows = (data ?? []) as Friendship[];
+  try {
+    const { data, error } = await client
+      .from('friendships')
+      .select('*')
+      .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`)
+      .order('updated_at', { ascending: false });
+    if (error) throw error;
+    rows = (data ?? []) as Friendship[];
+  } catch (err) {
+    queryFailed = true;
+    const backendRows = await fetchBackendFriendshipsFallback();
+    if (backendRows) return backendRows;
+    throw err;
+  }
+
   const peerIds = Array.from(
     new Set(rows.map((r) => (r.requester_id === userId ? r.addressee_id : r.requester_id)))
   );
   if (peerIds.length === 0) return rows;
 
   const map = await fetchPublicProfilesMap(client, peerIds);
-  return rows.map((row) => ({
+  const enriched = rows.map((row) => ({
     ...row,
     peer: map.get(row.requester_id === userId ? row.addressee_id : row.requester_id),
   }));
+
+  if (!queryFailed && enriched.some((r) => !r.peer) && firebaseAuth?.currentUser) {
+    const backendRows = await fetchBackendFriendshipsFallback();
+    if (backendRows && backendRows.length >= enriched.length) {
+      return backendRows;
+    }
+  }
+
+  return enriched;
+}
+
+function isRlsPolicyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  const msg =
+    'message' in err ? String((err as { message?: unknown }).message ?? '').toLowerCase() : '';
+  return (
+    code === '42501' ||
+    msg.includes('row-level security policy') ||
+    msg.includes('permission denied')
+  );
+}
+
+async function callVerifiedFriendshipsApi<T>(
+  path: string,
+  method: 'POST' | 'PATCH' | 'DELETE',
+  body?: Record<string, unknown>
+): Promise<T> {
+  const fbUser = firebaseAuth?.currentUser;
+  if (!fbUser) {
+    throw new Error('Authentication required. Please sign in again.');
+  }
+  const idToken = await fbUser.getIdToken();
+  const res = await apiFetchWithRetry(
+    path,
+    {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    },
+    { retries: 1, timeoutMs: 12_000 }
+  );
+  const parsed = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(parsed.error || 'Friend request operation failed.');
+  }
+  return parsed;
 }
 
 export async function sendFriendRequest(requesterId: string, targetUserId: string) {
+  if (!requesterId || !targetUserId) {
+    throw new Error('Both user IDs are required to send a friend request.');
+  }
+  if (requesterId === targetUserId) {
+    throw new Error('You cannot send a friend request to yourself.');
+  }
+
   const client = requireSupabaseClient();
+  const { data: existing, error: lookupErr } = await client
+    .from('friendships')
+    .select('*')
+    .or(
+      `and(requester_id.eq.${requesterId},addressee_id.eq.${targetUserId}),and(requester_id.eq.${targetUserId},addressee_id.eq.${requesterId})`
+    )
+    .maybeSingle();
+
+  if (lookupErr) {
+    if (isRlsPolicyError(lookupErr) && firebaseAuth?.currentUser) {
+      const res = await callVerifiedFriendshipsApi<{ friendship: Friendship }>(
+        '/api/friendships/request',
+        'POST',
+        { targetUserId }
+      );
+      return res.friendship;
+    }
+    throw lookupErr;
+  }
+
+  if (existing) {
+    const existingRow = existing as Friendship;
+    if (existingRow.status === 'accepted') {
+      throw new Error('You are already friends with this player.');
+    }
+    if (existingRow.status === 'pending') {
+      throw new Error(
+        existingRow.addressee_id === requesterId
+          ? 'This player already sent you a friend request. Check your incoming requests.'
+          : 'Friend request already sent.'
+      );
+    }
+    if (existingRow.status === 'blocked') {
+      throw new Error('Unable to send a friend request to this user.');
+    }
+    if (existingRow.status === 'declined') {
+      const { error: delErr } = await client
+        .from('friendships')
+        .delete()
+        .eq('id', existingRow.id);
+      if (delErr) {
+        if (isRlsPolicyError(delErr) && firebaseAuth?.currentUser) {
+          const res = await callVerifiedFriendshipsApi<{ friendship: Friendship }>(
+            '/api/friendships/request',
+            'POST',
+            { targetUserId }
+          );
+          return res.friendship;
+        }
+        throw delErr;
+      }
+    }
+  }
+
   const { data, error } = await client
     .from('friendships')
     .insert({ requester_id: requesterId, addressee_id: targetUserId, status: 'pending' })
     .select('*')
     .single();
-  if (error) throw error;
+  if (error) {
+    if (isRlsPolicyError(error) && firebaseAuth?.currentUser) {
+      const res = await callVerifiedFriendshipsApi<{ friendship: Friendship }>(
+        '/api/friendships/request',
+        'POST',
+        { targetUserId }
+      );
+      return res.friendship;
+    }
+    throw error;
+  }
   return data as Friendship;
 }
 
@@ -782,12 +1323,24 @@ export async function blockUser(requesterId: string, targetUserId: string) {
       .from('friendships')
       .update({ requester_id: requesterId, addressee_id: targetUserId, status: 'blocked' })
       .eq('id', existing.id);
-    if (error) throw error;
+    if (error) {
+      if (isRlsPolicyError(error) && firebaseAuth?.currentUser) {
+        await callVerifiedFriendshipsApi('/api/friendships/block', 'POST', { targetUserId });
+        return;
+      }
+      throw error;
+    }
   } else {
     const { error } = await client
       .from('friendships')
       .insert({ requester_id: requesterId, addressee_id: targetUserId, status: 'blocked' });
-    if (error) throw error;
+    if (error) {
+      if (isRlsPolicyError(error) && firebaseAuth?.currentUser) {
+        await callVerifiedFriendshipsApi('/api/friendships/block', 'POST', { targetUserId });
+        return;
+      }
+      throw error;
+    }
   }
 }
 
@@ -798,20 +1351,42 @@ export async function respondFriendRequest(
   const client = requireSupabaseClient();
   if (action === 'declined') {
     const { error } = await client.from('friendships').delete().eq('id', friendshipId);
-    if (error) throw error;
+    if (error) {
+      if (isRlsPolicyError(error) && firebaseAuth?.currentUser) {
+        await callVerifiedFriendshipsApi(`/api/friendships/${encodeURIComponent(friendshipId)}`, 'PATCH', {
+          action,
+        });
+        return;
+      }
+      throw error;
+    }
     return;
   }
   const { error } = await client
     .from('friendships')
     .update({ status: action })
     .eq('id', friendshipId);
-  if (error) throw error;
+  if (error) {
+    if (isRlsPolicyError(error) && firebaseAuth?.currentUser) {
+      await callVerifiedFriendshipsApi(`/api/friendships/${encodeURIComponent(friendshipId)}`, 'PATCH', {
+        action,
+      });
+      return;
+    }
+    throw error;
+  }
 }
 
 export async function removeFriendship(friendshipId: string) {
   const client = requireSupabaseClient();
   const { error } = await client.from('friendships').delete().eq('id', friendshipId);
-  if (error) throw error;
+  if (error) {
+    if (isRlsPolicyError(error) && firebaseAuth?.currentUser) {
+      await callVerifiedFriendshipsApi(`/api/friendships/${encodeURIComponent(friendshipId)}`, 'DELETE');
+      return;
+    }
+    throw error;
+  }
 }
 
 export async function createOrGetDm(targetUserId: string): Promise<string> {
@@ -1082,10 +1657,14 @@ async function fetchGroupApi<T>(path: string, init: RequestInit = {}): Promise<T
     if (init.body && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
     }
-    return fetch(resolveApiUrl(`/api/groups${path}`), {
-      ...init,
-      headers,
-    });
+    return apiFetchWithRetry(
+      `/api/groups${path}`,
+      {
+        ...init,
+        headers,
+      },
+      { retries: 1, timeoutMs: 15_000 }
+    );
   };
 
   let res = await send(false);
@@ -1437,7 +2016,7 @@ export async function sendMessage(params: {
   messageType?: 'text' | 'announcement';
   replyToId?: string | null;
   attachmentFile?: File | null;
-  voiceBlob?: { file: File; durationSeconds: number } | null;
+  voiceBlob?: { file: File; durationSeconds: number; waveformPeaks?: number[] } | null;
 }): Promise<Message> {
   const client = requireSupabaseClient();
   let messageType: Message['message_type'] = params.messageType ?? 'text';
@@ -1446,6 +2025,8 @@ export async function sendMessage(params: {
   let attachmentMime: string | null = null;
   let attachmentSize: number | null = null;
   let durationSeconds: number | null = null;
+  let waveformPeaks: number[] | null = null;
+  let uploadedVoicePath: string | null = null;
 
   if (params.voiceBlob) {
     const check = validateAttachmentFile(params.voiceBlob.file, 'voice');
@@ -1453,17 +2034,28 @@ export async function sendMessage(params: {
 
     const ext = params.voiceBlob.file.name.split('.').pop() || 'webm';
     const path = `${params.conversationId}/${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
+    const cleanMime = (params.voiceBlob.file.type || 'audio/webm').split(';')[0]?.trim() || 'audio/webm';
     const { error: uploadErr } = await client.storage
       .from('voice-messages')
-      .upload(path, params.voiceBlob.file, { cacheControl: '3600', upsert: false });
+      .upload(path, params.voiceBlob.file, {
+        cacheControl: '3600',
+        upsert: false,
+        contentType: cleanMime,
+      });
     if (uploadErr) throw uploadErr;
 
+    uploadedVoicePath = path;
     messageType = 'voice';
     attachmentUrl = `storage://voice-messages/${path}`;
     attachmentName = params.voiceBlob.file.name;
-    attachmentMime = params.voiceBlob.file.type;
+    attachmentMime = cleanMime;
     attachmentSize = params.voiceBlob.file.size;
-    durationSeconds = params.voiceBlob.durationSeconds;
+    durationSeconds = Math.max(1, Math.round(params.voiceBlob.durationSeconds));
+    if (Array.isArray(params.voiceBlob.waveformPeaks) && params.voiceBlob.waveformPeaks.length > 0) {
+      waveformPeaks = params.voiceBlob.waveformPeaks
+        .slice(0, 64)
+        .map((n) => Math.max(0.08, Math.min(1, Number(Number(n).toFixed(3)) || 0.15)));
+    }
   } else if (params.attachmentFile) {
     const check = validateAttachmentFile(params.attachmentFile, 'chat');
     if (!check.ok) throw new Error(check.error);
@@ -1497,6 +2089,7 @@ export async function sendMessage(params: {
     attachment_size: attachmentSize,
     duration_seconds: durationSeconds,
     reply_to_id: params.replyToId ?? null,
+    ...(waveformPeaks ? { waveform_peaks: waveformPeaks } : {}),
     ...(params.channelId ? { channel_id: params.channelId } : {}),
   };
 
@@ -1505,15 +2098,24 @@ export async function sendMessage(params: {
     .insert(insertPayload)
     .select('*')
     .single();
-  if (error && params.channelId && isMissingSchemaObjectError(error)) {
-    delete insertPayload.channel_id;
+  if (error && isMissingSchemaObjectError(error)) {
+    if (params.channelId) delete insertPayload.channel_id;
+    if (waveformPeaks) delete insertPayload.waveform_peaks;
     const retry = await client.from('messages').insert(insertPayload).select('*').single();
     data = retry.data;
     error = retry.error;
   }
-  if (error) throw error;
+  if (error) {
+    if (uploadedVoicePath) {
+      await client.storage.from('voice-messages').remove([uploadedVoicePath]).catch(() => {});
+    }
+    throw error;
+  }
 
   const created = data as Message;
+  if (waveformPeaks && !created.waveform_peaks) {
+    created.waveform_peaks = waveformPeaks;
+  }
   if (created.attachment_url?.startsWith('storage://chat-media/')) {
     const objectPath = created.attachment_url.replace('storage://chat-media/', '');
     const { data: signed } = await client.storage.from('chat-media').createSignedUrl(objectPath, 3600);
@@ -1703,13 +2305,26 @@ export async function updateGroupSettings(
   updates: Partial<
     Pick<
       Conversation,
-      'name' | 'description' | 'is_public' | 'icon_url' | 'banner_url' | 'voice_room_enabled' | 'announcements_only'
+      | 'name'
+      | 'description'
+      | 'is_public'
+      | 'icon_url'
+      | 'banner_url'
+      | 'voice_room_enabled'
+      | 'announcements_only'
+      | 'discoverable'
+      | 'require_approval'
+      | 'privacy_level'
+      | 'default_notifications'
+      | 'slowmode_seconds'
     >
   >
 ) {
-  const client = requireSupabaseClient();
-  const { error } = await client.from('conversations').update(updates).eq('id', conversationId);
-  if (error) throw error;
+  const res = await fetchGroupApi<{ group: Conversation }>(`/${encodeURIComponent(conversationId)}/settings`, {
+    method: 'PATCH',
+    body: JSON.stringify(updates),
+  });
+  return res.group;
 }
 
 export async function updateMemberRole(
@@ -1717,6 +2332,17 @@ export async function updateMemberRole(
   targetUserId: string,
   role: GroupRole
 ) {
+  if (firebaseAuth?.currentUser) {
+    try {
+      await patchGroupMember(conversationId, targetUserId, { role });
+      return;
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status && status < 500) {
+        throw err;
+      }
+    }
+  }
   const client = requireSupabaseClient();
   const { error } = await client
     .from('conversation_members')
@@ -2218,3 +2844,103 @@ export async function forwardMessageToTarget(
   );
   return res.message;
 }
+
+async function fetchShopApi<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const send = async (forceRefresh: boolean) => {
+    const token = await getFreshFirebaseIdToken(forceRefresh);
+    if (!token) {
+      throw new Error('Authentication required. Please sign in again.');
+    }
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      ...((init.headers as Record<string, string>) || {}),
+    };
+    if (init.body && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+    return apiFetchWithRetry(
+      `/api/shop${path}`,
+      {
+        ...init,
+        headers,
+      },
+      { retries: 1, timeoutMs: 15_000 }
+    );
+  };
+
+  let res = await send(false);
+  if (res.status === 401) {
+    res = await send(true);
+  }
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
+  if (!res.ok) {
+    const err = new Error(data.error || `Request failed (${res.status}).`) as Error & {
+      status?: number;
+      code?: string;
+    };
+    err.status = res.status;
+    err.code = data.code;
+    throw err;
+  }
+  return data;
+}
+
+export async function fetchShopState(): Promise<ShopStatePayload> {
+  return fetchShopApi<ShopStatePayload>('/state');
+}
+
+export async function purchaseDecoration(decorationId: string): Promise<{
+  coins: number;
+  ownedDecorationIds: string[];
+  equippedDecorationId: string | null;
+  inventory: UserDecoration[];
+  decoration: AvatarDecoration;
+}> {
+  return fetchShopApi('/purchase', {
+    method: 'POST',
+    body: JSON.stringify({ decorationId }),
+  });
+}
+
+export async function equipDecoration(decorationId: string | null): Promise<{
+  equippedDecorationId: string | null;
+}> {
+  return fetchShopApi('/equip', {
+    method: 'POST',
+    body: JSON.stringify({ decorationId }),
+  });
+}
+
+export async function claimDailyCoins(): Promise<{
+  coins: number;
+  awarded: number;
+  lastCoinClaimAt: string;
+  nextClaimAt: string;
+}> {
+  return fetchShopApi('/claim-coins', {
+    method: 'POST',
+  });
+}
+
+export async function purchaseProfileEffect(effectId: string): Promise<{
+  coins: number;
+  ownedProfileEffectIds: string[];
+  equippedProfileEffectId: string | null;
+  inventory: import('../types/flick').UserProfileEffect[];
+  effect: import('../types/flick').ProfileEffect;
+}> {
+  return fetchShopApi('/effects/purchase', {
+    method: 'POST',
+    body: JSON.stringify({ effectId }),
+  });
+}
+
+export async function equipProfileEffect(effectId: string | null): Promise<{
+  equippedProfileEffectId: string | null;
+}> {
+  return fetchShopApi('/effects/equip', {
+    method: 'POST',
+    body: JSON.stringify({ effectId }),
+  });
+}
+
