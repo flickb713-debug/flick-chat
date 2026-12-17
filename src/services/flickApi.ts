@@ -528,9 +528,10 @@ export async function signInWithGoogle(): Promise<{
       await initializeSupabaseFromRuntime();
       const webClientId =
         getGoogleWebClientId() ||
-        ((import.meta.env.VITE_GOOGLE_WEB_CLIENT_ID as string | undefined)?.trim() ?? '');
+        ((import.meta.env.VITE_GOOGLE_WEB_CLIENT_ID as string | undefined)?.trim() ?? '') ||
+        '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com';
 
-      const nativeCred = await nativeGoogleSignIn(webClientId || undefined);
+      const nativeCred = await nativeGoogleSignIn(webClientId);
       const credential = GoogleAuthProvider.credential(nativeCred.idToken);
       const result = await signInWithCredential(auth, credential);
       const info = getAdditionalUserInfo(result);
@@ -547,12 +548,29 @@ export async function signInWithGoogle(): Promise<{
       const errObj = err as { code?: unknown; message?: unknown };
       const code = typeof errObj?.code === 'string' ? errObj.code : '';
       const msg = err instanceof Error ? err.message : String(errObj?.message ?? '');
-      if (code === 'CANCELLED' || msg.toLowerCase().includes('cancel')) {
+
+      const isGenuineCancellation =
+        code === 'CANCELLED' &&
+        !msg.toLowerCase().includes('developer') &&
+        !msg.toLowerCase().includes('config') &&
+        !msg.toLowerCase().includes('10:') &&
+        !msg.toLowerCase().includes('sha') &&
+        !msg.toLowerCase().includes('client');
+
+      if (isGenuineCancellation) {
         throw new Error('Google sign-in was cancelled.');
       }
+
+      console.error('[GoogleAuth] Native Android Google Sign-In failure diagnostic:', {
+        code,
+        message: msg,
+        timestamp: new Date().toISOString(),
+      });
+
       throw new Error(formatNetworkFetchError(formatFirebaseAuthError(err), 'Google Sign-In'));
     }
   }
+
 
   try {
     const result = await signInWithPopup(auth, googleAuthProvider);

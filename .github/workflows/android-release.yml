@@ -61,14 +61,21 @@ jobs:
             exit 1
           fi
 
-          if [ -z "${VITE_API_BASE_URL:-}" ]; then
-            echo "::warning::VITE_API_BASE_URL is not set in GitHub Actions secrets or variables. Set VITE_API_BASE_URL to your EthioDeploy backend URL so Android API calls succeed."
+          if [ -z "${VITE_API_BASE_URL:-}" ] || [[ "${VITE_API_BASE_URL:-}" =~ prime[-_]flick ]]; then
+            echo "::notice::Using official FLICK CHAT backend: https://flick-chat.ethiodeploy.app"
+            echo "VITE_API_BASE_URL=https://flick-chat.ethiodeploy.app" >> "$GITHUB_ENV"
+            VITE_API_BASE_URL="https://flick-chat.ethiodeploy.app"
           elif [[ ! "${VITE_API_BASE_URL}" =~ ^https?:// ]]; then
             echo "::error::Invalid VITE_API_BASE_URL format (must start with http:// or https://)."
             exit 1
           elif [[ "${VITE_API_BASE_URL}" =~ ^https?://ais-(dev|pre)-.*\.run\.app ]]; then
             echo "::error::VITE_API_BASE_URL points to an AI Studio preview URL, which redirects to Google login and cannot work in an Android APK. Use your production EthioDeploy URL instead."
             exit 1
+          fi
+
+          if [ -z "${VITE_GOOGLE_WEB_CLIENT_ID:-}" ] || [[ "${VITE_GOOGLE_WEB_CLIENT_ID:-}" == *"placeholder"* ]]; then
+            echo "::notice::Injecting production Google Web Client ID: 41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com"
+            echo "VITE_GOOGLE_WEB_CLIENT_ID=41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com" >> "$GITHUB_ENV"
           fi
 
           echo "Public Vite build configuration verified (Supabase + Firebase present; server-only secrets excluded)."
@@ -81,15 +88,14 @@ jobs:
           VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET || vars.VITE_FIREBASE_STORAGE_BUCKET }}
           VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID || vars.VITE_FIREBASE_MESSAGING_SENDER_ID }}
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID || vars.VITE_FIREBASE_APP_ID }}
-          VITE_GOOGLE_WEB_CLIENT_ID: ${{ secrets.VITE_GOOGLE_WEB_CLIENT_ID || vars.VITE_GOOGLE_WEB_CLIENT_ID }}
+          VITE_GOOGLE_WEB_CLIENT_ID: ${{ env.VITE_GOOGLE_WEB_CLIENT_ID || secrets.VITE_GOOGLE_WEB_CLIENT_ID || vars.VITE_GOOGLE_WEB_CLIENT_ID || '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com' }}
         run: node scripts/generate-google-services.cjs
-
 
       - name: Build Web Application
         env:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
-          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
+          VITE_API_BASE_URL: ${{ env.VITE_API_BASE_URL || secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL || 'https://flick-chat.ethiodeploy.app' }}
           VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY || vars.VITE_FIREBASE_API_KEY }}
           VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN || vars.VITE_FIREBASE_AUTH_DOMAIN }}
           VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID || vars.VITE_FIREBASE_PROJECT_ID }}
@@ -97,8 +103,9 @@ jobs:
           VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID || vars.VITE_FIREBASE_MESSAGING_SENDER_ID }}
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID || vars.VITE_FIREBASE_APP_ID }}
           VITE_FIREBASE_MEASUREMENT_ID: ${{ secrets.VITE_FIREBASE_MEASUREMENT_ID || vars.VITE_FIREBASE_MEASUREMENT_ID }}
-          VITE_GOOGLE_WEB_CLIENT_ID: ${{ secrets.VITE_GOOGLE_WEB_CLIENT_ID || vars.VITE_GOOGLE_WEB_CLIENT_ID }}
+          VITE_GOOGLE_WEB_CLIENT_ID: ${{ env.VITE_GOOGLE_WEB_CLIENT_ID || secrets.VITE_GOOGLE_WEB_CLIENT_ID || vars.VITE_GOOGLE_WEB_CLIENT_ID || '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com' }}
         run: npm run build
+
 
       - name: Sync Capacitor Android
         run: npx cap sync android

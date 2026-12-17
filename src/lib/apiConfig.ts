@@ -1,10 +1,19 @@
 import { Capacitor } from '@capacitor/core';
 
 const AI_STUDIO_PREVIEW_HOST_RE = /^ais-(dev|pre)-.*\.run\.app$/i;
+export const DEFAULT_FLICK_API_BASE_URL = 'https://flick-chat.ethiodeploy.app';
+
+export function isObsoleteBackendUrl(url: string | undefined | null): boolean {
+  if (!url) return false;
+  return /prime[-_]flick/i.test(url);
+}
 
 function normalizeBaseUrl(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
   if (!trimmed) return '';
+  if (isObsoleteBackendUrl(trimmed)) {
+    return DEFAULT_FLICK_API_BASE_URL;
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
@@ -34,12 +43,13 @@ export function isNativeApp(): boolean {
 }
 
 export function getApiBaseUrl(): string {
-  const normalized = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL as string | undefined);
-  if (!normalized) {
-    return 'https://flick-chat.ethiodeploy.app';
+  const raw = import.meta.env.VITE_API_BASE_URL as string | undefined;
+  const normalized = normalizeBaseUrl(raw);
+  if (!normalized || isObsoleteBackendUrl(normalized)) {
+    return DEFAULT_FLICK_API_BASE_URL;
   }
   if (isNativeApp() && isAiStudioPreviewUrl(normalized)) {
-    return 'https://flick-chat.ethiodeploy.app';
+    return DEFAULT_FLICK_API_BASE_URL;
   }
   return normalized;
 }
@@ -48,10 +58,26 @@ export function resolveApiUrl(path: string): string {
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const baseUrl = getApiBaseUrl();
   if (isNativeApp()) {
-    return `${baseUrl || 'https://flick-chat.ethiodeploy.app'}${normalizedPath}`;
+    return `${baseUrl || DEFAULT_FLICK_API_BASE_URL}${normalizedPath}`;
   }
   return normalizedPath;
 }
+
+export function getApiDiagnosticInfo(): {
+  resolvedBaseUrl: string;
+  isNative: boolean;
+  isDefault: boolean;
+  targetBackend: string;
+} {
+  const resolvedBaseUrl = getApiBaseUrl();
+  return {
+    resolvedBaseUrl,
+    isNative: isNativeApp(),
+    isDefault: resolvedBaseUrl === DEFAULT_FLICK_API_BASE_URL,
+    targetBackend: DEFAULT_FLICK_API_BASE_URL,
+  };
+}
+
 
 export function formatNetworkFetchError(err: unknown, contextLabel = 'FLICK CHAT backend'): string {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {

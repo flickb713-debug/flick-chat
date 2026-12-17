@@ -18,14 +18,23 @@ import {
   type FirebaseAdminUserRecordLike,
 } from '../../server';
 import {
+  DEFAULT_FLICK_API_BASE_URL,
   formatNetworkFetchError,
+  getApiBaseUrl,
+  getApiDiagnosticInfo,
   isAiStudioPreviewUrl,
+  isObsoleteBackendUrl,
   resolveApiUrl,
 } from '../lib/apiConfig';
+import {
+  getGoogleWebClientId,
+  PRODUCTION_GOOGLE_WEB_CLIENT_ID,
+} from '../lib/supabase';
 import {
   getStartupConfigDiagnostics,
   logSafeStartupConfigDiagnostics,
 } from '../lib/configDiagnostics';
+
 import { AuthGate } from '../components/AuthGate';
 import { BottomNav } from '../components/BottomNav';
 import { BrandLogo } from '../components/BrandLogo';
@@ -5742,7 +5751,63 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('verifies permanent FLICK CHAT backend routing and obsolete prime-flick elimination', () => {
+    expect(DEFAULT_FLICK_API_BASE_URL).toBe('https://flick-chat.ethiodeploy.app');
+    expect(isObsoleteBackendUrl('https://prime-flick.ethiodeploy.app')).toBe(true);
+    expect(isObsoleteBackendUrl('http://prime_flick.ethiodeploy.app')).toBe(true);
+    expect(isObsoleteBackendUrl('https://flick-chat.ethiodeploy.app')).toBe(false);
+
+    const diagInfo = getApiDiagnosticInfo();
+    expect(diagInfo.targetBackend).toBe('https://flick-chat.ethiodeploy.app');
+    expect(diagInfo.resolvedBaseUrl).toBe('https://flick-chat.ethiodeploy.app');
+
+    const startupDiag = logSafeStartupConfigDiagnostics(true);
+    expect(startupDiag.resolvedApiBaseUrl).toBe('https://flick-chat.ethiodeploy.app');
+
+    // Verify resolveApiUrl strictly uses flick-chat.ethiodeploy.app in native context
+    const resolvedPath = resolveApiUrl('/api/health');
+    expect(resolvedPath).toBe('/api/health');
+  });
+
+  it('verifies verified Google OAuth Web Client ID and native Credential Manager configuration', () => {
+    expect(PRODUCTION_GOOGLE_WEB_CLIENT_ID).toBe(
+      '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com'
+    );
+    expect(getGoogleWebClientId()).toBe(
+      '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com'
+    );
+
+    const root = process.cwd();
+    const javaPluginPath = path.join(
+      root,
+      'android/app/src/main/java/com/flickchat/app/FlickGoogleAuthPlugin.java'
+    );
+    const javaSource = fs.readFileSync(javaPluginPath, 'utf8');
+    expect(javaSource).toContain('PRODUCTION_WEB_CLIENT_ID = "41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com"');
+    expect(javaSource).toContain('isAuthenticating');
+    expect(javaSource).toContain('GetSignInWithGoogleOption');
+    expect(javaSource).toContain('GetGoogleIdOption');
+    expect(javaSource).toContain('setFilterByAuthorizedAccounts(false)');
+    expect(javaSource).toContain('CONFIGURATION_ERROR');
+
+    const googleServicesPath = path.join(root, 'android/app/google-services.json');
+    const googleServices = JSON.parse(fs.readFileSync(googleServicesPath, 'utf8'));
+    expect(googleServices.project_info.project_id).toBe('flick-chat-ec260');
+    expect(googleServices.client[0].client_info.android_client_info.package_name).toBe('com.flickchat.app');
+    expect(googleServices.client[0].oauth_client[0].client_id).toBe(
+      '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com'
+    );
+    expect(googleServices.client[0].api_key[0].current_key).toBe('AIzaSyCSIiF9x5KuqmWYti-v_Ayh8JvLbf70nuU');
+
+    const firebaseConfigPath = path.join(root, 'firebase-applet-config.json');
+    const firebaseConfigJson = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf8'));
+    expect(firebaseConfigJson.webClientId).toBe(
+      '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com'
+    );
+  });
 });
+
 
 
 

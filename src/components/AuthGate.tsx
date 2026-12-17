@@ -633,16 +633,23 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       }
     } catch (err) {
       onPendingAuthSuccess(false);
-      setError(
-        formatNetworkFetchError(
-          err instanceof Error ? err.message : 'Google sign-in failed or was cancelled.',
-          'Google Sign-In'
-        )
-      );
+      const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+      if (rawMsg === 'Google sign-in was cancelled.') {
+        // User intentionally cancelled or dismissed the Google account picker
+        setError(null);
+      } else {
+        setError(
+          formatNetworkFetchError(
+            rawMsg || 'Google sign-in failed. Please try again.',
+            'Google Sign-In'
+          )
+        );
+      }
     } finally {
       submitLockRef.current = false;
       setGoogleLoading(false);
     }
+
   };
 
   const primaryWhiteBtnClass =

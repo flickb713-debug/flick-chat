@@ -11,6 +11,7 @@ export interface StartupConfigDiagnostics {
   supabaseConfigured: boolean;
   nativePlatform: boolean;
   apiBaseConfigured: boolean;
+  resolvedApiBaseUrl: string;
   missingPublicEnvVars: string[];
   missingNativeEnvVars: string[];
 }
@@ -37,7 +38,8 @@ export function getStartupConfigDiagnostics(): StartupConfigDiagnostics {
   }
 
   const nativePlatform = isNativeApp();
-  const apiBaseConfigured = !nativePlatform || Boolean(getApiBaseUrl());
+  const resolvedApiBaseUrl = getApiBaseUrl();
+  const apiBaseConfigured = !nativePlatform || Boolean(resolvedApiBaseUrl);
   if (nativePlatform && !apiBaseConfigured) {
     missingNativeEnvVars.push('VITE_API_BASE_URL');
   }
@@ -47,6 +49,7 @@ export function getStartupConfigDiagnostics(): StartupConfigDiagnostics {
     supabaseConfigured: isSupabaseConfigured,
     nativePlatform,
     apiBaseConfigured,
+    resolvedApiBaseUrl,
     missingPublicEnvVars,
     missingNativeEnvVars,
   };
@@ -58,12 +61,12 @@ export function logSafeStartupConfigDiagnostics(force = false): StartupConfigDia
   const diag = getStartupConfigDiagnostics();
   if (!hasLoggedStartupDiagnostics || force) {
     hasLoggedStartupDiagnostics = true;
-    // Strictly logs booleans and missing variable NAMES only — never logs keys, URLs, or secrets
     const logFn =
       diag.firebaseConfigured && diag.supabaseConfigured && diag.apiBaseConfigured
         ? console.info
         : console.warn;
     logFn('[FLICK Config]', {
+      resolvedApiBaseUrl: diag.resolvedApiBaseUrl,
       firebaseConfigured: diag.firebaseConfigured,
       supabaseConfigured: diag.supabaseConfigured,
       nativePlatform: diag.nativePlatform,
@@ -74,3 +77,4 @@ export function logSafeStartupConfigDiagnostics(force = false): StartupConfigDia
   }
   return diag;
 }
+

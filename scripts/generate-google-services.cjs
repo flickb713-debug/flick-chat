@@ -19,7 +19,8 @@ function generateGoogleServices() {
   const apiKey = firebaseConfig.apiKey || process.env.VITE_FIREBASE_API_KEY || 'AIzaSyCSIiF9x5KuqmWYti-v_Ayh8JvLbf70nuU';
   
   const projectNumber = messagingSenderId;
-  const webClientId = process.env.VITE_GOOGLE_WEB_CLIENT_ID || `${projectNumber}-placeholder.apps.googleusercontent.com`;
+  const webClientId = process.env.VITE_GOOGLE_WEB_CLIENT_ID || firebaseConfig.webClientId || '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com';
+
 
   const googleServicesJson = {
     "project_info": {

@@ -949,8 +949,9 @@ export function createApiRouter(
     const googleWebClientId = (
       process.env.VITE_GOOGLE_WEB_CLIENT_ID ||
       process.env.GOOGLE_WEB_CLIENT_ID ||
-      ''
+      '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com'
     ).trim();
+
 
     res.json({
       supabaseUrl: validUrl,

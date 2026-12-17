@@ -27,12 +27,17 @@ function isValidAnonKey(key: string): boolean {
 
 let activeUrl = isValidSupabaseUrl(rawUrl) ? rawUrl : '';
 let activeAnonKey = isValidAnonKey(rawAnonKey) ? rawAnonKey : '';
+export const PRODUCTION_GOOGLE_WEB_CLIENT_ID =
+  '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com';
+
 let activeGoogleWebClientId =
-  ((import.meta.env.VITE_GOOGLE_WEB_CLIENT_ID as string | undefined)?.trim() ?? '');
+  ((import.meta.env.VITE_GOOGLE_WEB_CLIENT_ID as string | undefined)?.trim() ?? '') ||
+  PRODUCTION_GOOGLE_WEB_CLIENT_ID;
 
 export function getGoogleWebClientId(): string {
-  return activeGoogleWebClientId;
+  return activeGoogleWebClientId || PRODUCTION_GOOGLE_WEB_CLIENT_ID;
 }
+
 
 export function hasValidSupabaseUrl(): boolean {
   return isValidSupabaseUrl(activeUrl);
