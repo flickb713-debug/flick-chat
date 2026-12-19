@@ -5,7 +5,6 @@ import {
   ArrowRight,
   BadgeCheck,
   Camera,
-  Check,
   CheckCheck,
   Copy,
   Download,
@@ -53,6 +52,7 @@ import {
 } from '../lib/voiceRecorderBridge';
 import { extractApiErrorMessage, fetchUserProfile } from '../services/flickApi';
 import { callManager } from '../lib/callManager';
+import { computeMessageSeenState } from '../lib/readReceipts';
 import type {
   Conversation,
   Friendship,
@@ -106,6 +106,8 @@ interface ChatThreadProps {
   onToggleMute: () => void;
   onToggleDeafen: () => void;
   onPreviewMedia: (url: string, alt: string) => void;
+  isVisible?: boolean;
+  onMessagesViewed?: (messageIds: string[]) => void;
 }
 
 function channelIcon(ch: GroupChannel) {
@@ -157,6 +159,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   onToggleMute,
   onToggleDeafen,
   onPreviewMedia,
+  isVisible = true,
+  onMessagesViewed,
 }) => {
   const [draft, setDraft] = useState('');
   const [replyTo, setReplyTo] = useState<Message | null>(null);
@@ -195,7 +199,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const imageInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const onMessagesViewedRef = useRef(onMessagesViewed);
+  onMessagesViewedRef.current = onMessagesViewed;
 
   const isGroup = conversation.type === 'group';
   const isPrivateDm = !isGroup;
@@ -393,6 +400,122 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         (m.attachment_name || '').toLowerCase().includes(q)
     );
   }, [messages, searchQuery]);
+
+  // Mark incoming messages as read only when the conversation is visible and
+  // each message actually enters the user's viewport.
+  useEffect(() => {
+    if (!isVisible || !onMessagesViewedRef.current) return;
+    if (typeof window === 'undefined' || typeof IntersectionObserver === 'undefined') return;
+
+    const root = scrollContainerRef.current;
+    if (!root) return;
+
+    const pendingIds = new Set<string>();
+    let flushTimer: number | null = null;
+
+    const flush = () => {
+      flushTimer = null;
+      if (pendingIds.size === 0) return;
+      if (document.visibilityState !== 'visible') {
+        pendingIds.clear();
+        return;
+      }
+      const batch = Array.from(pendingIds);
+      pendingIds.clear();
+      onMessagesViewedRef.current?.(batch);
+    };
+
+    const queueViewed = (msgId: string) => {
+      if (document.visibilityState !== 'visible') return;
+      pendingIds.add(msgId);
+      if (flushTimer === null) {
+        flushTimer = window.setTimeout(flush, 100);
+      }
+    };
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (document.visibilityState !== 'visible') return;
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const msgId = (entry.target as HTMLElement).dataset.messageId;
+            if (msgId) {
+              queueViewed(msgId);
+              observer.unobserve(entry.target);
+            }
+          }
+        }
+      },
+      { root, threshold: 0.35 }
+    );
+
+    const observeUnreadMessages = () => {
+      if (document.visibilityState !== 'visible') return;
+      for (const msg of filteredMessages) {
+        if (
+          msg.sender_id === currentUser.id ||
+          Boolean(msg.deleted_at) ||
+          msg.message_type === 'system'
+        ) {
+          continue;
+        }
+        const alreadyRead = (msg.reads ?? []).some((r) => r.user_id === currentUser.id);
+        if (alreadyRead) continue;
+        const el = messageRefs.current[msg.id];
+        if (el) observer.observe(el);
+      }
+    };
+
+    const checkVisibleUnread = () => {
+      if (document.visibilityState !== 'visible') return;
+      const rootRect = root.getBoundingClientRect();
+      if (rootRect.height <= 0) return;
+      for (const msg of filteredMessages) {
+        if (
+          msg.sender_id === currentUser.id ||
+          Boolean(msg.deleted_at) ||
+          msg.message_type === 'system'
+        ) {
+          continue;
+        }
+        const alreadyRead = (msg.reads ?? []).some((r) => r.user_id === currentUser.id);
+        if (alreadyRead) continue;
+        const el = messageRefs.current[msg.id];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.bottom > rootRect.top + 8 && rect.top < rootRect.bottom - 8) {
+          queueViewed(msg.id);
+        }
+      }
+    };
+
+    observeUnreadMessages();
+    const initialScanTimer = window.setTimeout(checkVisibleUnread, 150);
+
+    const handleScroll = () => {
+      checkVisibleUnread();
+    };
+    root.addEventListener('scroll', handleScroll, { passive: true });
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        observer.disconnect();
+        observeUnreadMessages();
+        checkVisibleUnread();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      observer.disconnect();
+      root.removeEventListener('scroll', handleScroll);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.clearTimeout(initialScanTimer);
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+      }
+    };
+  }, [filteredMessages, currentUser.id, conversation.id, activeChannelId, isVisible]);
 
   const discardRecordedVoice = () => {
     if (recordedVoice?.previewUrl) {
@@ -992,7 +1115,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       </AnimatePresence>
 
       {/* Scrollable Message History */}
-      <div className="flex-1 smooth-scroll-y px-3 sm:px-6 py-4 space-y-3">
+      <div
+        ref={scrollContainerRef}
+        className="flex-1 smooth-scroll-y px-3 sm:px-6 py-4 space-y-3"
+      >
         {hasMoreMessages && (
           <div className="flex justify-center pb-2">
             <button
@@ -1078,11 +1204,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               return acc;
             }, {});
 
-            const isReadByOther = (msg.reads ?? []).some((r) => r.user_id !== currentUser.id);
+            const seenState = computeMessageSeenState(msg, currentUser.id, conversation);
 
             return (
               <motion.div
                 key={msg.id}
+                data-message-id={msg.id}
                 ref={(el) => {
                   messageRefs.current[msg.id] = el;
                 }}
@@ -1288,19 +1415,26 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         {msg.content && (
                           <p className="whitespace-pre-wrap break-words">{msg.content}</p>
                         )}
-
-                        {isOwn && (
-                          <div className="mt-1 flex justify-end items-center gap-1 text-[10px] font-mono-tabular text-[#777777]">
-                            {isReadByOther ? (
-                              <CheckCheck className="w-3.5 h-3.5 text-white" aria-label="Read" />
-                            ) : (
-                              <Check className="w-3.5 h-3.5 text-[#777777]" aria-label="Sent" />
-                            )}
-                          </div>
-                        )}
                       </>
                     )}
                   </div>
+
+                  {/* Per-message Seen Indicator (directly beneath outgoing bubble, aligned right) */}
+                  {isOwn && !isDeleted && seenState.seen && (
+                    <div
+                      data-testid="message-seen-indicator"
+                      aria-label="Seen"
+                      title={
+                        seenState.seenAt
+                          ? `Seen at ${formatClockTime(seenState.seenAt)}`
+                          : 'Seen'
+                      }
+                      className="mt-1 mr-1 flex items-center justify-end gap-1 text-[10px] font-medium text-[#60A5FA]/90 leading-none select-none"
+                    >
+                      <span>Seen</span>
+                      <CheckCheck className="w-3 h-3 text-[#60A5FA]" aria-hidden="true" />
+                    </div>
+                  )}
 
                   {/* Reactions Displayed Under Message */}
                   {!isDeleted && Object.keys(groupedReactions).length > 0 && (

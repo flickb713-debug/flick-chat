@@ -40,6 +40,7 @@ import {
 } from './lib/supabase';
 import { CallOverlay } from './components/CallOverlay';
 import { callManager, type CallSession } from './lib/callManager';
+import { mergeMessageReadReceipt } from './lib/readReceipts';
 import { joinGroupVoiceRoom, type VoiceRoomSession } from './lib/voiceRoom';
 import * as api from './services/flickApi';
 import type {
@@ -163,15 +164,12 @@ export default function App() {
 
   // Motion & Battery Preferences
   const [motionPrefs, setMotionPrefs] = useState<MotionPreferences>(() => {
-    const prefersReduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     try {
       const saved = localStorage.getItem('flick_motion_prefs');
       if (saved) {
         const parsed = JSON.parse(saved) as Partial<MotionPreferences>;
         return {
-          reducedMotion: parsed.reducedMotion ?? prefersReduced,
+          reducedMotion: Boolean(parsed.reducedMotion),
           redGlowBorders: parsed.redGlowBorders ?? true,
           soundEffects: parsed.soundEffects ?? true,
         };
@@ -180,7 +178,7 @@ export default function App() {
       // Ignore storage error
     }
     return {
-      reducedMotion: prefersReduced,
+      reducedMotion: false,
       redGlowBorders: true,
       soundEffects: true,
     };
@@ -537,20 +535,6 @@ export default function App() {
         const msgs = await api.fetchMessages(convId, 40, undefined, channelId);
         setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
         setHasMoreByConv((prev) => ({ ...prev, [convId]: msgs.length === 40 }));
-
-        const unreadIds = msgs
-          .filter(
-            (m) =>
-              m.sender_id !== sessionUserId &&
-              !(m.reads ?? []).some((r) => r.user_id === sessionUserId)
-          )
-          .map((m) => m.id);
-        if (unreadIds.length > 0) {
-          await api.markMessagesRead(convId, unreadIds, sessionUserId);
-          setConversations((prev) =>
-            prev.map((c) => (c.id === convId ? { ...c, unread_count: 0 } : c))
-          );
-        }
         if (channelId) {
           void api.markChannelRead(channelId, sessionUserId);
         }
@@ -659,16 +643,6 @@ export default function App() {
         const msgs = await api.fetchMessages(convId, 40, undefined, channelId);
         setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
         setHasMoreByConv((prev) => ({ ...prev, [convId]: msgs.length === 40 }));
-        const unreadIds = msgs
-          .filter(
-            (m) =>
-              m.sender_id !== sessionUserId &&
-              !(m.reads ?? []).some((r) => r.user_id === sessionUserId)
-          )
-          .map((m) => m.id);
-        if (unreadIds.length > 0) {
-          await api.markMessagesRead(convId, unreadIds, sessionUserId);
-        }
         void api.markChannelRead(channelId, sessionUserId);
       } catch (err) {
         setGlobalNotice(api.extractApiErrorMessage(err, 'Failed to load channel messages.'));
@@ -806,7 +780,41 @@ export default function App() {
         refetchCurrentChannelMessages
       )
       .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reactions' }, refetchCurrentChannelMessages)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reads' }, refetchCurrentChannelMessages)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reads' }, (payload) => {
+        if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+          const row = payload.new as { message_id?: string; user_id?: string; read_at?: string } | null;
+          if (row?.message_id && row?.user_id) {
+            const receipt = {
+              message_id: row.message_id,
+              user_id: row.user_id,
+              read_at: row.read_at || new Date().toISOString(),
+            };
+            setMessagesByConv((prev) => {
+              const current = prev[convId];
+              if (!current) return prev;
+              const next = mergeMessageReadReceipt(current, receipt);
+              if (next === current) return prev;
+              return { ...prev, [convId]: next };
+            });
+            return;
+          }
+        }
+        refetchCurrentChannelMessages();
+      })
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'conversation_members',
+          filter: `conversation_id=eq.${convId}`,
+        },
+        () => {
+          void api.fetchConversations(sessionUserId).then((res) => {
+            setConversations(res.memberConversations);
+          });
+        }
+      )
       .on(
         'postgres_changes',
         {
@@ -835,6 +843,47 @@ export default function App() {
           });
         }
       )
+      .on('broadcast', { event: 'read_receipt' }, ({ payload }) => {
+        if (!payload || payload.conversationId !== convId) return;
+        const rawIds = Array.isArray(payload.messageIds) ? payload.messageIds : [];
+        const readerId = typeof payload.userId === 'string' ? payload.userId : '';
+        const readAt = typeof payload.readAt === 'string' ? payload.readAt : new Date().toISOString();
+        if (!readerId || rawIds.length === 0) return;
+        setMessagesByConv((prev) => {
+          const current = prev[convId];
+          if (!current) return prev;
+          let next = current;
+          for (const msgId of rawIds) {
+            if (typeof msgId === 'string' && msgId) {
+              next = mergeMessageReadReceipt(next, {
+                message_id: msgId,
+                user_id: readerId,
+                read_at: readAt,
+              });
+            }
+          }
+          if (next === current) return prev;
+          return { ...prev, [convId]: next };
+        });
+      })
+      .on('broadcast', { event: 'reaction_update' }, ({ payload }) => {
+        if (!payload || payload.conversationId !== convId) return;
+        const targetMsgId = typeof payload.messageId === 'string' ? payload.messageId : '';
+        if (!targetMsgId) return;
+        if (Array.isArray(payload.reactions)) {
+          setMessagesByConv((prev) => {
+            const current = prev[convId];
+            if (!current) return prev;
+            const idx = current.findIndex((m) => m.id === targetMsgId);
+            if (idx === -1) return prev;
+            const next = current.slice();
+            next[idx] = { ...current[idx]!, reactions: payload.reactions };
+            return { ...prev, [convId]: next };
+          });
+        } else {
+          refetchCurrentChannelMessages();
+        }
+      })
       .on('broadcast', { event: 'typing' }, ({ payload }) => {
         if (!payload || payload.userId === sessionUserId) return;
         const name = String(payload.displayName || 'Player');
@@ -864,6 +913,72 @@ export default function App() {
       void channel.unsubscribe();
     };
   }, [sessionUserId, activeConversationId, resolveActiveChannelId]);
+
+  const markedReadIdsRef = useRef<Set<string>>(new Set());
+
+  const handleMessagesViewed = useCallback(
+    (convId: string, messageIds: string[]) => {
+      if (!sessionUserId || activeConversationId !== convId || activeTab !== 'home') return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+
+      const freshIds = Array.from(new Set(messageIds)).filter((id) => {
+        if (!id) return false;
+        const key = `${sessionUserId}:${id}`;
+        if (markedReadIdsRef.current.has(key)) return false;
+        return true;
+      });
+      if (freshIds.length === 0) return;
+
+      for (const id of freshIds) {
+        markedReadIdsRef.current.add(`${sessionUserId}:${id}`);
+      }
+
+      void api
+        .markMessagesRead(convId, freshIds, sessionUserId)
+        .then(({ markedIds, readAt }) => {
+          if (markedIds.length === 0) return;
+          setMessagesByConv((prev) => {
+            const current = prev[convId];
+            if (!current) return prev;
+            let next = current;
+            for (const msgId of markedIds) {
+              next = mergeMessageReadReceipt(next, {
+                message_id: msgId,
+                user_id: sessionUserId,
+                read_at: readAt,
+              });
+            }
+            if (next === current) return prev;
+            return { ...prev, [convId]: next };
+          });
+          setConversations((prev) =>
+            prev.map((c) => {
+              if (c.id !== convId) return c;
+              return { ...c, unread_count: 0 };
+            })
+          );
+          if (activeChannelRef.current) {
+            void activeChannelRef.current.send({
+              type: 'broadcast',
+              event: 'read_receipt',
+              payload: {
+                conversationId: convId,
+                messageIds: markedIds,
+                userId: sessionUserId,
+                readAt,
+              },
+            });
+          }
+        })
+        .catch(() => {
+          // Allow retry on next visibility/intersection pass if the DB write failed.
+          for (const id of freshIds) {
+            markedReadIdsRef.current.delete(`${sessionUserId}:${id}`);
+          }
+        });
+    },
+    [sessionUserId, activeConversationId, activeTab]
+  );
 
   const handleTypingSignal = useCallback(
     (convId: string) => {
@@ -1153,10 +1268,39 @@ export default function App() {
                     setMessagesByConv((prev) => ({ ...prev, [convId]: refreshed }));
                   }}
                   onToggleReaction={async (convId, msgId, emoji) => {
-                    await api.toggleReaction(msgId, profile.id, emoji);
-                    const channelId = resolveActiveChannelId(convId);
-                    const refreshed = await api.fetchMessages(convId, 40, undefined, channelId);
-                    setMessagesByConv((prev) => ({ ...prev, [convId]: refreshed }));
+                    try {
+                      const result = await api.toggleReaction(msgId, profile.id, emoji);
+                      if (Array.isArray(result.reactions)) {
+                        setMessagesByConv((prev) => {
+                          const current = prev[convId];
+                          if (!current) return prev;
+                          const idx = current.findIndex((m) => m.id === msgId);
+                          if (idx === -1) return prev;
+                          const next = current.slice();
+                          next[idx] = { ...current[idx]!, reactions: result.reactions };
+                          return { ...prev, [convId]: next };
+                        });
+                        if (activeChannelRef.current) {
+                          void activeChannelRef.current.send({
+                            type: 'broadcast',
+                            event: 'reaction_update',
+                            payload: {
+                              conversationId: convId,
+                              messageId: msgId,
+                              reactions: result.reactions,
+                            },
+                          });
+                        }
+                      } else {
+                        const channelId = resolveActiveChannelId(convId);
+                        const refreshed = await api.fetchMessages(convId, 40, undefined, channelId);
+                        setMessagesByConv((prev) => ({ ...prev, [convId]: refreshed }));
+                      }
+                    } catch (err) {
+                      setGlobalNotice(
+                        api.extractApiErrorMessage(err, 'Unable to update reaction right now.')
+                      );
+                    }
                   }}
                   onTogglePinMessage={async (convId, msgId) => {
                     await api.togglePinMessage(convId, msgId);
@@ -1198,6 +1342,8 @@ export default function App() {
                     }
                     await handleSelectConversation(res.conversationId);
                   }}
+                  isVisible={activeTab === 'home'}
+                  onMessagesViewed={handleMessagesViewed}
                 />
               </motion.div>
             )}
@@ -1665,14 +1811,35 @@ export default function App() {
         reducedMotion={motionPrefs.reducedMotion}
         onForward={async (targetConvId, targetChannelId) => {
           if (!forwardingMessage) return;
-          await api.forwardMessageToTarget(forwardingMessage.id, targetConvId, targetChannelId);
+          const forwarded = await api.forwardMessageToTarget(
+            forwardingMessage.id,
+            targetConvId,
+            targetChannelId
+          );
           setGlobalNotice('Message forwarded.');
           if (targetConvId === activeConversationId) {
+            setMessagesByConv((prev) => {
+              const current = prev[targetConvId] ?? [];
+              if (current.some((m) => m.id === forwarded.id)) return prev;
+              return {
+                ...prev,
+                [targetConvId]: [
+                  ...current,
+                  {
+                    ...forwarded,
+                    sender: profile,
+                    reactions: [],
+                    reads: [],
+                  },
+                ],
+              };
+            });
+          } else {
             const refreshed = await api.fetchMessages(
               targetConvId,
               40,
               undefined,
-              resolveActiveChannelId(targetConvId)
+              targetChannelId ?? resolveActiveChannelId(targetConvId)
             );
             setMessagesByConv((prev) => ({ ...prev, [targetConvId]: refreshed }));
           }

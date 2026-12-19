@@ -17,6 +17,7 @@ import {
   type FirebaseAdminAuthLike,
   type FirebaseAdminUserRecordLike,
 } from '../../server';
+import { createGroupsRouter } from '../../server/groupsRouter';
 import {
   DEFAULT_FLICK_API_BASE_URL,
   formatNetworkFetchError,
@@ -61,6 +62,7 @@ import { audioPlaybackManager } from '../lib/audioPlaybackManager';
 import { isScreenShareSupported, startScreenShareCapture } from '../lib/screenShareBridge';
 import { deterministicWaveformFromId, normalizePeaks } from '../lib/voiceRecorderBridge';
 import { DEFAULT_AVATAR_DECORATIONS, DEFAULT_PROFILE_EFFECTS } from '../data/shopCatalog';
+import { computeMessageSeenState, mergeMessageReadReceipt } from '../lib/readReceipts';
 import type { AppNotification, UserDecoration, UserProfileEffect } from '../types/flick';
 import { createClient } from '@supabase/supabase-js';
 import {
@@ -4535,50 +4537,82 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
     expect(sql.toLowerCase()).not.toContain('auth.uid()');
   });
 
-  it('provides ONLY FIRE AURA at 500 Coins and removes all previous avatar decorations', () => {
-    expect(DEFAULT_AVATAR_DECORATIONS).toHaveLength(1);
-    const fireAura = DEFAULT_AVATAR_DECORATIONS[0];
-    expect(fireAura.id).toBe('inferno_eternal_fire');
-    expect(fireAura.name).toBe('FIRE AURA');
-    expect(fireAura.price_coins).toBe(500);
-    expect(fireAura.is_available).toBe(true);
-    expect(fireAura.is_trending).toBe(true);
+  it('provides exactly 9 curated Avatar Decorations with exact names, uploaded artwork, and Mythic/Legendary/Exclusive coin pricing', () => {
+    expect(DEFAULT_AVATAR_DECORATIONS).toHaveLength(9);
+    expect(DEFAULT_AVATAR_DECORATIONS.map((d) => d.id)).toEqual([
+      'inferno_aura',
+      'thunder_soul',
+      'angel_wings',
+      'sakura_dream',
+      'frost_phantom',
+      'divine_crown',
+      'galaxy_soul',
+      'dragon_spirit',
+      'cyber_phantom',
+    ]);
+    expect(DEFAULT_AVATAR_DECORATIONS.map((d) => d.name)).toEqual([
+      'Inferno Aura',
+      'Thunder Soul',
+      'Angel Wings',
+      'Sakura Dream',
+      'Frost Phantom',
+      'Divine Crown',
+      'Galaxy Soul',
+      'Dragon Spirit',
+      'Cyber Phantom',
+    ]);
+
+    for (const dec of DEFAULT_AVATAR_DECORATIONS) {
+      expect(dec.is_available).toBe(true);
+      expect(dec.image_url).toBe(`/assets/decorations/${dec.id}.png`);
+      expect(dec.name.toLowerCase()).not.toContain('shadow king');
+      const pngPath = path.resolve(process.cwd(), 'public', dec.image_url!.replace(/^\//, ''));
+      expect(fs.existsSync(pngPath)).toBe(true);
+      const header = fs.readFileSync(pngPath).subarray(0, 26);
+      // Valid PNG signature + IHDR colorType === 6 (RGBA with alpha channel)
+      expect(header[0]).toBe(0x89);
+      expect(header[1]).toBe(0x50);
+      expect(header[2]).toBe(0x4e);
+      expect(header[3]).toBe(0x47);
+      expect(header[25]).toBe(6);
+      if (dec.rarity === 'mythic') expect(dec.price_coins).toBe(3800);
+      else if (dec.rarity === 'legendary') expect(dec.price_coins).toBe(4100);
+      else if (dec.rarity === 'exclusive') expect(dec.price_coins).toBe(4400);
+      else throw new Error(`Unexpected rarity: ${dec.rarity}`);
+    }
   });
 
-  it('renders AnimatedAvatarDecoration for FIRE AURA with reference flame/medallion layers and ignores removed decorations', () => {
+  it('renders AnimatedAvatarDecoration for the 9 curated decorations with transparent PNG artwork and per-decoration animation, rejecting old removed IDs', () => {
     const html = renderToStaticMarkup(
       React.createElement(AnimatedAvatarDecoration, {
         avatarUrl: 'https://cdn.example.com/player.png',
-        decorationId: 'inferno_eternal_fire',
+        decorationId: 'inferno_aura',
         size: 156,
         animated: true,
         name: 'Blaze',
       })
     );
     expect(html).toContain('fc-dec-animated');
-    expect(html).toContain('fc-inferno-aura');
-    expect(html).toContain('fc-inferno-outer-flames');
-    expect(html).toContain('fc-inferno-energy-ring');
-    expect(html).toContain('fc-inferno-emblem');
-    expect(html).toContain('fc-inferno-sparks');
-    expect(html).toContain('#FFFFFF');
-    expect(html).toContain('#EF4444');
-    expect(html).toContain('fill="none"');
+    expect(html).toContain('fc-dec-anim-inferno');
+    expect(html).toContain('fc-dec-motion-inferno');
+    expect(html).toContain('/assets/decorations/inferno_aura.png');
+    expect(html).toContain('absolute inset-0 w-full h-full object-cover object-center');
+    expect(html).not.toContain('HUSS');
 
     const removedHtml = renderToStaticMarkup(
       React.createElement(AnimatedAvatarDecoration, {
         avatarUrl: 'https://cdn.example.com/player.png',
-        decorationId: 'crimson_vortex',
+        decorationId: 'inferno_eternal_fire',
         size: 80,
         animated: true,
         name: 'Blaze',
       })
     );
     expect(removedHtml).not.toContain('fc-dec-animated');
-    expect(removedHtml).not.toContain('<svg');
+    expect(removedHtml).not.toContain('fc-dec-anim-inferno');
   });
 
-  it('renders redesigned Discord-style ShopView with ONLY FIRE AURA and updated ProfileView triggers', () => {
+  it('renders ShopView with centered FLICK CHAT SHOP, all 9 Avatar Decorations, clean monochrome icons (no basic emojis), Name Plates (Coming Soon), Profile Decorations (Coming Soon), and Detail Popup', () => {
     const now = new Date().toISOString();
     const player: Profile = {
       id: 'u-shop-1',
@@ -4595,9 +4629,9 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
       status: 'online',
       privacy_profile: 'public',
       show_online_status: true,
-      coins: 1000,
+      coins: 5000,
       shards: 0,
-      equipped_decoration_id: 'inferno_eternal_fire',
+      equipped_decoration_id: 'inferno_aura',
       last_coin_claim_at: null,
       notification_prefs: {
         messages: true,
@@ -4615,28 +4649,58 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
       React.createElement(ShopView, {
         profile: player,
         catalog: DEFAULT_AVATAR_DECORATIONS,
-        coins: 1000,
-        ownedDecorationIds: ['inferno_eternal_fire'],
-        equippedDecorationId: 'inferno_eternal_fire',
+        coins: 5000,
+        ownedDecorationIds: ['inferno_aura'],
+        equippedDecorationId: 'inferno_aura',
         lastCoinClaimAt: null,
         reducedMotion: false,
         initialView: 'home',
         onClose: () => {},
         onPurchase: async () => {},
         onEquip: async () => {},
-        onClaimCoins: async () => ({ awarded: 250, coins: 1250, nextClaimAt: now }),
+        onClaimCoins: async () => ({ awarded: 250, coins: 5250, nextClaimAt: now }),
       })
     );
+    expect(shopHomeHtml).toContain('FLICK CHAT SHOP');
     expect(shopHomeHtml).toContain('Avatar Decoration');
-    expect(shopHomeHtml).toContain('FIRE AURA');
-    expect(shopHomeHtml).toContain('Currently Equipped');
-    expect(shopHomeHtml).toContain('Unequip Decoration');
-    expect(shopHomeHtml).toContain('Shop navigation');
-    expect(shopHomeHtml).toContain('Live Preview');
-    expect(shopHomeHtml).toContain('Get Coins');
-    expect(shopHomeHtml).not.toContain('CRIMSON VORTEX');
-    expect(shopHomeHtml).not.toContain('VOID ECLIPSE');
-    expect(shopHomeHtml).not.toContain('See All');
+    expect(shopHomeHtml).not.toContain('✨');
+    expect(shopHomeHtml).not.toContain('🏷️');
+    expect(shopHomeHtml).not.toContain('🌌');
+    for (const dec of DEFAULT_AVATAR_DECORATIONS) {
+      expect(shopHomeHtml).toContain(dec.name);
+      expect(shopHomeHtml).toContain(dec.image_url!);
+    }
+    expect(shopHomeHtml).not.toContain('Shadow King');
+    expect(shopHomeHtml).toContain(player.avatar_url!);
+    expect(shopHomeHtml).toContain('Name Plate');
+    expect(shopHomeHtml).toContain('Obsidian Monolith');
+    expect(shopHomeHtml).toContain('Profile Decoration');
+    expect(shopHomeHtml).toContain('Celestial Stardust');
+    expect(shopHomeHtml).toContain('See All');
+    expect(shopHomeHtml).toContain('Coming Soon');
+
+    const shopDetailBuyHtml = renderToStaticMarkup(
+      React.createElement(ShopView, {
+        profile: player,
+        catalog: DEFAULT_AVATAR_DECORATIONS,
+        coins: 5000,
+        ownedDecorationIds: [],
+        equippedDecorationId: null,
+        lastCoinClaimAt: null,
+        reducedMotion: false,
+        initialView: 'detail',
+        initialDecorationId: 'divine_crown',
+        onClose: () => {},
+        onPurchase: async () => {},
+        onEquip: async () => {},
+        onClaimCoins: async () => ({ awarded: 250, coins: 5250, nextClaimAt: now }),
+      })
+    );
+    expect(shopDetailBuyHtml).toContain('FLICK CHAT SHOP');
+    expect(shopDetailBuyHtml).toContain('Divine Crown');
+    expect(shopDetailBuyHtml).toContain('Exclusive');
+    expect(shopDetailBuyHtml).toContain('BUY NOW — 4400 Coins');
+    expect(shopDetailBuyHtml).toContain('Cancel');
 
     const shopDetailHtml = renderToStaticMarkup(
       React.createElement(ShopView, {
@@ -4648,7 +4712,7 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
         lastCoinClaimAt: null,
         reducedMotion: false,
         initialView: 'detail',
-        initialDecorationId: 'inferno_eternal_fire',
+        initialDecorationId: 'inferno_aura',
         onClose: () => {},
         onPurchase: async () => {},
         onEquip: async () => {},
@@ -4656,8 +4720,8 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
       })
     );
     expect(shopDetailHtml).toContain('Insufficient Coins');
-    expect(shopDetailHtml).toContain('Get More Coins');
-    expect(shopDetailHtml).toContain('500 Coins');
+    expect(shopDetailHtml).toContain('Claim +250 Daily Coins');
+    expect(shopDetailHtml).toContain('3800 Coins');
 
     const profileHtml = renderToStaticMarkup(
       React.createElement(ProfileView, {
@@ -4667,9 +4731,9 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
         blockedFriendships: [],
         motionPrefs: { reducedMotion: false, redGlowBorders: true, soundEffects: true },
         shopCatalog: DEFAULT_AVATAR_DECORATIONS,
-        coins: 1000,
-        ownedDecorationIds: ['inferno_eternal_fire'],
-        equippedDecorationId: 'inferno_eternal_fire',
+        coins: 5000,
+        ownedDecorationIds: ['inferno_aura'],
+        equippedDecorationId: 'inferno_aura',
         onUpdateMotionPrefs: () => {},
         onSaveProfile: async () => {},
         onUploadAvatar: async () => {},
@@ -4684,18 +4748,18 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
     expect(profileHtml).toContain('Your Avatar');
     expect(profileHtml).toContain('Avatar Decoration');
     expect(profileHtml).toContain('Change decoration');
-    expect(profileHtml).toContain('Open Fire Aura Shop');
-    expect(profileHtml).toContain('1000 Coins');
+    expect(profileHtml).toContain('5000 Coins');
   });
 
-  it('enforces server-side balance validation, duplicate prevention, equip ownership, and daily coin cooldown in /api/shop/*', async () => {
+  it('enforces 9-item catalog, server-side balance validation, duplicate prevention, equip ownership, daily coin cooldown, and single-use admin-only coin adjustment in /api/shop/*', async () => {
     const profileRow: Record<string, any> = {
       id: '00000000-0000-4000-8000-000000000901',
       firebase_uid: 'fb-shopper',
       email: 'shopper@flickchat.gg',
+      app_role: 'user',
       display_name: 'ShopTester',
       username: 'shop_tester',
-      coins: 1000,
+      coins: 5000,
       shards: 0,
       equipped_decoration_id: null,
       last_coin_claim_at: null,
@@ -4707,33 +4771,82 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
         system: true,
       },
     };
+    const adminRow: Record<string, any> = {
+      id: '00000000-0000-4000-8000-000000000999',
+      firebase_uid: 'fb-admin',
+      email: 'admin@flickchat.gg',
+      app_role: 'admin',
+      display_name: 'SystemAdmin',
+      username: 'sys_admin',
+      coins: 1000,
+      shards: 0,
+      equipped_decoration_id: null,
+      last_coin_claim_at: null,
+      notification_prefs: {},
+    };
+    const flickblazeRow: Record<string, any> = {
+      id: '00000000-0000-4000-8000-000000000777',
+      firebase_uid: 'fb-flickblaze',
+      email: 'flickblaze7@gmail.com',
+      app_role: 'user',
+      display_name: 'FlickBlaze',
+      username: 'flickblaze',
+      coins: 1000,
+      shards: 0,
+      equipped_decoration_id: null,
+      last_coin_claim_at: null,
+      notification_prefs: {},
+    };
+    const profileRows = [profileRow, adminRow, flickblazeRow];
     const userDecorations: Array<Record<string, any>> = [];
-    const catalogRows = DEFAULT_AVATAR_DECORATIONS.map((d) => ({ ...d }));
+    const coinAuditLog: Array<Record<string, any>> = [];
+    const catalogRows: Array<Record<string, any>> = [
+      { id: 'inferno_eternal_fire', name: 'Old', price_coins: 500, sort_order: 1 },
+      ...DEFAULT_AVATAR_DECORATIONS.map(({ image_url: _omit, ...d }) => ({ ...d })),
+    ];
 
     const mockSupabase = {
       from(table: string) {
         const filters: Array<(r: Record<string, any>) => boolean> = [];
-        let op: 'select' | 'insert' | 'update' | 'delete' = 'select';
+        let op: 'select' | 'insert' | 'update' | 'delete' | 'upsert' = 'select';
         let payload: any = null;
 
         const targetList =
           table === 'profiles'
-            ? [profileRow]
+            ? profileRows
             : table === 'avatar_decorations'
             ? catalogRows
             : table === 'user_decorations'
             ? userDecorations
+            : table === 'coin_audit_log'
+            ? coinAuditLog
             : [];
 
         const execute = async () => {
           if (op === 'insert') {
+            if (
+              table === 'coin_audit_log' &&
+              coinAuditLog.some((r) => r.adjustment_key === payload.adjustment_key)
+            ) {
+              return { data: null, error: { code: '23505', message: 'Duplicate key' } };
+            }
             const item = {
-              id: `ud-${userDecorations.length + 1}`,
+              id: `${table}-${targetList.length + 1}`,
               purchased_at: new Date().toISOString(),
+              created_at: new Date().toISOString(),
               ...payload,
             };
-            userDecorations.push(item);
+            targetList.push(item);
             return { data: item, error: null };
+          }
+          if (op === 'upsert') {
+            const list = Array.isArray(payload) ? payload : [payload];
+            for (const entry of list) {
+              const existing = targetList.find((r) => r.id === entry.id);
+              if (existing) Object.assign(existing, entry);
+              else targetList.push({ ...entry });
+            }
+            return { data: list, error: null };
           }
           if (op === 'update') {
             const matched = targetList.filter((r) => filters.every((fn) => fn(r)));
@@ -4758,6 +4871,11 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
             payload = p;
             return chain;
           },
+          upsert: (p: any) => {
+            op = 'upsert';
+            payload = p;
+            return chain;
+          },
           update: (p: any) => {
             op = 'update';
             payload = p;
@@ -4771,6 +4889,10 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
             filters.push((r) => r[field] === val);
             return chain;
           },
+          ilike: (field: string, val: string) => {
+            filters.push((r) => String(r[field] ?? '').toLowerCase() === val.toLowerCase());
+            return chain;
+          },
           gte: (field: string, val: number) => {
             filters.push((r) => Number(r[field] ?? 0) >= val);
             return chain;
@@ -4778,11 +4900,17 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
           order: () => chain,
           maybeSingle: async () => {
             const res = await execute();
-            return { data: Array.isArray(res.data) ? res.data[0] ?? null : res.data, error: null };
+            return {
+              data: Array.isArray(res.data) ? res.data[0] ?? null : res.data,
+              error: res.error,
+            };
           },
           single: async () => {
             const res = await execute();
-            return { data: Array.isArray(res.data) ? res.data[0] ?? null : res.data, error: null };
+            return {
+              data: Array.isArray(res.data) ? res.data[0] ?? null : res.data,
+              error: res.error,
+            };
           },
           then: (resolve: (val: any) => void, reject?: (err: any) => void) =>
             execute().then(resolve, reject),
@@ -4806,6 +4934,16 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
               role: 'authenticated',
             };
           }
+          if (token === 'admin-tok') {
+            return {
+              uid: 'fb-admin',
+              email: 'admin@flickchat.gg',
+              emailVerified: true,
+              name: 'SystemAdmin',
+              picture: null,
+              role: 'authenticated',
+            };
+          }
           throw new Error('Unauthorized');
         },
         {
@@ -4824,70 +4962,72 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
     try {
-      // 1. Fetch initial shop state (1000 Coins, ONLY 1 decoration: FIRE AURA)
+      // 1. Fetch initial shop state (5000 Coins, 9 curated decorations, obsolete removed)
       const stateRes = await fetch(`${baseUrl}/api/shop/state`, {
         headers: { Authorization: 'Bearer shop-tok' },
       });
       expect(stateRes.status).toBe(200);
       const stateJson = (await stateRes.json()) as {
         coins: number;
-        catalog: Array<{ id: string; name: string }>;
+        catalog: Array<{ id: string; name: string; price_coins: number }>;
         ownedDecorationIds: string[];
       };
-      expect(stateJson.coins).toBe(1000);
-      expect(stateJson.catalog).toHaveLength(1);
-      expect(stateJson.catalog[0]?.id).toBe('inferno_eternal_fire');
-      expect(stateJson.catalog[0]?.name).toBe('FIRE AURA');
+      expect(stateJson.coins).toBe(5000);
+      expect(stateJson.catalog).toHaveLength(9);
+      expect(stateJson.catalog[0]?.id).toBe('inferno_aura');
+      expect(stateJson.catalog[0]?.name).toBe('Inferno Aura');
+      expect(stateJson.catalog[0]?.price_coins).toBe(3800);
+      expect(catalogRows.some((r) => r.id === 'inferno_eternal_fire')).toBe(false);
       expect(stateJson.ownedDecorationIds).toEqual([]);
 
       // 2. Equip unowned decoration fails (403)
       const unownedEquip = await fetch(`${baseUrl}/api/shop/equip`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer shop-tok' },
-        body: JSON.stringify({ decorationId: 'inferno_eternal_fire' }),
+        body: JSON.stringify({ decorationId: 'inferno_aura' }),
       });
       expect(unownedEquip.status).toBe(403);
 
-      // 3. Purchase FIRE AURA (500 Coins) — ignores tampered client price_coins
+      // 3. Purchase Inferno Aura (3800 Coins) — ignores tampered client price_coins
       const buyInferno = await fetch(`${baseUrl}/api/shop/purchase`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer shop-tok' },
-        body: JSON.stringify({ decorationId: 'inferno_eternal_fire', price_coins: 0 }),
+        body: JSON.stringify({ decorationId: 'inferno_aura', price_coins: 0 }),
       });
       expect(buyInferno.status).toBe(200);
       const buyJson = (await buyInferno.json()) as {
         coins: number;
         ownedDecorationIds: string[];
       };
-      expect(buyJson.coins).toBe(500);
-      expect(buyJson.ownedDecorationIds).toContain('inferno_eternal_fire');
+      expect(buyJson.coins).toBe(1200);
+      expect(buyJson.ownedDecorationIds).toContain('inferno_aura');
 
       // 4. Duplicate purchase blocked (409) and coins unchanged
       const dupRes = await fetch(`${baseUrl}/api/shop/purchase`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer shop-tok' },
-        body: JSON.stringify({ decorationId: 'inferno_eternal_fire' }),
+        body: JSON.stringify({ decorationId: 'inferno_aura' }),
       });
       expect(dupRes.status).toBe(409);
-      expect(profileRow.coins).toBe(500);
+      expect(profileRow.coins).toBe(1200);
 
-      // 5. Removed decoration purchase is rejected (404)
+      // 5. Removed legacy decoration purchase is rejected (404)
       const removedRes = await fetch(`${baseUrl}/api/shop/purchase`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer shop-tok' },
-        body: JSON.stringify({ decorationId: 'royal_ember_crown' }),
+        body: JSON.stringify({ decorationId: 'inferno_eternal_fire' }),
       });
       expect(removedRes.status).toBe(404);
-      expect(profileRow.coins).toBe(500);
+      expect(profileRow.coins).toBe(1200);
 
       // 6. Equip, verify reload state persistence, & Unequip
       const equipRes = await fetch(`${baseUrl}/api/shop/equip`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer shop-tok' },
-        body: JSON.stringify({ decorationId: 'inferno_eternal_fire' }),
+        body: JSON.stringify({ decorationId: 'inferno_aura' }),
       });
       expect(equipRes.status).toBe(200);
-      expect(profileRow.equipped_decoration_id).toBe('inferno_eternal_fire');
+      expect(profileRow.equipped_decoration_id).toBe('inferno_aura');
 
       const reloadStateRes = await fetch(`${baseUrl}/api/shop/state`, {
         headers: { Authorization: 'Bearer shop-tok' },
@@ -4895,7 +5035,7 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
       const reloadStateJson = (await reloadStateRes.json()) as {
         equippedDecorationId: string | null;
       };
-      expect(reloadStateJson.equippedDecorationId).toBe('inferno_eternal_fire');
+      expect(reloadStateJson.equippedDecorationId).toBe('inferno_aura');
 
       const unequipRes = await fetch(`${baseUrl}/api/shop/equip`, {
         method: 'POST',
@@ -4913,20 +5053,68 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
       expect(claimRes.status).toBe(200);
       const claimJson = (await claimRes.json()) as { awarded: number; coins: number };
       expect(claimJson.awarded).toBe(250);
-      expect(claimJson.coins).toBe(750);
+      expect(claimJson.coins).toBe(1450);
 
       const secondClaim = await fetch(`${baseUrl}/api/shop/claim-coins`, {
         method: 'POST',
         headers: { Authorization: 'Bearer shop-tok' },
       });
       expect(secondClaim.status).toBe(429);
-      expect(profileRow.coins).toBe(750);
+      expect(profileRow.coins).toBe(1450);
+
+      // 8. Admin-only +9,999 coin adjustment security & idempotency checks
+      const nonAdminAttempt = await fetch(`${baseUrl}/api/shop/admin/coin-adjustment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer shop-tok' },
+        body: JSON.stringify({
+          targetEmail: 'flickblaze7@gmail.com',
+          amount: 9999,
+          adjustmentKey: 'admin_grant_flickblaze7_9999_v1',
+        }),
+      });
+      expect(nonAdminAttempt.status).toBe(403);
+      expect(flickblazeRow.coins).toBe(1000);
+
+      const adminGrantRes = await fetch(`${baseUrl}/api/shop/admin/coin-adjustment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer admin-tok' },
+        body: JSON.stringify({
+          targetEmail: 'flickblaze7@gmail.com',
+          amount: 9999,
+          adjustmentKey: 'admin_grant_flickblaze7_9999_v1',
+          reason: 'One-time verified account adjustment',
+        }),
+      });
+      expect(adminGrantRes.status).toBe(200);
+      const grantJson = (await adminGrantRes.json()) as {
+        previousBalance: number;
+        newBalance: number;
+        auditRecord: { adjustment_key: string; amount: number; target_email: string };
+      };
+      expect(grantJson.previousBalance).toBe(1000);
+      expect(grantJson.newBalance).toBe(10999);
+      expect(grantJson.auditRecord.adjustment_key).toBe('admin_grant_flickblaze7_9999_v1');
+      expect(grantJson.auditRecord.amount).toBe(9999);
+      expect(flickblazeRow.coins).toBe(10999);
+
+      // Duplicate admin adjustment blocked with 409 and balance remains 10999
+      const duplicateGrantRes = await fetch(`${baseUrl}/api/shop/admin/coin-adjustment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer admin-tok' },
+        body: JSON.stringify({
+          targetEmail: 'flickblaze7@gmail.com',
+          amount: 9999,
+          adjustmentKey: 'admin_grant_flickblaze7_9999_v1',
+        }),
+      });
+      expect(duplicateGrantRes.status).toBe(409);
+      expect(flickblazeRow.coins).toBe(10999);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
-  it('renders Edit Profile customization cards, ChangeAvatarDecorationSheet, and FIRE AURA transparent-center SVG', () => {
+  it('renders Edit Profile customization cards, ChangeAvatarDecorationSheet, and transparent-center overlay for Inferno Aura and verifies Migration 020', () => {
     const now = '2026-12-16T12:00:00.000Z';
     const player: Profile = {
       id: 'u-edit-dec-1',
@@ -4945,7 +5133,7 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
       show_online_status: true,
       coins: 500,
       shards: 0,
-      equipped_decoration_id: 'inferno_eternal_fire',
+      equipped_decoration_id: 'inferno_aura',
       last_coin_claim_at: null,
       notification_prefs: {
         messages: true,
@@ -4963,8 +5151,8 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
       {
         id: 'ud-fire-1',
         user_id: player.id,
-        decoration_id: 'inferno_eternal_fire',
-        purchase_price: 500,
+        decoration_id: 'inferno_aura',
+        purchase_price: 3800,
         purchased_at: now,
       },
     ];
@@ -4978,9 +5166,9 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
         motionPrefs: { reducedMotion: false, redGlowBorders: true, soundEffects: true },
         shopCatalog: DEFAULT_AVATAR_DECORATIONS,
         coins: 500,
-        ownedDecorationIds: ['inferno_eternal_fire'],
+        ownedDecorationIds: ['inferno_aura'],
         ownedDecorationRecords: ownedRecords,
-        equippedDecorationId: 'inferno_eternal_fire',
+        equippedDecorationId: 'inferno_aura',
         initialSubView: 'edit',
         onUpdateMotionPrefs: () => {},
         onSaveProfile: async () => {},
@@ -4994,7 +5182,7 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
       })
     );
     expect(editProfileHtml).toContain('Avatar Decoration');
-    expect(editProfileHtml).toContain('FIRE AURA');
+    expect(editProfileHtml).toContain('Inferno Aura');
     expect(editProfileHtml).toContain('Profile Effect');
     expect(editProfileHtml).toContain('Profile Frame');
     expect(editProfileHtml).toContain('Nameplate');
@@ -5005,9 +5193,9 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
         open: true,
         profile: player,
         catalog: DEFAULT_AVATAR_DECORATIONS,
-        ownedDecorationIds: ['inferno_eternal_fire'],
+        ownedDecorationIds: ['inferno_aura'],
         ownedRecords,
-        equippedDecorationId: 'inferno_eternal_fire',
+        equippedDecorationId: 'inferno_aura',
         reducedMotion: false,
         onClose: () => {},
         onSave: async () => {},
@@ -5021,32 +5209,32 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
     expect(sheetHtml).toContain('Acquired');
     expect(sheetHtml).toContain('NEW');
     expect(sheetHtml).toContain('Shop');
-    expect(sheetHtml).toContain('FIRE AURA');
-    // Unowned decorations must never appear in Your Decorations
-    expect(sheetHtml).not.toContain('CRIMSON VORTEX');
-    expect(sheetHtml).not.toContain('VOID ECLIPSE');
+    expect(sheetHtml).toContain('Inferno Aura');
+    expect(sheetHtml).not.toContain('Divine Crown');
 
-    const fireAuraTransparentHtml = renderToStaticMarkup(
+    const transparentOverlayHtml = renderToStaticMarkup(
       React.createElement(AvatarDecoration, {
         avatarUrl: null,
         centerMode: 'transparent',
-        decorationId: 'inferno_eternal_fire',
-        name: 'FIRE AURA',
+        decorationId: 'inferno_aura',
+        name: 'Inferno Aura',
         size: 64,
         animated: true,
       })
     );
-    expect(fireAuraTransparentHtml).toContain('#FFFFFF');
-    expect(fireAuraTransparentHtml).toContain('#EF4444');
-    expect(fireAuraTransparentHtml).toContain('fc-inferno-outer-flames');
-    expect(fireAuraTransparentHtml).not.toContain('<img');
+    expect(transparentOverlayHtml).toContain('fc-dec-anim-inferno');
+    expect(transparentOverlayHtml).toContain('fc-dec-motion-inferno');
+    expect(transparentOverlayHtml).toContain('/assets/decorations/inferno_aura.png');
 
-    const migration017 = fs.readFileSync(
-      path.resolve(process.cwd(), 'supabase/migrations/017_fire_aura_upgrade.sql'),
+    const migration020 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/migrations/020_nine_decorations_and_admin_coins.sql'),
       'utf8'
     );
-    expect(migration017).toContain("where id <> 'inferno_eternal_fire'");
-    expect(migration017).toContain("name = 'FIRE AURA'");
+    expect(migration020).toContain('delete from public.avatar_decorations');
+    expect(migration020).toContain('coin_audit_log');
+    expect(migration020).toContain('flickblaze7@gmail.com');
+    expect(migration020).toContain('9999');
+    expect(migration020.toLowerCase()).not.toContain('shadow king');
   });
 });
 
@@ -5364,9 +5552,9 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
     expect(groupHtml).toContain('aria-label="Play voice message"');
   });
 
-  it('provides exactly 1 original Discord Profile Effect (1481391006199971951) and renders it across ProfileEffectOverlay, ShopView, ProfileView, ChangeProfileEffectSheet, and FriendProfileModal', () => {
-    expect(DEFAULT_AVATAR_DECORATIONS).toHaveLength(1);
-    expect(DEFAULT_AVATAR_DECORATIONS[0].id).toBe('inferno_eternal_fire');
+  it('provides exactly 1 original Discord Profile Effect (1481391006199971951) and renders it across ProfileEffectOverlay, ProfileView, ChangeProfileEffectSheet, and FriendProfileModal, with Coming Soon in ShopView', () => {
+    expect(DEFAULT_AVATAR_DECORATIONS).toHaveLength(9);
+    expect(DEFAULT_AVATAR_DECORATIONS[0].id).toBe('inferno_aura');
 
     expect(DEFAULT_PROFILE_EFFECTS.map((e) => e.id)).toEqual(['1481391006199971951']);
     expect(DEFAULT_PROFILE_EFFECTS.map((e) => e.price_coins)).toEqual([750]);
@@ -5393,9 +5581,9 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
         catalog: DEFAULT_AVATAR_DECORATIONS,
         profileEffectsCatalog: DEFAULT_PROFILE_EFFECTS,
         coins: 1200,
-        ownedDecorationIds: ['inferno_eternal_fire'],
+        ownedDecorationIds: ['inferno_aura'],
         ownedProfileEffectIds: ['1481391006199971951'],
-        equippedDecorationId: 'inferno_eternal_fire',
+        equippedDecorationId: 'inferno_aura',
         equippedProfileEffectId: '1481391006199971951',
         lastCoinClaimAt: null,
         reducedMotion: false,
@@ -5412,11 +5600,10 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
         }),
       })
     );
-    expect(shopEffectsHtml).toContain('Profile Effects');
-    expect(shopEffectsHtml).toContain('SPIDER-MAN');
-    expect(shopEffectsHtml).toContain('data-profile-effect="1481391006199971951"');
-    expect(shopEffectsHtml).toContain('Unequip Effect');
-    expect(shopEffectsHtml).toContain('750');
+    expect(shopEffectsHtml).toContain('Profile Decoration');
+    expect(shopEffectsHtml).toContain('Coming Soon');
+    expect(shopEffectsHtml).toContain('Celestial Stardust');
+    expect(shopEffectsHtml).toContain('Monochrome Aura');
 
     const ownedFxRecords: UserProfileEffect[] = [
       {
@@ -5438,10 +5625,10 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
         shopCatalog: DEFAULT_AVATAR_DECORATIONS,
         profileEffectsCatalog: DEFAULT_PROFILE_EFFECTS,
         coins: 1200,
-        ownedDecorationIds: ['inferno_eternal_fire'],
+        ownedDecorationIds: ['inferno_aura'],
         ownedProfileEffectIds: ['1481391006199971951'],
         ownedProfileEffectRecords: ownedFxRecords,
-        equippedDecorationId: 'inferno_eternal_fire',
+        equippedDecorationId: 'inferno_aura',
         equippedProfileEffectId: '1481391006199971951',
         initialSubView: 'overview',
         onUpdateMotionPrefs: () => {},
@@ -5467,10 +5654,10 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
         shopCatalog: DEFAULT_AVATAR_DECORATIONS,
         profileEffectsCatalog: DEFAULT_PROFILE_EFFECTS,
         coins: 1200,
-        ownedDecorationIds: ['inferno_eternal_fire'],
+        ownedDecorationIds: ['inferno_aura'],
         ownedProfileEffectIds: ['1481391006199971951'],
         ownedProfileEffectRecords: ownedFxRecords,
-        equippedDecorationId: 'inferno_eternal_fire',
+        equippedDecorationId: 'inferno_aura',
         equippedProfileEffectId: '1481391006199971951',
         initialSubView: 'edit',
         onUpdateMotionPrefs: () => {},
@@ -5541,7 +5728,7 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
       username: 'fx_tester',
       coins: 1200,
       shards: 0,
-      equipped_decoration_id: 'inferno_eternal_fire',
+      equipped_decoration_id: 'inferno_aura',
       equipped_profile_effect_id: null,
       last_coin_claim_at: null,
       notification_prefs: {
@@ -5806,7 +5993,631 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
       '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com'
     );
   });
+
+  it('renders AnimatedAvatarDecoration for all 9 new transparent frames with tailored animations', () => {
+    const expectedAnimClasses: Record<string, string> = {
+      inferno_aura: 'fc-dec-anim-inferno',
+      thunder_soul: 'fc-dec-anim-thunder',
+      angel_wings: 'fc-dec-anim-angel',
+      sakura_dream: 'fc-dec-anim-sakura',
+      frost_phantom: 'fc-dec-anim-frost',
+      divine_crown: 'fc-dec-anim-crown',
+      galaxy_soul: 'fc-dec-anim-galaxy',
+      dragon_spirit: 'fc-dec-anim-dragon',
+      cyber_phantom: 'fc-dec-anim-cyber',
+    };
+    for (const dec of DEFAULT_AVATAR_DECORATIONS) {
+      const el = React.createElement(AnimatedAvatarDecoration, {
+        avatarUrl: 'https://cdn.example.com/avatar.png',
+        decorationId: dec.id,
+        size: 80,
+        animated: true,
+        name: dec.name,
+      });
+      const html = renderToStaticMarkup(el);
+      expect(html).toContain(dec.image_url!);
+      expect(html).toContain('fc-dec-animated');
+      expect(html).toContain(expectedAnimClasses[dec.id]);
+    }
+  });
+
+  it('tracks accurate per-message Seen status for DMs and group chats and enforces Migration 021 RLS', () => {
+    const now = '2026-12-18T12:00:00.000Z';
+    const makeProfile = (id: string, name: string): Profile => ({
+      id,
+      firebase_uid: `fb-${id}`,
+      email: `${id}@flickchat.gg`,
+      flick_id: `FLICK-${id.toUpperCase()}`,
+      username: id,
+      display_name: name,
+      avatar_url: null,
+      banner_url: null,
+      bio: '',
+      gender: 'prefer_not_to_say',
+      favorite_games: [],
+      status: 'online',
+      privacy_profile: 'public',
+      show_online_status: true,
+      coins: 0,
+      shards: 0,
+      equipped_decoration_id: null,
+      last_coin_claim_at: null,
+      notification_prefs: {
+        messages: true,
+        friend_requests: true,
+        group_invites: true,
+        mentions: true,
+        system: true,
+      },
+      push_token: null,
+      last_seen_at: now,
+      created_at: now,
+    });
+
+    const alice = makeProfile('alice', 'Alice');
+    const bob = makeProfile('bob', 'Bob');
+    const carol = makeProfile('carol', 'Carol');
+
+    const dmConv: Conversation = {
+      id: 'dm-seen-1',
+      name: null,
+      type: 'dm',
+      dm_pair_key: 'alice:bob',
+      description: '',
+      icon_url: null,
+      banner_url: null,
+      invite_code: null,
+      is_public: false,
+      voice_room_enabled: false,
+      announcements_only: false,
+      created_by: alice.id,
+      created_at: now,
+      updated_at: now,
+      peer: bob,
+      members: [
+        { conversation_id: 'dm-seen-1', user_id: alice.id, role: 'member', joined_at: now, last_read_at: now, muted: false, profile: alice },
+        { conversation_id: 'dm-seen-1', user_id: bob.id, role: 'member', joined_at: now, last_read_at: now, muted: false, profile: bob },
+      ],
+    };
+
+    const makeMsg = (id: string, sender: Profile, content: string, reads: { message_id: string; user_id: string; read_at: string }[], deletedAt: string | null = null): Message => ({
+      id,
+      conversation_id: 'dm-seen-1',
+      sender_id: sender.id,
+      content,
+      message_type: 'text',
+      attachment_url: null,
+      attachment_name: null,
+      attachment_mime: null,
+      attachment_size: null,
+      duration_seconds: null,
+      reply_to_id: null,
+      edited_at: null,
+      deleted_at: deletedAt,
+      created_at: now,
+      sender,
+      reactions: [],
+      reads,
+    });
+
+    // Unread outgoing & self-read outgoing must NOT be Seen
+    const msgUnread = makeMsg('m-unread', alice, 'Hey Bob', []);
+    const msgSelfRead = makeMsg('m-self', alice, 'Self read', [{ message_id: 'm-self', user_id: alice.id, read_at: now }]);
+    const msgSeen = makeMsg('m-seen', alice, 'Seen message', [{ message_id: 'm-seen', user_id: bob.id, read_at: now }]);
+    const msgDeleted = makeMsg('m-del', alice, '', [{ message_id: 'm-del', user_id: bob.id, read_at: now }], now);
+    const msgIncoming = makeMsg('m-in', bob, 'Incoming', [{ message_id: 'm-in', user_id: alice.id, read_at: now }]);
+
+    expect(computeMessageSeenState(msgUnread, alice.id, dmConv).seen).toBe(false);
+    expect(computeMessageSeenState(msgSelfRead, alice.id, dmConv).seen).toBe(false);
+    expect(computeMessageSeenState(msgSeen, alice.id, dmConv).seen).toBe(true);
+    expect(computeMessageSeenState(msgDeleted, alice.id, dmConv).seen).toBe(false);
+    expect(computeMessageSeenState(msgIncoming, alice.id, dmConv).seen).toBe(false);
+
+    // Group chat: require ALL other members to have read before marking Seen
+    const groupConv: Conversation = {
+      ...dmConv,
+      id: 'grp-seen-1',
+      type: 'group',
+      name: 'Squad',
+      peer: undefined,
+      members: [
+        { conversation_id: 'grp-seen-1', user_id: alice.id, role: 'owner', joined_at: now, last_read_at: now, muted: false, profile: alice },
+        { conversation_id: 'grp-seen-1', user_id: bob.id, role: 'member', joined_at: now, last_read_at: now, muted: false, profile: bob },
+        { conversation_id: 'grp-seen-1', user_id: carol.id, role: 'member', joined_at: now, last_read_at: now, muted: false, profile: carol },
+      ],
+    };
+
+    const grpPartial = makeMsg('g-1', alice, 'Ready?', [{ message_id: 'g-1', user_id: bob.id, read_at: now }]);
+    const grpAll = makeMsg('g-2', alice, 'Drop now', [
+      { message_id: 'g-2', user_id: bob.id, read_at: now },
+      { message_id: 'g-2', user_id: carol.id, read_at: now },
+    ]);
+    expect(computeMessageSeenState(grpPartial, alice.id, groupConv)).toMatchObject({
+      seen: false,
+      seenCount: 1,
+      expectedCount: 2,
+    });
+    expect(computeMessageSeenState(grpAll, alice.id, groupConv)).toMatchObject({
+      seen: true,
+      seenCount: 2,
+      expectedCount: 2,
+    });
+
+    // Real-time merge helper: ignores self-read, deduplicates identical rows, updates new reader
+    const initialList = [msgUnread, msgSeen];
+    expect(mergeMessageReadReceipt(initialList, { message_id: 'm-unread', user_id: alice.id, read_at: now })).toBe(initialList);
+    expect(mergeMessageReadReceipt(initialList, { message_id: 'm-seen', user_id: bob.id, read_at: now })).toBe(initialList);
+    const merged = mergeMessageReadReceipt(initialList, { message_id: 'm-unread', user_id: bob.id, read_at: now });
+    expect(computeMessageSeenState(merged[0]!, alice.id, dmConv).seen).toBe(true);
+
+    // SSR check: only the genuinely read outgoing message renders Seen indicator
+    const html = renderToStaticMarkup(
+      React.createElement(ChatThread, {
+        conversation: dmConv,
+        currentUser: alice,
+        messages: [msgUnread, msgSeen],
+        loadingMessages: false,
+        hasMoreMessages: false,
+        typingUsers: [],
+        voiceParticipants: [],
+        inVoiceRoom: false,
+        isMuted: false,
+        isDeafened: false,
+        isSpeaking: false,
+        reducedMotion: false,
+        onLoadOlder: async () => {},
+        onSendMessage: async () => {},
+        onEditMessage: async () => {},
+        onDeleteMessage: async () => {},
+        onToggleReaction: async () => {},
+        onTypingSignal: () => {},
+        onOpenProfile: () => {},
+        onOpenGroupSettings: () => {},
+        onJoinVoice: async () => {},
+        onLeaveVoice: async () => {},
+        onToggleMute: () => {},
+        onToggleDeafen: () => {},
+        onPreviewMedia: () => {},
+      })
+    );
+    const seenMatches = html.match(/data-testid="message-seen-indicator"/g) ?? [];
+    expect(seenMatches.length).toBe(1);
+    expect(html).toContain('<span>Seen</span>');
+
+    // Migration 021 security check
+    const migPath = path.join(process.cwd(), 'supabase/migrations/021_message_reads_security_and_realtime.sql');
+    const migSql = fs.readFileSync(migPath, 'utf8');
+    expect(migSql).toContain('m.sender_id <> public.get_my_profile_id()');
+    expect(migSql).toContain('supabase_realtime');
+    expect(migSql).toContain('message_reads');
+  });
+
+  it('fixes forward, read receipts, reactions backend routes and ForwardMessageModal UI', async () => {
+    const profiles = [
+      { id: 'u-alice', firebase_uid: 'fb-alice', email: 'alice@flickchat.gg', display_name: 'Alice', username: 'alice', avatar_url: null, app_role: 'user', status: 'online' },
+      { id: 'u-bob', firebase_uid: 'fb-bob', email: 'bob@flickchat.gg', display_name: 'Bob', username: 'bob', avatar_url: null, app_role: 'user', status: 'online' },
+      { id: 'u-eve', firebase_uid: 'fb-eve', email: 'eve@flickchat.gg', display_name: 'Eve', username: 'eve', avatar_url: null, app_role: 'user', status: 'online' },
+    ];
+    const memberships = [
+      { conversation_id: 'conv-src', user_id: 'u-alice' },
+      { conversation_id: 'conv-src', user_id: 'u-bob' },
+      { conversation_id: 'conv-dst', user_id: 'u-alice' },
+      { conversation_id: 'conv-dst', user_id: 'u-bob' },
+      { conversation_id: 'conv-private', user_id: 'u-bob' },
+    ];
+    const messages: Array<Record<string, unknown>> = [
+      {
+        id: 'msg-bob-1',
+        conversation_id: 'conv-src',
+        sender_id: 'u-bob',
+        content: 'Hello from Bob',
+        message_type: 'text',
+        attachment_url: null,
+        attachment_name: null,
+        attachment_mime: null,
+        attachment_size: null,
+        duration_seconds: null,
+        deleted_at: null,
+        created_at: '2026-12-18T12:00:00.000Z',
+      },
+      {
+        id: 'msg-alice-1',
+        conversation_id: 'conv-src',
+        sender_id: 'u-alice',
+        content: 'Hello from Alice',
+        message_type: 'text',
+        attachment_url: null,
+        attachment_name: null,
+        attachment_mime: null,
+        attachment_size: null,
+        duration_seconds: null,
+        deleted_at: null,
+        created_at: '2026-12-18T12:01:00.000Z',
+      },
+    ];
+    const reads: Array<{ message_id: string; user_id: string; read_at: string }> = [];
+    const reactions: Array<{ id: string; message_id: string; user_id: string; emoji: string; created_at: string }> = [];
+    let simulateDuplicateOnInsert = false;
+    let nextSeq = 1;
+
+    // Simulates live Supabase schema missing muted_until, forwarded_from_id, forwarded_from_name, channel_id
+    const createMockDb = () => ({
+      from: (table: string) => {
+        let mode: 'select' | 'insert' | 'update' | 'delete' | 'upsert' = 'select';
+        let selectCols = '*';
+        let payload: unknown = null;
+        const eqFilters: Array<[string, unknown]> = [];
+        const inFilters: Array<[string, unknown[]]> = [];
+
+        const matches = (row: Record<string, unknown>) => {
+          for (const [k, v] of eqFilters) {
+            if (row[k] !== v) return false;
+          }
+          for (const [k, vals] of inFilters) {
+            if (!vals.includes(row[k])) return false;
+          }
+          return true;
+        };
+
+        const run = async (): Promise<{ data: unknown; error: { code?: string; message: string } | null }> => {
+          if (table === 'conversation_members' && mode === 'select' && selectCols.includes('muted_until')) {
+            return { data: null, error: { code: '42703', message: 'column conversation_members.muted_until does not exist' } };
+          }
+          if (table === 'messages' && mode === 'insert') {
+            const p = payload as Record<string, unknown>;
+            if ('forwarded_from_id' in p || 'forwarded_from_name' in p || 'channel_id' in p) {
+              return { data: null, error: { code: '42703', message: 'column messages.forwarded_from_id does not exist' } };
+            }
+            const inserted = { ...p, id: `msg-fwd-${nextSeq++}`, created_at: '2026-12-18T12:05:00.000Z', deleted_at: null };
+            messages.push(inserted);
+            return { data: inserted, error: null };
+          }
+          if (table === 'profiles') {
+            return { data: profiles.filter((r) => matches(r as Record<string, unknown>)), error: null };
+          }
+          if (table === 'conversation_members') {
+            if (mode === 'update') return { data: [], error: null };
+            return { data: memberships.filter((r) => matches(r as Record<string, unknown>)), error: null };
+          }
+          if (table === 'messages') {
+            return { data: messages.filter((r) => matches(r)), error: null };
+          }
+          if (table === 'message_reads') {
+            if (mode === 'upsert') {
+              const incoming = Array.isArray(payload) ? payload : [payload];
+              for (const item of incoming as Array<{ message_id: string; user_id: string; read_at: string }>) {
+                const exists = reads.some((r) => r.message_id === item.message_id && r.user_id === item.user_id);
+                if (!exists) reads.push(item);
+              }
+              return { data: incoming, error: null };
+            }
+            return { data: reads.filter((r) => matches(r as Record<string, unknown>)), error: null };
+          }
+          if (table === 'message_reactions') {
+            if (mode === 'insert') {
+              if (simulateDuplicateOnInsert) {
+                simulateDuplicateOnInsert = false;
+                return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
+              }
+              const item = payload as { message_id: string; user_id: string; emoji: string };
+              const exists = reactions.some((r) => r.message_id === item.message_id && r.user_id === item.user_id && r.emoji === item.emoji);
+              if (exists) {
+                return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
+              }
+              const created = { id: `rx-${nextSeq++}`, ...item, created_at: '2026-12-18T12:06:00.000Z' };
+              reactions.push(created);
+              return { data: created, error: null };
+            }
+            if (mode === 'delete') {
+              for (let i = reactions.length - 1; i >= 0; i -= 1) {
+                if (matches(reactions[i] as Record<string, unknown>)) reactions.splice(i, 1);
+              }
+              return { data: [], error: null };
+            }
+            return { data: reactions.filter((r) => matches(r as Record<string, unknown>)), error: null };
+          }
+          return { data: [], error: null };
+        };
+
+        const chain: Record<string, any> = {
+          select: (cols = '*') => {
+            if (mode !== 'insert' && mode !== 'update' && mode !== 'upsert' && mode !== 'delete') {
+              mode = 'select';
+            }
+            selectCols = cols;
+            return chain;
+          },
+          insert: (p: unknown) => {
+            mode = 'insert';
+            payload = p;
+            return chain;
+          },
+          upsert: (p: unknown) => {
+            mode = 'upsert';
+            payload = p;
+            return chain;
+          },
+          update: (p: unknown) => {
+            mode = 'update';
+            payload = p;
+            return chain;
+          },
+          delete: () => {
+            mode = 'delete';
+            return chain;
+          },
+          eq: (col: string, val: unknown) => {
+            eqFilters.push([col, val]);
+            return chain;
+          },
+          in: (col: string, vals: unknown[]) => {
+            inFilters.push([col, vals]);
+            return chain;
+          },
+          order: () => chain,
+          maybeSingle: async () => {
+            const res = await run();
+            return { data: Array.isArray(res.data) ? res.data[0] ?? null : res.data, error: res.error };
+          },
+          single: async () => {
+            const res = await run();
+            return { data: Array.isArray(res.data) ? res.data[0] ?? null : res.data, error: res.error };
+          },
+          then: (resolve: (v: unknown) => void) => run().then(resolve),
+        };
+        return chain;
+      },
+    });
+
+    const app = express();
+    app.use(express.json());
+    const authMiddleware: express.RequestHandler = (req, res, next) => {
+      const uid = String(req.headers['x-test-uid'] || '');
+      if (!uid) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      (req as express.Request & { firebaseUser?: Record<string, unknown> }).firebaseUser = {
+        uid,
+        email: `${uid}@flickchat.gg`,
+        emailVerified: true,
+        name: uid,
+        picture: null,
+        role: 'authenticated',
+      };
+      next();
+    };
+    app.use(
+      '/api/groups',
+      createGroupsRouter({
+        authMiddleware,
+        resolveSupabaseAdmin: () => createMockDb() as any,
+        isVerifiedPlatformAdmin: async () => false,
+      })
+    );
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind server');
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // 1. Forward succeeds even when muted_until & forwarded_from_* columns are missing (42703)
+      const fwdOk = await fetch(`${base}/api/groups/messages/msg-bob-1/forward`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-uid': 'fb-alice' },
+        body: JSON.stringify({ targetConversationId: 'conv-dst' }),
+      });
+      expect(fwdOk.status).toBe(201);
+      const fwdJson = (await fwdOk.json()) as { message: { content: string; conversation_id: string; forwarded_from_id: string; forwarded_from_name: string } };
+      expect(fwdJson.message.content).toBe('Hello from Bob');
+      expect(fwdJson.message.conversation_id).toBe('conv-dst');
+      expect(fwdJson.message.forwarded_from_id).toBe('msg-bob-1');
+      expect(fwdJson.message.forwarded_from_name).toBe('Bob');
+
+      // Non-member of source rejected with clear source 403
+      const fwdNoSrc = await fetch(`${base}/api/groups/messages/msg-bob-1/forward`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-uid': 'fb-eve' },
+        body: JSON.stringify({ targetConversationId: 'conv-dst' }),
+      });
+      expect(fwdNoSrc.status).toBe(403);
+      expect(((await fwdNoSrc.json()) as { error: string }).error.toLowerCase()).toContain('source');
+
+      // Non-member of target rejected with clear target 403
+      const fwdNoDst = await fetch(`${base}/api/groups/messages/msg-bob-1/forward`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-uid': 'fb-alice' },
+        body: JSON.stringify({ targetConversationId: 'conv-private' }),
+      });
+      expect(fwdNoDst.status).toBe(403);
+      expect(((await fwdNoDst.json()) as { error: string }).error.toLowerCase()).toContain('target');
+
+      // 2. Read receipts filter out sender's own messages & block non-members
+      const readDeny = await fetch(`${base}/api/groups/conversations/conv-src/reads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-uid': 'fb-eve' },
+        body: JSON.stringify({ messageIds: ['msg-bob-1'] }),
+      });
+      expect(readDeny.status).toBe(403);
+
+      const readOk = await fetch(`${base}/api/groups/conversations/conv-src/reads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-uid': 'fb-alice' },
+        body: JSON.stringify({ messageIds: ['msg-alice-1', 'msg-bob-1'] }),
+      });
+      expect(readOk.status).toBe(200);
+      const readJson = (await readOk.json()) as { markedIds: string[] };
+      expect(readJson.markedIds).toEqual(['msg-bob-1']);
+      expect(reads.some((r) => r.message_id === 'msg-alice-1' && r.user_id === 'u-alice')).toBe(false);
+
+      // 3. Reactions add, handle 23505 duplicates safely, toggle remove, and block non-members
+      const rxDeny = await fetch(`${base}/api/groups/messages/msg-bob-1/reactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-uid': 'fb-eve' },
+        body: JSON.stringify({ emoji: '🔥' }),
+      });
+      expect(rxDeny.status).toBe(403);
+
+      simulateDuplicateOnInsert = true;
+      const rxDup = await fetch(`${base}/api/groups/messages/msg-bob-1/reactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-uid': 'fb-alice' },
+        body: JSON.stringify({ emoji: '👍' }),
+      });
+      expect(rxDup.status).toBe(200);
+      expect(((await rxDup.json()) as { action: string }).action).toBe('added');
+
+      const rxAdd = await fetch(`${base}/api/groups/messages/msg-bob-1/reactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-uid': 'fb-alice' },
+        body: JSON.stringify({ emoji: '🔥' }),
+      });
+      expect(rxAdd.status).toBe(200);
+      const rxAddJson = (await rxAdd.json()) as { action: string; reactions: Array<{ emoji: string }> };
+      expect(rxAddJson.action).toBe('added');
+      expect(rxAddJson.reactions.map((r) => r.emoji)).toEqual(['🔥']);
+
+      const rxRemove = await fetch(`${base}/api/groups/messages/msg-bob-1/reactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-uid': 'fb-alice' },
+        body: JSON.stringify({ emoji: '🔥' }),
+      });
+      expect(rxRemove.status).toBe(200);
+      const rxRemJson = (await rxRemove.json()) as { action: string; reactions: Array<unknown> };
+      expect(rxRemJson.action).toBe('removed');
+      expect(rxRemJson.reactions).toHaveLength(0);
+
+      // Meta endpoint returns reads scoped strictly to verified conversation membership
+      const metaOk = await fetch(`${base}/api/groups/conversations/conv-src/message-meta?ids=msg-bob-1,msg-alice-1`, {
+        headers: { 'x-test-uid': 'fb-alice' },
+      });
+      expect(metaOk.status).toBe(200);
+      const metaJson = (await metaOk.json()) as { reads: Array<{ message_id: string }> };
+      expect(metaJson.reads).toHaveLength(1);
+      expect(metaJson.reads[0]!.message_id).toBe('msg-bob-1');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // 4. ForwardMessageModal SSR check: each conversation row has its own immediate Forward icon button
+    const now = '2026-12-18T12:00:00.000Z';
+    const peerProfile: Profile = {
+      id: 'u-bob',
+      firebase_uid: 'fb-bob',
+      email: 'bob@flickchat.gg',
+      flick_id: 'FLICK-BOB',
+      username: 'bob',
+      display_name: 'Bob',
+      avatar_url: null,
+      banner_url: null,
+      bio: '',
+      gender: 'prefer_not_to_say',
+      favorite_games: [],
+      status: 'online',
+      privacy_profile: 'public',
+      show_online_status: true,
+      coins: 0,
+      shards: 0,
+      equipped_decoration_id: null,
+      last_coin_claim_at: null,
+      notification_prefs: { messages: true, friend_requests: true, group_invites: true, mentions: true, system: true },
+      push_token: null,
+      last_seen_at: now,
+      created_at: now,
+    };
+    const modalHtml = renderToStaticMarkup(
+      React.createElement(ForwardMessageModal, {
+        open: true,
+        message: {
+          id: 'msg-bob-1',
+          conversation_id: 'conv-src',
+          sender_id: 'u-bob',
+          content: 'Forward me',
+          message_type: 'text',
+          attachment_url: null,
+          attachment_name: null,
+          attachment_mime: null,
+          attachment_size: null,
+          duration_seconds: null,
+          reply_to_id: null,
+          edited_at: null,
+          deleted_at: null,
+          created_at: now,
+          reactions: [],
+          reads: [],
+        },
+        conversations: [
+          {
+            id: 'conv-dm',
+            name: null,
+            type: 'dm',
+            dm_pair_key: 'a:b',
+            description: '',
+            icon_url: null,
+            banner_url: null,
+            invite_code: null,
+            is_public: false,
+            voice_room_enabled: false,
+            announcements_only: false,
+            created_by: 'u-alice',
+            created_at: now,
+            updated_at: now,
+            peer: peerProfile,
+            members: [],
+          },
+          {
+            id: 'conv-grp',
+            name: 'Squad Alpha',
+            type: 'group',
+            dm_pair_key: null,
+            description: '',
+            icon_url: null,
+            banner_url: null,
+            invite_code: null,
+            is_public: false,
+            voice_room_enabled: true,
+            announcements_only: false,
+            created_by: 'u-alice',
+            created_at: now,
+            updated_at: now,
+            members: [],
+          },
+        ],
+        reducedMotion: true,
+        onClose: () => {},
+        onForward: async () => {},
+      })
+    );
+    expect(modalHtml).toContain('aria-label="Forward to Bob"');
+    expect(modalHtml).toContain('aria-label="Forward to Squad Alpha"');
+
+    // 5. Migration 022 & Android MediaProjection safeguards check
+    const mig022 = fs.readFileSync(
+      path.join(process.cwd(), 'supabase/migrations/022_forward_and_reactions_schema_fix.sql'),
+      'utf8'
+    );
+    expect(mig022).toContain('muted_until');
+    expect(mig022).toContain('forwarded_from_id');
+    expect(mig022).toContain('forwarded_from_name');
+    expect(mig022).toContain('idx_message_reactions_unique_user_emoji');
+    expect(mig022).toContain('m.sender_id <> public.get_my_profile_id()');
+    expect(mig022).toContain('supabase_realtime');
+
+    const pluginKt = fs.readFileSync(
+      path.join(process.cwd(), 'android/app/src/main/java/com/flickchat/app/ScreenSharePlugin.kt'),
+      'utf8'
+    );
+    const managerKt = fs.readFileSync(
+      path.join(process.cwd(), 'android/app/src/main/java/com/flickchat/app/ScreenShareManager.kt'),
+      'utf8'
+    );
+    expect(pluginKt).toContain('ScreenShareService.isForegroundActive()');
+    expect(managerKt).toContain('buffer.rewind()');
+  });
 });
+
 
 
 

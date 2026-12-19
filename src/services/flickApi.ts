@@ -1987,11 +1987,33 @@ export async function fetchMessages(
   const msgIds = list.map((m) => m.id);
   const senderIds = Array.from(new Set(list.map((m) => m.sender_id)));
 
-  const [senderMap, { data: reactions }, { data: reads }] = await Promise.all([
+  const [senderMap, reactionsRes, readsRes] = await Promise.all([
     fetchPublicProfilesMap(client, senderIds),
-    client.from('message_reactions').select('*').in('message_id', msgIds),
-    client.from('message_reads').select('*').in('message_id', msgIds),
+    client.from('message_reactions').select('id, message_id, user_id, emoji, created_at').in('message_id', msgIds),
+    client.from('message_reads').select('message_id, user_id, read_at').in('message_id', msgIds),
   ]);
+
+  let reactionsList = (reactionsRes.data ?? []) as MessageReaction[];
+  let readsList = (readsRes.data ?? []) as { message_id: string; user_id: string; read_at: string }[];
+
+  if (reactionsRes.error || readsRes.error) {
+    try {
+      const meta = await fetchGroupApi<{
+        reactions: MessageReaction[];
+        reads: { message_id: string; user_id: string; read_at: string }[];
+      }>(
+        `/conversations/${encodeURIComponent(conversationId)}/message-meta?ids=${encodeURIComponent(
+          msgIds.join(',')
+        )}`
+      );
+      if (reactionsRes.error) reactionsList = meta.reactions ?? [];
+      if (readsRes.error) readsList = meta.reads ?? [];
+    } catch (metaErr) {
+      if (import.meta.env.DEV) {
+        console.warn('[flickApi] Failed to fetch message-meta fallback:', metaErr);
+      }
+    }
+  }
 
   const msgById = new Map(list.map((m) => [m.id, m]));
 
@@ -2017,10 +2039,8 @@ export async function fetchMessages(
         attachment_url: attachmentUrl,
         sender: senderMap.get(m.sender_id),
         reply_to: m.reply_to_id ? msgById.get(m.reply_to_id) ?? null : null,
-        reactions: ((reactions ?? []) as MessageReaction[]).filter((r) => r.message_id === m.id),
-        reads: ((reads ?? []) as { message_id: string; user_id: string; read_at: string }[]).filter(
-          (rd) => rd.message_id === m.id
-        ),
+        reactions: reactionsList.filter((r) => r.message_id === m.id),
+        reads: readsList.filter((rd) => rd.message_id === m.id),
       };
     })
   );
@@ -2173,38 +2193,132 @@ export async function deleteMessage(messageId: string) {
   if (error) throw error;
 }
 
-export async function toggleReaction(messageId: string, userId: string, emoji: string) {
-  const client = requireSupabaseClient();
-  const { data: existing } = await client
-    .from('message_reactions')
-    .select('id')
-    .eq('message_id', messageId)
-    .eq('user_id', userId)
-    .eq('emoji', emoji)
-    .maybeSingle();
-
-  if (existing) {
-    await client.from('message_reactions').delete().eq('id', existing.id);
-    return 'removed';
-  }
-  const { error } = await client
-    .from('message_reactions')
-    .insert({ message_id: messageId, user_id: userId, emoji });
-  if (error) throw error;
-  return 'added';
+function isRlsOrPermissionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; status?: unknown; message?: unknown };
+  const code = typeof e.code === 'string' ? e.code : '';
+  const status = typeof e.status === 'number' ? e.status : 0;
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+  return (
+    code === '42501' ||
+    code === 'PGRST301' ||
+    status === 401 ||
+    status === 403 ||
+    msg.includes('row-level security') ||
+    msg.includes('permission denied') ||
+    msg.includes('jwt')
+  );
 }
 
-export async function markMessagesRead(conversationId: string, messageIds: string[], userId: string) {
-  const client = requireSupabaseClient();
-  await client
-    .from('conversation_members')
-    .update({ last_read_at: new Date().toISOString() })
-    .eq('conversation_id', conversationId)
-    .eq('user_id', userId);
+export async function toggleReaction(
+  messageId: string,
+  userId: string,
+  emoji: string
+): Promise<{ action: 'added' | 'removed'; reactions?: MessageReaction[] }> {
+  const cleanEmoji = emoji.trim();
+  if (!cleanEmoji) throw new Error('Emoji is required.');
 
-  if (messageIds.length === 0) return;
-  const rows = messageIds.map((id) => ({ message_id: id, user_id: userId }));
-  await client.from('message_reads').upsert(rows, { onConflict: 'message_id,user_id' });
+  const client = requireSupabaseClient();
+  try {
+    const { data: existing, error: selErr } = await client
+      .from('message_reactions')
+      .select('id')
+      .eq('message_id', messageId)
+      .eq('user_id', userId)
+      .eq('emoji', cleanEmoji)
+      .maybeSingle();
+    if (selErr) throw selErr;
+
+    let action: 'added' | 'removed' = 'added';
+    if (existing) {
+      const { error: delErr } = await client
+        .from('message_reactions')
+        .delete()
+        .eq('message_id', messageId)
+        .eq('user_id', userId)
+        .eq('emoji', cleanEmoji);
+      if (delErr) throw delErr;
+      action = 'removed';
+    } else {
+      const { error: insErr } = await client
+        .from('message_reactions')
+        .insert({ message_id: messageId, user_id: userId, emoji: cleanEmoji });
+      if (insErr && insErr.code !== '23505') throw insErr;
+      action = 'added';
+    }
+
+    const { data: updatedRows } = await client
+      .from('message_reactions')
+      .select('id, message_id, user_id, emoji, created_at')
+      .eq('message_id', messageId)
+      .order('created_at', { ascending: true });
+
+    return {
+      action,
+      reactions: (updatedRows ?? undefined) as MessageReaction[] | undefined,
+    };
+  } catch (err) {
+    if (isRlsOrPermissionError(err)) {
+      const res = await fetchGroupApi<{
+        action: 'added' | 'removed';
+        reactions: MessageReaction[];
+      }>(`/messages/${encodeURIComponent(messageId)}/reactions`, {
+        method: 'POST',
+        body: JSON.stringify({ emoji: cleanEmoji }),
+      });
+      return { action: res.action, reactions: res.reactions };
+    }
+    throw err;
+  }
+}
+
+export async function markMessagesRead(
+  conversationId: string,
+  messageIds: string[],
+  userId: string
+): Promise<{ markedIds: string[]; readAt: string }> {
+  const client = requireSupabaseClient();
+  const readAt = new Date().toISOString();
+  const uniqueIds = Array.from(new Set(messageIds.map((id) => id.trim()).filter(Boolean)));
+
+  if (uniqueIds.length === 0) {
+    await client
+      .from('conversation_members')
+      .update({ last_read_at: readAt })
+      .eq('conversation_id', conversationId)
+      .eq('user_id', userId);
+    return { markedIds: [], readAt };
+  }
+
+  try {
+    const { error: memberError } = await client
+      .from('conversation_members')
+      .update({ last_read_at: readAt })
+      .eq('conversation_id', conversationId)
+      .eq('user_id', userId);
+    if (memberError && import.meta.env.DEV) {
+      console.warn('[flickApi] Failed to update conversation_members.last_read_at:', memberError.message);
+    }
+
+    const rows = uniqueIds.map((id) => ({ message_id: id, user_id: userId, read_at: readAt }));
+    const { error: readsError } = await client
+      .from('message_reads')
+      .upsert(rows, { onConflict: 'message_id,user_id', ignoreDuplicates: true });
+    if (readsError) throw readsError;
+
+    return { markedIds: uniqueIds, readAt };
+  } catch (err) {
+    if (isRlsOrPermissionError(err)) {
+      return fetchGroupApi<{ markedIds: string[]; readAt: string }>(
+        `/conversations/${encodeURIComponent(conversationId)}/reads`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ messageIds: uniqueIds }),
+        }
+      );
+    }
+    throw err;
+  }
 }
 
 export async function uploadPublicAsset(

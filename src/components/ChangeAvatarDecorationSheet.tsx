@@ -210,6 +210,7 @@ export const ChangeAvatarDecorationSheet: React.FC<ChangeAvatarDecorationSheetPr
                       decorationId={draftDecorationId}
                       name={profile.display_name}
                       size={activeVariation.previewSize}
+                      fitWithinPx={188}
                       animated={!reducedMotion && activeVariation.animated}
                       showStatus
                       status={profile.status}
@@ -357,6 +358,7 @@ export const ChangeAvatarDecorationSheet: React.FC<ChangeAvatarDecorationSheetPr
                             decorationId={dec.id}
                             name={dec.name}
                             size={52}
+                            fitWithinPx={72}
                             animated={!reducedMotion}
                           />
                         </div>

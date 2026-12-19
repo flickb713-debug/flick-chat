@@ -78,6 +78,8 @@ interface HomeWorkspaceProps {
   onJoinPublicGroup: (
     codeOrId: string
   ) => Promise<void | { pending?: boolean; message?: string }>;
+  isVisible?: boolean;
+  onMessagesViewed?: (convId: string, messageIds: string[]) => void;
 }
 
 export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
@@ -120,6 +122,8 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   onToggleMute,
   onToggleDeafen,
   onPreviewMedia,
+  isVisible = true,
+  onMessagesViewed,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -224,6 +228,12 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               onToggleMute={onToggleMute}
               onToggleDeafen={onToggleDeafen}
               onPreviewMedia={onPreviewMedia}
+              isVisible={isVisible}
+              onMessagesViewed={
+                onMessagesViewed
+                  ? (ids) => onMessagesViewed(activeConversation.id, ids)
+                  : undefined
+              }
             />
           </motion.div>
         ) : (

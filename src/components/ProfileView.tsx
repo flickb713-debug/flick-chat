@@ -43,6 +43,7 @@ import { ProfileEffectOverlay } from './ProfileEffectOverlay';
 import type { ShopSubView } from './ShopView';
 import {
   DEFAULT_AVATAR_DECORATIONS,
+  formatCoins,
   DEFAULT_PROFILE_EFFECTS,
   FLICK_AVATAR_PRESETS,
   getDecorationMeta,
@@ -1185,6 +1186,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         src={profile.avatar_url}
                         name={profile.display_name}
                         size="2xl"
+                        fitWithinPx={188}
                         shape="circle"
                         status={profile.status}
                         showStatus
@@ -1194,7 +1196,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </div>
 
                   {/* Prominent Display Name Directly Below Logo */}
-                  <h1 className="mt-2.5 font-display text-2xl sm:text-3xl font-bold tracking-tight text-white break-words max-w-full">
+                  <h1
+                    className={`${
+                      activeDecorationId ? 'mt-9 sm:mt-10' : 'mt-2.5'
+                    } font-display text-2xl sm:text-3xl font-bold tracking-tight text-white break-words max-w-full`}
+                  >
                     {profile.display_name}
                   </h1>
 
@@ -1299,7 +1305,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     <div className="mt-3.5 pt-3.5 border-t border-[#1F1F25]">
                       {acceptedFriends.length > 0 ? (
                         <div className="flex items-center justify-between gap-3">
-                          <div className="flex items-center -space-x-2 overflow-hidden">
+                          <div className="flex items-center -space-x-2 overflow-visible py-1 px-1">
                             {acceptedFriends.slice(0, 7).map((f) => {
                               const friend = f.peer!;
                               return (
@@ -1312,6 +1318,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                                     src={friend.avatar_url}
                                     name={friend.display_name}
                                     size="sm"
+                                    fitWithinPx={54}
                                     shape="circle"
                                     status={friend.status}
                                     showStatus
@@ -1510,7 +1517,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     className="min-h-[48px] rounded-full flex flex-col items-center justify-center gap-0.5 px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 press-scale cursor-pointer text-white/90 hover:text-white hover:bg-[#1B1B22]"
                   >
                     <Coins className="w-[18px] h-[18px] text-amber-400" />
-                    <span className="font-mono-tabular">{effectiveCoins} Coins</span>
+                    <span className="font-mono-tabular">{formatCoins(effectiveCoins)} Coins</span>
                   </button>
 
                   <button
@@ -2169,34 +2176,42 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               aria-label="Profile Customization Settings"
               className="space-y-4 pt-1 pb-4"
             >
-              {/* 1. Avatar Decoration (opens redesigned Shop) */}
+              {/* 1. Avatar Decoration (opens Change Avatar Decoration picker sheet) */}
               <div className="space-y-1.5">
                 <p className="text-xs font-semibold text-[#A1A1AA] px-1">
                   Avatar Decoration
                 </p>
                 <button
                   type="button"
-                  onClick={() => onOpenShop?.('home', 'inferno_eternal_fire')}
+                  onClick={() => setChangeDecorationSheetOpen(true)}
                   className="group w-full min-h-[64px] px-4 py-3 rounded-2xl bg-[#111114] hover:bg-[#17171C] border border-[#26262E] hover:border-[#DC2626]/60 flex items-center justify-between gap-3.5 transition-colors cursor-pointer press-scale text-left"
                 >
                   <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-[#0A0A0D] border border-[#24242C] flex items-center justify-center shrink-0 overflow-visible">
+                    <div className="w-10 h-10 rounded-xl bg-[#0A0A0D] border border-[#24242C] flex items-center justify-center shrink-0 overflow-hidden">
                       {activeDecorationId ? (
                         <AnimatedAvatarDecoration
                           avatarUrl={profile.avatar_url}
                           centerMode="transparent"
                           decorationId={activeDecorationId}
-                          name={activeDecoration?.name ?? 'FIRE AURA'}
+                          name={activeDecoration?.name ?? 'Avatar Decoration'}
                           size={30}
+                          fitWithinPx={38}
                           animated={!reduced}
                         />
                       ) : (
                         <Ban className="w-5 h-5 text-[#8E8E98]" />
                       )}
                     </div>
-                    <span className="text-sm font-semibold text-white truncate">
-                      {activeDecoration ? activeDecoration.name : 'None'}
-                    </span>
+                    <div className="min-w-0">
+                      <span className="block text-sm font-semibold text-white truncate">
+                        {activeDecoration ? activeDecoration.name : 'None'}
+                      </span>
+                      <span className="block text-[11px] text-[#8E8E98]">
+                        {activeDecoration
+                          ? 'Tap to change or remove'
+                          : 'Tap to equip or browse Shop'}
+                      </span>
+                    </div>
                   </div>
                   <ChevronRight className="w-5 h-5 text-[#8E8E98] group-hover:text-white transition-colors shrink-0" />
                 </button>

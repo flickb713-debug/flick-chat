@@ -2697,6 +2697,273 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     res.json({ message: data });
   });
 
+  // Fetch real reads & reactions for messages inside a verified conversation membership
+  router.get('/conversations/:conversationId/message-meta', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const conversationId = String(req.params.conversationId || '').trim();
+    if (!conversationId) {
+      res.status(400).json({ error: 'conversationId is required.' });
+      return;
+    }
+
+    const { data: membership, error: memErr } = await supabase
+      .from('conversation_members')
+      .select('user_id')
+      .eq('conversation_id', conversationId)
+      .eq('user_id', caller.id)
+      .maybeSingle();
+    if (memErr) {
+      res.status(500).json({ error: 'Failed to verify conversation membership.' });
+      return;
+    }
+    if (!membership) {
+      res.status(403).json({ error: 'Forbidden: membership required in this conversation.' });
+      return;
+    }
+
+    const rawIds = typeof req.query?.ids === 'string' ? req.query.ids : '';
+    const requestedIds = Array.from(
+      new Set(
+        rawIds
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 100);
+
+    if (requestedIds.length === 0) {
+      res.json({ reactions: [], reads: [] });
+      return;
+    }
+
+    // Scope strictly to message IDs that belong to this conversation
+    const { data: validMsgs, error: msgErr } = await supabase
+      .from('messages')
+      .select('id')
+      .eq('conversation_id', conversationId)
+      .in('id', requestedIds);
+    if (msgErr) {
+      res.status(500).json({ error: 'Failed to verify messages in conversation.' });
+      return;
+    }
+    const validIds = (validMsgs ?? []).map((m) => String(m.id));
+    if (validIds.length === 0) {
+      res.json({ reactions: [], reads: [] });
+      return;
+    }
+
+    const [{ data: reactions }, { data: reads }] = await Promise.all([
+      supabase.from('message_reactions').select('id, message_id, user_id, emoji, created_at').in('message_id', validIds),
+      supabase.from('message_reads').select('message_id, user_id, read_at').in('message_id', validIds),
+    ]);
+
+    res.json({
+      reactions: reactions ?? [],
+      reads: reads ?? [],
+    });
+  });
+
+  // Mark incoming messages as read securely (never allows self-read receipts)
+  router.post('/conversations/:conversationId/reads', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const conversationId = String(req.params.conversationId || '').trim();
+    if (!conversationId) {
+      res.status(400).json({ error: 'conversationId is required.' });
+      return;
+    }
+
+    const { data: membership, error: memErr } = await supabase
+      .from('conversation_members')
+      .select('user_id')
+      .eq('conversation_id', conversationId)
+      .eq('user_id', caller.id)
+      .maybeSingle();
+    if (memErr) {
+      res.status(500).json({ error: 'Failed to verify conversation membership.' });
+      return;
+    }
+    if (!membership) {
+      res.status(403).json({ error: 'Forbidden: membership required in this conversation.' });
+      return;
+    }
+
+    const readAt = new Date().toISOString();
+    await supabase
+      .from('conversation_members')
+      .update({ last_read_at: readAt })
+      .eq('conversation_id', conversationId)
+      .eq('user_id', caller.id);
+
+    const rawIds = Array.isArray(req.body?.messageIds) ? req.body.messageIds : [];
+    const candidateIds = Array.from(
+      new Set(
+        rawIds
+          .filter((id: unknown): id is string => typeof id === 'string')
+          .map((id: string) => id.trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 100);
+
+    if (candidateIds.length === 0) {
+      res.json({ markedIds: [], readAt });
+      return;
+    }
+
+    // Only allow marking messages that belong to this conversation and were sent by someone else
+    const { data: targetMsgs, error: msgErr } = await supabase
+      .from('messages')
+      .select('id, sender_id')
+      .eq('conversation_id', conversationId)
+      .in('id', candidateIds);
+    if (msgErr) {
+      res.status(500).json({ error: 'Failed to validate messages for read receipt.' });
+      return;
+    }
+
+    const eligibleIds = (targetMsgs ?? [])
+      .filter((m) => m.sender_id !== caller.id)
+      .map((m) => String(m.id));
+
+    if (eligibleIds.length === 0) {
+      res.json({ markedIds: [], readAt });
+      return;
+    }
+
+    const rows = eligibleIds.map((id) => ({
+      message_id: id,
+      user_id: caller.id,
+      read_at: readAt,
+    }));
+
+    const { error: upsertErr } = await supabase
+      .from('message_reads')
+      .upsert(rows, { onConflict: 'message_id,user_id', ignoreDuplicates: true });
+    if (upsertErr) {
+      res.status(400).json({ error: upsertErr.message });
+      return;
+    }
+
+    res.json({ markedIds: eligibleIds, readAt });
+  });
+
+  // Toggle a message reaction securely with duplicate prevention
+  router.post('/messages/:messageId/reactions', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const messageId = String(req.params.messageId || '').trim();
+    const emoji = typeof req.body?.emoji === 'string' ? req.body.emoji.trim() : '';
+    if (!messageId || !emoji || emoji.length > 16) {
+      res.status(400).json({ error: 'Valid messageId and emoji are required.' });
+      return;
+    }
+
+    const { data: msgRow, error: msgErr } = await supabase
+      .from('messages')
+      .select('id, conversation_id, deleted_at')
+      .eq('id', messageId)
+      .maybeSingle();
+    if (msgErr) {
+      res.status(500).json({ error: 'Failed to load message.' });
+      return;
+    }
+    if (!msgRow || msgRow.deleted_at) {
+      res.status(404).json({ error: 'Message not found.' });
+      return;
+    }
+
+    const { data: membership, error: memErr } = await supabase
+      .from('conversation_members')
+      .select('user_id')
+      .eq('conversation_id', msgRow.conversation_id)
+      .eq('user_id', caller.id)
+      .maybeSingle();
+    if (memErr) {
+      res.status(500).json({ error: 'Failed to verify conversation membership.' });
+      return;
+    }
+    if (!membership) {
+      res.status(403).json({ error: 'Forbidden: membership required to react in this conversation.' });
+      return;
+    }
+
+    const { data: existingRows, error: findErr } = await supabase
+      .from('message_reactions')
+      .select('id')
+      .eq('message_id', messageId)
+      .eq('user_id', caller.id)
+      .eq('emoji', emoji);
+    if (findErr) {
+      res.status(500).json({ error: findErr.message });
+      return;
+    }
+
+    let action: 'added' | 'removed' = 'added';
+    if (existingRows && existingRows.length > 0) {
+      const { error: delErr } = await supabase
+        .from('message_reactions')
+        .delete()
+        .eq('message_id', messageId)
+        .eq('user_id', caller.id)
+        .eq('emoji', emoji);
+      if (delErr) {
+        res.status(400).json({ error: delErr.message });
+        return;
+      }
+      action = 'removed';
+    } else {
+      const { error: insErr } = await supabase
+        .from('message_reactions')
+        .insert({ message_id: messageId, user_id: caller.id, emoji });
+      if (insErr && insErr.code !== '23505') {
+        res.status(400).json({ error: insErr.message });
+        return;
+      }
+      action = 'added';
+    }
+
+    const { data: reactions } = await supabase
+      .from('message_reactions')
+      .select('id, message_id, user_id, emoji, created_at')
+      .eq('message_id', messageId)
+      .order('created_at', { ascending: true });
+
+    res.json({
+      action,
+      messageId,
+      conversationId: msgRow.conversation_id,
+      reactions: reactions ?? [],
+    });
+  });
+
   router.post('/messages/:messageId/forward', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
@@ -2721,14 +2988,23 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       return;
     }
 
-    const { data: srcMsg } = await supabase.from('messages').select('*').eq('id', messageId).maybeSingle();
+    const { data: srcMsg, error: srcErr } = await supabase
+      .from('messages')
+      .select('*')
+      .eq('id', messageId)
+      .maybeSingle();
+    if (srcErr) {
+      res.status(500).json({ error: 'Failed to load source message.' });
+      return;
+    }
     if (!srcMsg || srcMsg.deleted_at) {
       res.status(404).json({ error: 'Source message not found.' });
       return;
     }
 
-    // Verify caller belongs to BOTH source and target conversations (prevents cross-group message theft)
-    const [{ data: srcMem }, { data: dstMem }] = await Promise.all([
+    // Verify caller belongs to BOTH source and target conversations using base schema columns
+    // so missing optional columns (like muted_until on pre-Migration-009 DBs) never cause false 403s.
+    const [srcMemRes, dstMemRes] = await Promise.all([
       supabase
         .from('conversation_members')
         .select('user_id')
@@ -2737,19 +3013,38 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         .maybeSingle(),
       supabase
         .from('conversation_members')
-        .select('user_id, muted_until')
+        .select('user_id')
         .eq('conversation_id', targetConvId)
         .eq('user_id', caller.id)
         .maybeSingle(),
     ]);
 
-    if (!srcMem || !dstMem) {
-      res.status(403).json({ error: 'Forbidden: membership required in both source and target conversations.' });
+    if (srcMemRes.error || dstMemRes.error) {
+      res.status(500).json({ error: 'Unable to verify conversation membership.' });
       return;
     }
-    if (dstMem.muted_until && new Date(dstMem.muted_until).getTime() > Date.now()) {
-      res.status(403).json({ error: 'You are currently muted in the target group.' });
+
+    if (!srcMemRes.data) {
+      res.status(403).json({ error: 'Forbidden: you are not a member of the source conversation.' });
       return;
+    }
+    if (!dstMemRes.data) {
+      res.status(403).json({ error: 'Forbidden: you are not a member of the target conversation.' });
+      return;
+    }
+
+    // Optional mute check only when muted_until column exists on this database schema
+    const muteRes = await supabase
+      .from('conversation_members')
+      .select('muted_until')
+      .eq('conversation_id', targetConvId)
+      .eq('user_id', caller.id)
+      .maybeSingle();
+    if (!muteRes.error && muteRes.data?.muted_until) {
+      if (new Date(String(muteRes.data.muted_until)).getTime() > Date.now()) {
+        res.status(403).json({ error: 'You are currently muted in the target group.' });
+        return;
+      }
     }
 
     const { data: srcSender } = await supabase
@@ -2757,6 +3052,11 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       .select('display_name')
       .eq('id', srcMsg.sender_id)
       .maybeSingle();
+
+    const forwardedFromName =
+      (typeof srcMsg.forwarded_from_name === 'string' && srcMsg.forwarded_from_name.trim()) ||
+      srcSender?.display_name ||
+      'FLICK Member';
 
     const insertPayload: Record<string, unknown> = {
       conversation_id: targetConvId,
@@ -2770,7 +3070,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       duration_seconds: srcMsg.duration_seconds,
       ...(targetChannelId ? { channel_id: targetChannelId } : {}),
       forwarded_from_id: srcMsg.id,
-      forwarded_from_name: srcSender?.display_name || 'FLICK Member',
+      forwarded_from_name: forwardedFromName,
     };
 
     let created = await supabase.from('messages').insert(insertPayload).select('*').single();
@@ -2786,7 +3086,13 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       return;
     }
 
-    res.status(201).json({ message: created.data });
+    res.status(201).json({
+      message: {
+        ...created.data,
+        forwarded_from_id: created.data.forwarded_from_id ?? srcMsg.id,
+        forwarded_from_name: created.data.forwarded_from_name ?? forwardedFromName,
+      },
+    });
   });
 
   return router;

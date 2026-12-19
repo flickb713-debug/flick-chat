@@ -10,6 +10,7 @@ import {
   Flag,
   Forward,
   Hash,
+  Loader2,
   Lock,
   MessageSquare,
   Search,
@@ -1688,7 +1689,7 @@ export const ForwardMessageModal: React.FC<ForwardMessageModalProps> = ({
   const [search, setSearch] = useState('');
   const [selectedConvId, setSelectedConvId] = useState<string>('');
   const [selectedChannelId, setSelectedChannelId] = useState<string>('');
-  const [forwarding, setForwarding] = useState(false);
+  const [forwardingConvId, setForwardingConvId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const filteredConversations = conversations.filter((conv) => {
@@ -1709,6 +1710,7 @@ export const ForwardMessageModal: React.FC<ForwardMessageModalProps> = ({
       setSearch('');
       setSelectedConvId('');
       setSelectedChannelId('');
+      setForwardingConvId(null);
       setError(null);
     }
   }, [open]);
@@ -1724,19 +1726,34 @@ export const ForwardMessageModal: React.FC<ForwardMessageModalProps> = ({
     setSelectedChannelId(first?.id ?? '');
   }, [selectedConv]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedConvId) return;
-    setForwarding(true);
+  const executeForward = async (targetConvId: string, channelId: string | null) => {
+    if (!targetConvId || forwardingConvId) return;
+    setForwardingConvId(targetConvId);
     setError(null);
     try {
-      await onForward(selectedConvId, selectedChannelId || null);
+      await onForward(targetConvId, channelId);
       onClose();
     } catch (err) {
       setError(extractApiErrorMessage(err, 'Unable to forward message.'));
     } finally {
-      setForwarding(false);
+      setForwardingConvId(null);
     }
+  };
+
+  const resolveDefaultChannelId = (conv: Conversation): string | null => {
+    if (conv.type !== 'group') return null;
+    if (selectedConvId === conv.id && selectedChannelId) return selectedChannelId;
+    const first = (conv.channels ?? []).find(
+      (ch) => ch.channel_type !== 'voice' && !ch.is_readonly
+    );
+    return first?.id ?? null;
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedConvId) return;
+    const conv = conversations.find((c) => c.id === selectedConvId);
+    await executeForward(selectedConvId, conv ? resolveDefaultChannelId(conv) : null);
   };
 
   return (
@@ -1771,28 +1788,32 @@ export const ForwardMessageModal: React.FC<ForwardMessageModalProps> = ({
             />
           </div>
 
-          <div className="max-h-56 smooth-scroll-y space-y-1.5">
+          <div className="max-h-60 smooth-scroll-y space-y-1.5">
             {filteredConversations.length === 0 ? (
               <p className="text-xs text-[#777777] py-4 text-center">No matching conversations.</p>
             ) : (
               filteredConversations.map((conv) => {
                 const isSelected = conv.id === selectedConvId;
+                const isSendingThis = forwardingConvId === conv.id;
                 const title =
                   conv.type === 'group'
                     ? conv.name || 'Community'
                     : conv.peer?.display_name || 'Friend';
                 return (
-                  <button
+                  <div
                     key={conv.id}
-                    type="button"
-                    onClick={() => setSelectedConvId(conv.id)}
-                    className={`w-full p-2.5 rounded-xl border flex items-center justify-between gap-2.5 text-left cursor-pointer transition-colors ${
+                    className={`w-full p-2.5 rounded-xl border flex items-center justify-between gap-2.5 text-left transition-colors ${
                       isSelected
                         ? 'bg-[#DC2626]/15 border-[#DC2626] text-white'
                         : 'bg-[#181818] border-[#292929] text-white hover:border-white/30'
                     }`}
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      disabled={Boolean(forwardingConvId)}
+                      onClick={() => setSelectedConvId(conv.id)}
+                      className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer disabled:opacity-60"
+                    >
                       <Avatar
                         src={conv.type === 'group' ? conv.icon_url : conv.peer?.avatar_url}
                         name={title}
@@ -1802,12 +1823,27 @@ export const ForwardMessageModal: React.FC<ForwardMessageModalProps> = ({
                       <div className="min-w-0">
                         <p className="text-xs font-semibold text-white truncate">{title}</p>
                         <p className="text-[10px] text-[#777777] uppercase">
-                          {conv.type === 'group' ? `${conv.members?.length ?? 1} members` : 'Direct Message'}
+                          {conv.type === 'group'
+                            ? `${conv.members?.length ?? 1} members`
+                            : 'Direct Message'}
                         </p>
                       </div>
-                    </div>
-                    {isSelected && <Check className="w-4 h-4 text-[#DC2626] shrink-0" />}
-                  </button>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(forwardingConvId)}
+                      aria-label={`Forward to ${title}`}
+                      title={`Forward to ${title}`}
+                      onClick={() => void executeForward(conv.id, resolveDefaultChannelId(conv))}
+                      className="min-h-[38px] min-w-[38px] rounded-xl bg-black/70 hover:bg-[#DC2626] border border-[#292929] hover:border-[#DC2626] text-white flex items-center justify-center shrink-0 cursor-pointer press-scale transition-colors disabled:opacity-50"
+                    >
+                      {isSendingThis ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Forward className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
                 );
               })
             )}
@@ -1840,11 +1876,11 @@ export const ForwardMessageModal: React.FC<ForwardMessageModalProps> = ({
 
           <button
             type="submit"
-            disabled={!selectedConvId || forwarding}
+            disabled={!selectedConvId || Boolean(forwardingConvId)}
             className="w-full min-h-[44px] rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45"
           >
             <Send className="w-4 h-4" />
-            {forwarding ? 'Forwarding...' : 'Forward Message'}
+            {forwardingConvId ? 'Forwarding...' : 'Forward Message'}
           </button>
         </form>
       )}

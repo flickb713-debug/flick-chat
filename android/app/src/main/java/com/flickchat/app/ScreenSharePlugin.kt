@@ -102,14 +102,17 @@ class ScreenSharePlugin : Plugin(), ScreenShareManager.Listener {
             mainHandler.post { beginProjection() }
         }
 
-        // Safety fallback in case service promotion callback races
+        // Safety timeout: never invoke getMediaProjection() before foreground promotion on Android 14+
         mainHandler.postDelayed({
-            if (!settled && ScreenShareService.isForegroundActive()) {
-                beginProjection()
-            } else if (!settled) {
-                beginProjection()
+            if (!settled) {
+                if (ScreenShareService.isForegroundActive()) {
+                    beginProjection()
+                } else {
+                    settled = true
+                    call.reject("Android screen-share foreground service did not start in time. Please try again.")
+                }
             }
-        }, 650L)
+        }, 2500L)
     }
 
     @PluginMethod

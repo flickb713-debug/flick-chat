@@ -10,6 +10,7 @@ interface AvatarProps {
   src?: string | null;
   name: string;
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl' | '2xl';
+  fitWithinPx?: number;
   shape?: 'rounded' | 'circle';
   status?: UserStatus;
   showStatus?: boolean;
@@ -42,6 +43,7 @@ export const Avatar: React.FC<AvatarProps> = (props) => {
         avatarUrl={props.src}
         decorationId={props.decorationId}
         size={props.size}
+        fitWithinPx={props.fitWithinPx}
         animated={props.animatedDecoration ?? true}
         name={props.name}
         shape={props.shape}

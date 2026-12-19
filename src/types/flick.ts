@@ -75,7 +75,13 @@ export interface Profile {
   created_at: string;
 }
 
-export type DecorationRarity = 'common' | 'rare' | 'epic' | 'legendary' | 'mythic';
+export type DecorationRarity =
+  | 'common'
+  | 'rare'
+  | 'epic'
+  | 'legendary'
+  | 'mythic'
+  | 'exclusive';
 
 export interface AvatarDecoration {
   id: string;
@@ -88,6 +94,7 @@ export interface AvatarDecoration {
   is_available: boolean;
   sort_order: number;
   accent_color: string;
+  image_url?: string;
   created_at?: string;
 }
 

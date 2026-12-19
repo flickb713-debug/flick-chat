@@ -28,6 +28,7 @@ export interface ShopAuthenticatedRequest extends Request {
 const DAILY_COIN_REWARD = 250;
 const CLAIM_COOLDOWN_MS = 12 * 60 * 60 * 1000;
 const INITIAL_STARTER_COINS = 1000;
+const ALLOWED_DECORATION_IDS = new Set(DEFAULT_AVATAR_DECORATIONS.map((d) => d.id));
 const ALLOWED_PROFILE_EFFECT_IDS = new Set([
   '1481391006199971951',
 ]);
@@ -48,6 +49,7 @@ interface FallbackShopBlob {
     purchased_at: string;
   }>;
   last_coin_claim_at: string | null;
+  unlimited_coins?: boolean;
 }
 
 function isMissingShopSchemaError(err: unknown): boolean {
@@ -142,6 +144,7 @@ function readFallbackShopBlob(prefs: unknown): FallbackShopBlob {
     equipped_profile_effect_id,
     owned_profile_effects,
     last_coin_claim_at,
+    unlimited_coins: raw.unlimited_coins === true,
   };
 }
 
@@ -224,22 +227,81 @@ export function createShopRouter(deps: {
       .select('*')
       .order('sort_order', { ascending: true });
 
-    if (!res.error && Array.isArray(res.data) && res.data.length > 0) {
-      const fireAuraOnly = (res.data as AvatarDecoration[])
-        .filter((item) => item.id === 'inferno_eternal_fire')
-        .map((item) => ({
-          ...item,
-          name: 'FIRE AURA',
-          description:
-            'Blazing obsidian-crimson halo crowned with living white-hot cel flames, rising sparks, and a pulsing ember medallion.',
-          is_available: true,
-          is_trending: true,
-          sort_order: 1,
-          accent_color: '#EF4444',
-        }));
+    if (!res.error) {
+      const existingRows = Array.isArray(res.data) ? (res.data as AvatarDecoration[]) : [];
+      const existingIds = new Set(existingRows.map((item) => item.id));
+
+      // Clean obsolete decorations that are no longer in the 9 curated entries
+      const obsoleteIds = existingRows
+        .map((item) => item.id)
+        .filter((id) => !ALLOWED_DECORATION_IDS.has(id));
+
+      for (const oldId of obsoleteIds) {
+        await supabaseAdmin
+          .from('profiles')
+          .update({ equipped_decoration_id: null, updated_at: new Date().toISOString() })
+          .eq('equipped_decoration_id', oldId);
+
+        if (typeof supabaseAdmin.from('avatar_decorations').delete === 'function') {
+          await supabaseAdmin.from('avatar_decorations').delete().eq('id', oldId);
+        }
+      }
+
+      const missingOrOutdated = DEFAULT_AVATAR_DECORATIONS.filter((defItem) => {
+        if (!existingIds.has(defItem.id)) return true;
+        const dbRow = existingRows.find((r) => r.id === defItem.id);
+        return (
+          !dbRow ||
+          dbRow.name !== defItem.name ||
+          dbRow.price_coins !== defItem.price_coins ||
+          dbRow.sort_order !== defItem.sort_order
+        );
+      });
+
+      if (
+        missingOrOutdated.length > 0 &&
+        typeof supabaseAdmin.from('avatar_decorations').upsert === 'function'
+      ) {
+        const dbRows = missingOrOutdated.map(({ image_url: _omitImg, ...rest }) => rest);
+        const upsertRes = await supabaseAdmin
+          .from('avatar_decorations')
+          .upsert(dbRows, { onConflict: 'id' });
+
+        // Compatibility fallback if pre-020 schema constraint does not allow 'exclusive'
+        if (upsertRes.error) {
+          const compatRows = dbRows.map((row) => ({
+            ...row,
+            rarity: row.rarity === 'exclusive' ? 'mythic' : row.rarity,
+          }));
+          await supabaseAdmin
+            .from('avatar_decorations')
+            .upsert(compatRows, { onConflict: 'id' });
+        }
+      }
+
+      const byId = new Map(existingRows.map((item) => [item.id, item]));
+
+      const mergedCatalog = DEFAULT_AVATAR_DECORATIONS.map((defItem) => {
+        const dbRow = byId.get(defItem.id);
+        return dbRow
+          ? {
+              ...dbRow,
+              name: defItem.name,
+              description: defItem.description,
+              category: defItem.category,
+              price_coins: defItem.price_coins,
+              rarity: defItem.rarity,
+              is_available: true,
+              is_trending: defItem.is_trending,
+              sort_order: defItem.sort_order,
+              accent_color: defItem.accent_color,
+              image_url: defItem.image_url,
+            }
+          : defItem;
+      });
 
       return {
-        catalog: fireAuraOnly.length > 0 ? fireAuraOnly : DEFAULT_AVATAR_DECORATIONS,
+        catalog: mergedCatalog,
         hasCatalogTable: true,
       };
     }
@@ -326,15 +388,15 @@ export function createShopRouter(deps: {
           .order('purchased_at', { ascending: false });
 
         if (!invRes.error) {
-          ownedDecorationRecords = ((invRes.data ?? []) as UserDecoration[]).filter(
-            (r) => r.decoration_id === 'inferno_eternal_fire'
+          ownedDecorationRecords = ((invRes.data ?? []) as UserDecoration[]).filter((r) =>
+            ALLOWED_DECORATION_IDS.has(r.decoration_id)
           );
           const rawEquipped =
             typeof profileRow.equipped_decoration_id === 'string'
               ? profileRow.equipped_decoration_id.trim()
               : null;
           equippedDecorationId =
-            rawEquipped === 'inferno_eternal_fire' ? 'inferno_eternal_fire' : null;
+            rawEquipped && ALLOWED_DECORATION_IDS.has(rawEquipped) ? rawEquipped : null;
           coins = typeof profileRow.coins === 'number' ? profileRow.coins : INITIAL_STARTER_COINS;
           shards = typeof profileRow.shards === 'number' ? profileRow.shards : 0;
           lastCoinClaimAt =
@@ -349,7 +411,7 @@ export function createShopRouter(deps: {
 
       if (!migration016Applied) {
         ownedDecorationRecords = blob.owned_decorations
-          .filter((item) => item.decoration_id === 'inferno_eternal_fire')
+          .filter((item) => ALLOWED_DECORATION_IDS.has(item.decoration_id))
           .map((item, idx) => ({
             id: `${userId}:${item.decoration_id}:${idx}`,
             user_id: userId,
@@ -358,8 +420,8 @@ export function createShopRouter(deps: {
             purchased_at: item.purchased_at,
           }));
         equippedDecorationId =
-          blob.equipped_decoration_id === 'inferno_eternal_fire'
-            ? 'inferno_eternal_fire'
+          blob.equipped_decoration_id && ALLOWED_DECORATION_IDS.has(blob.equipped_decoration_id)
+            ? blob.equipped_decoration_id
             : null;
       }
 
@@ -621,9 +683,11 @@ export function createShopRouter(deps: {
       }
 
       const purchasedAt = new Date().toISOString();
+      const isUnlimited = blob.unlimited_coins === true;
       const updatedBlob: FallbackShopBlob = {
         ...blob,
-        coins: blob.coins - price,
+        coins: isUnlimited ? Math.max(blob.coins, 999_999_999) : blob.coins - price,
+        unlimited_coins: isUnlimited || undefined,
         owned_decorations: [
           ...blob.owned_decorations,
           {
@@ -1001,11 +1065,13 @@ export function createShopRouter(deps: {
         return;
       }
 
-      const nextCoins = activeCoins - price;
+      const isUnlimitedFx = blob.unlimited_coins === true;
+      const nextCoins = isUnlimitedFx ? Math.max(activeCoins, 999_999_999) : activeCoins - price;
       const purchasedAt = new Date().toISOString();
       const updatedBlob: FallbackShopBlob = {
         ...blob,
         coins: nextCoins,
+        unlimited_coins: isUnlimitedFx || undefined,
         owned_profile_effects: [
           ...blob.owned_profile_effects,
           {
@@ -1310,6 +1376,271 @@ export function createShopRouter(deps: {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to claim coins.',
+      });
+    }
+  });
+
+  router.post('/admin/coin-adjustment', async (req: ShopAuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = deps.resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      targetEmail?: unknown;
+      amount?: unknown;
+      adjustmentKey?: unknown;
+      reason?: unknown;
+    };
+
+    const targetEmail =
+      typeof body.targetEmail === 'string' ? body.targetEmail.trim().toLowerCase() : '';
+    const amount =
+      typeof body.amount === 'number' && Number.isInteger(body.amount) ? body.amount : NaN;
+    const rawKey = typeof body.adjustmentKey === 'string' ? body.adjustmentKey.trim() : '';
+    const reason =
+      typeof body.reason === 'string' && body.reason.trim()
+        ? body.reason.trim().slice(0, 240)
+        : 'Verified admin coin adjustment';
+
+    if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      res.status(400).json({ error: 'Valid targetEmail is required.' });
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 100000) {
+      res.status(400).json({ error: 'amount must be an integer between 1 and 100000.' });
+      return;
+    }
+
+    const adjustmentKey =
+      rawKey ||
+      `admin_grant_${targetEmail.replace(/[^a-z0-9]/gi, '_')}_${amount}_v1`;
+    if (!/^[a-z0-9_.:-]{4,120}$/i.test(adjustmentKey)) {
+      res.status(400).json({ error: 'Invalid adjustmentKey format.' });
+      return;
+    }
+
+    try {
+      // 1. Strict server-side admin verification from persisted profile app_role
+      const callerRes = await supabaseAdmin
+        .from('profiles')
+        .select('id, email, app_role')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+
+      if (callerRes.error) throw callerRes.error;
+
+      const caller = callerRes.data as {
+        id?: string;
+        email?: string | null;
+        app_role?: string | null;
+      } | null;
+
+      if (!caller || caller.app_role !== 'admin') {
+        res.status(403).json({
+          error: 'Forbidden: administrator privileges are required for coin adjustments.',
+          code: 'ADMIN_REQUIRED',
+        });
+        return;
+      }
+
+      // 2. Verify target account exists
+      const targetQueryBase = supabaseAdmin
+        .from('profiles')
+        .select('id, email, coins, notification_prefs');
+      const targetQuery =
+        typeof (targetQueryBase as unknown as { ilike?: unknown }).ilike === 'function'
+          ? (targetQueryBase as unknown as {
+              ilike: (col: string, val: string) => typeof targetQueryBase;
+            }).ilike('email', targetEmail)
+          : targetQueryBase.eq('email', targetEmail);
+
+      const targetRes = await targetQuery.maybeSingle();
+      if (targetRes.error) throw targetRes.error;
+
+      const target = targetRes.data as {
+        id?: string;
+        email?: string | null;
+        coins?: number | null;
+        notification_prefs?: unknown;
+      } | null;
+
+      if (!target || typeof target.id !== 'string') {
+        res.status(404).json({
+          error: `Account ${targetEmail} was not found.`,
+          code: 'TARGET_NOT_FOUND',
+        });
+        return;
+      }
+
+      // 3. Enforce single-use idempotency via coin_audit_log table (or fallback prefs log)
+      const existingAuditRes = await supabaseAdmin
+        .from('coin_audit_log')
+        .select('*')
+        .eq('adjustment_key', adjustmentKey)
+        .maybeSingle();
+
+      const useAuditTable =
+        !existingAuditRes.error ||
+        (!isMissingShopSchemaError(existingAuditRes.error) &&
+          existingAuditRes.error.code !== '42P01');
+
+      if (existingAuditRes.error && useAuditTable) {
+        throw existingAuditRes.error;
+      }
+
+      if (useAuditTable && existingAuditRes.data) {
+        res.status(409).json({
+          error: 'This coin adjustment has already been applied once.',
+          code: 'ALREADY_APPLIED',
+          auditRecord: existingAuditRes.data,
+        });
+        return;
+      }
+
+      const prefsRoot =
+        target.notification_prefs && typeof target.notification_prefs === 'object'
+          ? { ...(target.notification_prefs as Record<string, unknown>) }
+          : {};
+      const fallbackAuditList = Array.isArray(prefsRoot.coin_audit_log)
+        ? (prefsRoot.coin_audit_log as Array<Record<string, unknown>>)
+        : [];
+
+      if (!useAuditTable) {
+        const existingFallback = fallbackAuditList.find(
+          (entry) => entry.adjustment_key === adjustmentKey
+        );
+        if (existingFallback) {
+          res.status(409).json({
+            error: 'This coin adjustment has already been applied once.',
+            code: 'ALREADY_APPLIED',
+            auditRecord: existingFallback,
+          });
+          return;
+        }
+      }
+
+      const previousBalance =
+        typeof target.coins === 'number' && Number.isFinite(target.coins)
+          ? Math.floor(target.coins)
+          : INITIAL_STARTER_COINS;
+      const newBalance = previousBalance + amount;
+      const nowIso = new Date().toISOString();
+
+      if (useAuditTable) {
+        const updRes = await supabaseAdmin
+          .from('profiles')
+          .update({ coins: newBalance, updated_at: nowIso })
+          .eq('id', target.id)
+          .eq('coins', previousBalance)
+          .select('coins')
+          .single();
+
+        if (updRes.error || !updRes.data) {
+          res.status(409).json({
+            error: 'Target balance changed concurrently. Retry to verify latest balance.',
+            code: 'BALANCE_CONFLICT',
+          });
+          return;
+        }
+
+        const auditInsert = await supabaseAdmin
+          .from('coin_audit_log')
+          .insert({
+            adjustment_key: adjustmentKey,
+            target_user_id: target.id,
+            target_email: targetEmail,
+            actor_user_id: caller.id ?? null,
+            actor_email: caller.email ?? fbUser.email ?? null,
+            amount,
+            previous_balance: previousBalance,
+            new_balance: newBalance,
+            reason,
+            created_at: nowIso,
+          })
+          .select('*')
+          .single();
+
+        if (auditInsert.error) {
+          await supabaseAdmin
+            .from('profiles')
+            .update({ coins: previousBalance, updated_at: new Date().toISOString() })
+            .eq('id', target.id)
+            .eq('coins', newBalance);
+
+          if (auditInsert.error.code === '23505') {
+            res.status(409).json({
+              error: 'This coin adjustment has already been applied once.',
+              code: 'ALREADY_APPLIED',
+            });
+            return;
+          }
+          throw auditInsert.error;
+        }
+
+        res.json({
+          ok: true,
+          targetEmail,
+          amount,
+          previousBalance,
+          newBalance,
+          adjustmentKey,
+          auditRecord: auditInsert.data,
+        });
+        return;
+      }
+
+      const fallbackRecord = {
+        id: `audit_${Date.now()}`,
+        adjustment_key: adjustmentKey,
+        target_user_id: target.id,
+        target_email: targetEmail,
+        actor_user_id: caller.id ?? null,
+        actor_email: caller.email ?? fbUser.email ?? null,
+        amount,
+        previous_balance: previousBalance,
+        new_balance: newBalance,
+        reason,
+        created_at: nowIso,
+      };
+
+      const updFallback = await supabaseAdmin
+        .from('profiles')
+        .update({
+          coins: newBalance,
+          notification_prefs: {
+            ...prefsRoot,
+            coin_audit_log: [...fallbackAuditList, fallbackRecord],
+          },
+          updated_at: nowIso,
+        })
+        .eq('id', target.id)
+        .eq('coins', previousBalance)
+        .select('coins')
+        .single();
+
+      if (updFallback.error || !updFallback.data) {
+        res.status(409).json({
+          error: 'Target balance changed concurrently. Retry to verify latest balance.',
+          code: 'BALANCE_CONFLICT',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        targetEmail,
+        amount,
+        previousBalance,
+        newBalance,
+        adjustmentKey,
+        auditRecord: fallbackRecord,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to process admin coin adjustment.',
       });
     }
   });

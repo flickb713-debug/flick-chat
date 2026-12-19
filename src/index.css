@@ -435,6 +435,521 @@ body,
   animation: infernoSparkRise 2.2s 1.1s ease-out infinite;
 }
 
+@keyframes hussBadgeFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1) rotate(-2deg);
+  }
+  50% {
+    transform: translate3d(0, -4px, 0) scale(1.06) rotate(3deg);
+  }
+}
+
+@keyframes basketballBounceOrbit {
+  0%, 100% {
+    transform: translateY(0) rotate(0deg);
+  }
+  50% {
+    transform: translateY(-8px) rotate(180deg);
+  }
+}
+
+.fc-dec-animated .fc-huss-orbit-group {
+  animation: hussBadgeFloat 2.2s ease-in-out infinite;
+  will-change: transform;
+}
+
+.fc-dec-animated .fc-basketball-orbit-group {
+  animation: basketballBounceOrbit 1.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* ── 9 Tailored Avatar Decoration Animations (GPU-composited transform + opacity only) ── */
+@keyframes fcMotionInferno {
+  0%, 100% {
+    transform: translate3d(0, 1px, 0) scale(0.96) rotate(-2.4deg);
+    opacity: 0.92;
+  }
+  50% {
+    transform: translate3d(0, -2.5px, 0) scale(1.045) rotate(2.4deg);
+    opacity: 1;
+  }
+}
+
+@keyframes fcFxInfernoGlow {
+  0% {
+    transform: rotate(0deg) scale(0.97);
+    opacity: 0.6;
+  }
+  50% {
+    transform: rotate(180deg) scale(1.04);
+    opacity: 0.95;
+  }
+  100% {
+    transform: rotate(360deg) scale(0.97);
+    opacity: 0.6;
+  }
+}
+
+@keyframes fcFxEmberRise {
+  0% {
+    transform: translate3d(0, 10px, 0) scale(0.5);
+    opacity: 0;
+  }
+  25% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(var(--ex, 4px), -22px, 0) scale(1.2);
+    opacity: 0;
+  }
+}
+
+@keyframes fcMotionThunder {
+  0%, 100% {
+    transform: scale(0.985) rotate(0deg);
+    opacity: 0.88;
+  }
+  12% {
+    transform: scale(1.048) rotate(1.5deg);
+    opacity: 1;
+  }
+  18% {
+    transform: scale(0.975) rotate(-1deg);
+    opacity: 0.72;
+  }
+  24% {
+    transform: scale(1.055) rotate(1deg);
+    opacity: 1;
+  }
+  55% {
+    transform: scale(1.01) rotate(-0.8deg);
+    opacity: 0.9;
+  }
+  68% {
+    transform: scale(1.05) rotate(1.4deg);
+    opacity: 1;
+  }
+  74% {
+    transform: scale(0.985) rotate(0deg);
+    opacity: 0.78;
+  }
+}
+
+@keyframes fcFxThunderFlash {
+  0%, 100% {
+    opacity: 0.18;
+    transform: rotate(0deg) scale(0.97);
+  }
+  14% {
+    opacity: 0.95;
+    transform: rotate(55deg) scale(1.04);
+  }
+  22% {
+    opacity: 0.25;
+    transform: rotate(105deg) scale(0.99);
+  }
+  68% {
+    opacity: 0.92;
+    transform: rotate(235deg) scale(1.04);
+  }
+}
+
+@keyframes fcMotionAngel {
+  0%, 100% {
+    transform: translate3d(0, 3px, 0) scale(0.965);
+    opacity: 0.94;
+  }
+  50% {
+    transform: translate3d(0, -4px, 0) scale(1.042);
+    opacity: 1;
+  }
+}
+
+@keyframes fcFxAngelGlow {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.98;
+    transform: scale(1.05);
+  }
+}
+
+@keyframes fcFxMoteRise {
+  0% {
+    transform: translate3d(0, 8px, 0) scale(0.6);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(var(--mx, 3px), -20px, 0) scale(1.1);
+    opacity: 0;
+  }
+}
+
+@keyframes fcMotionSakura {
+  0%, 100% {
+    transform: translate3d(0, 1px, 0) rotate(-3deg) scale(0.98);
+  }
+  50% {
+    transform: translate3d(0, -2.5px, 0) rotate(3deg) scale(1.03);
+  }
+}
+
+@keyframes fcFxPetalFloat {
+  0% {
+    transform: translate3d(0, -10px, 0) rotate(0deg) scale(0.75);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 0.92;
+  }
+  100% {
+    transform: translate3d(var(--px, -16px), 26px, 0) rotate(220deg) scale(1.05);
+    opacity: 0;
+  }
+}
+
+@keyframes fcMotionFrost {
+  0%, 100% {
+    transform: scale(0.975) rotate(-1deg);
+    opacity: 0.92;
+  }
+  50% {
+    transform: scale(1.035) rotate(1deg);
+    opacity: 1;
+  }
+}
+
+@keyframes fcFxIceSparkle {
+  0%, 100% {
+    transform: scale(0.25) rotate(0deg);
+    opacity: 0.1;
+  }
+  45% {
+    transform: scale(1.32) rotate(45deg);
+    opacity: 1;
+  }
+  70% {
+    transform: scale(0.6) rotate(75deg);
+    opacity: 0.35;
+  }
+}
+
+@keyframes fcMotionCrown {
+  0%, 100% {
+    transform: translate3d(0, 2.5px, 0) scale(0.975);
+    opacity: 0.94;
+  }
+  50% {
+    transform: translate3d(0, -3.5px, 0) scale(1.038);
+    opacity: 1;
+  }
+}
+
+@keyframes fcFxCrownAura {
+  0%, 100% {
+    opacity: 0.4;
+    transform: scale(0.97);
+  }
+  50% {
+    opacity: 0.88;
+    transform: scale(1.04);
+  }
+}
+
+@keyframes fcFxCrownShimmer {
+  0% {
+    transform: translate3d(-125%, -15%, 0) rotate(24deg);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.95;
+  }
+  58% {
+    transform: translate3d(135%, 15%, 0) rotate(24deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translate3d(135%, 15%, 0) rotate(24deg);
+    opacity: 0;
+  }
+}
+
+@keyframes fcMotionGalaxy {
+  0%, 100% {
+    transform: scale(0.975) rotate(-3deg);
+    opacity: 0.94;
+  }
+  50% {
+    transform: scale(1.035) rotate(3deg);
+    opacity: 1;
+  }
+}
+
+@keyframes fcFxGalaxyOrbit {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes fcFxGalaxyOrbitRev {
+  0% {
+    transform: rotate(360deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes fcMotionDragon {
+  0%, 100% {
+    transform: translate3d(0, 1.5px, 0) scale(0.968);
+    opacity: 0.93;
+  }
+  50% {
+    transform: translate3d(0, -2.5px, 0) scale(1.042);
+    opacity: 1;
+  }
+}
+
+@keyframes fcFxDragonChi {
+  0% {
+    transform: rotate(0deg) scale(0.98);
+    opacity: 0.45;
+  }
+  50% {
+    transform: rotate(180deg) scale(1.04);
+    opacity: 0.95;
+  }
+  100% {
+    transform: rotate(360deg) scale(0.98);
+    opacity: 0.45;
+  }
+}
+
+@keyframes fcMotionCyber {
+  0%, 100% {
+    transform: scale(0.985);
+    opacity: 0.94;
+  }
+  50% {
+    transform: scale(1.028);
+    opacity: 1;
+  }
+}
+
+@keyframes fcFxCyberScan {
+  0% {
+    transform: translate3d(0, -60%, 0);
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(0, 520%, 0);
+    opacity: 0;
+  }
+}
+
+/* Inferno Aura */
+.fc-dec-animated .fc-dec-motion-inferno {
+  animation: fcMotionInferno 1.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-inferno-glow {
+  animation: fcFxInfernoGlow 3.6s linear infinite;
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-ember {
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, #fef08a 0%, #f97316 65%, transparent 100%);
+  box-shadow: 0 0 8px rgba(249, 115, 22, 0.95);
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-ember-1 { top: 22%; left: 12%; --ex: -4px; animation: fcFxEmberRise 1.5s ease-out infinite; }
+.fc-dec-animated .fc-fx-ember-2 { top: 14%; right: 16%; --ex: 5px; animation: fcFxEmberRise 1.8s 0.35s ease-out infinite; }
+.fc-dec-animated .fc-fx-ember-3 { bottom: 18%; left: 14%; --ex: -3px; animation: fcFxEmberRise 1.6s 0.7s ease-out infinite; }
+.fc-dec-animated .fc-fx-ember-4 { bottom: 22%; right: 12%; --ex: 4px; animation: fcFxEmberRise 1.9s 1.05s ease-out infinite; }
+.fc-dec-animated .fc-fx-ember-5 { top: 48%; left: 6%; --ex: -5px; width: 5px; height: 5px; animation: fcFxEmberRise 1.7s 0.5s ease-out infinite; }
+.fc-dec-animated .fc-fx-ember-6 { top: 45%; right: 6%; --ex: 5px; width: 5px; height: 5px; animation: fcFxEmberRise 1.85s 1.2s ease-out infinite; }
+
+/* Thunder Soul */
+.fc-dec-animated .fc-dec-motion-thunder {
+  animation: fcMotionThunder 1.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-spark-bolt {
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: #e0f2fe;
+  box-shadow: 0 0 8px rgba(34, 211, 238, 1);
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-spark-bolt-1 { top: 10%; left: 26%; animation: fcFxIceSparkle 1.3s ease-in-out infinite; }
+.fc-dec-animated .fc-fx-spark-bolt-2 { bottom: 14%; right: 20%; animation: fcFxIceSparkle 1.6s 0.4s ease-in-out infinite; }
+.fc-dec-animated .fc-fx-spark-bolt-3 { top: 48%; right: 8%; animation: fcFxIceSparkle 1.45s 0.85s ease-in-out infinite; }
+
+/* Angel Wings */
+.fc-dec-animated .fc-dec-motion-angel {
+  animation: fcMotionAngel 2.4s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-mote {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, #ffffff 0%, rgba(226, 232, 240, 0.7) 65%, transparent 100%);
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.9);
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-mote-1 { bottom: 26%; left: 10%; --mx: -3px; animation: fcFxMoteRise 2.2s ease-out infinite; }
+.fc-dec-animated .fc-fx-mote-2 { bottom: 26%; right: 10%; --mx: 3px; animation: fcFxMoteRise 2.4s 0.6s ease-out infinite; }
+.fc-dec-animated .fc-fx-mote-3 { top: 24%; left: 14%; --mx: -2px; width: 4px; height: 4px; animation: fcFxMoteRise 2.1s 1.1s ease-out infinite; }
+.fc-dec-animated .fc-fx-mote-4 { top: 24%; right: 14%; --mx: 2px; width: 4px; height: 4px; animation: fcFxMoteRise 2.3s 1.5s ease-out infinite; }
+
+/* Sakura Dream */
+.fc-dec-animated .fc-dec-motion-sakura {
+  animation: fcMotionSakura 2.8s ease-in-out infinite;
+  will-change: transform;
+}
+.fc-dec-animated .fc-fx-petal {
+  position: absolute;
+  width: 7px;
+  height: 4px;
+  border-radius: 85% 0 85% 0;
+  background: linear-gradient(135deg, #fce7f3, #f472b6);
+  box-shadow: 0 0 5px rgba(244, 114, 182, 0.75);
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-petal-1 { top: 8%; left: 16%; --px: -10px; animation: fcFxPetalFloat 3s linear infinite; }
+.fc-dec-animated .fc-fx-petal-2 { top: 12%; right: 10%; --px: -14px; animation: fcFxPetalFloat 3.4s 0.6s linear infinite; }
+.fc-dec-animated .fc-fx-petal-3 { bottom: 20%; left: 12%; --px: -8px; animation: fcFxPetalFloat 3.1s 1.3s linear infinite; }
+.fc-dec-animated .fc-fx-petal-4 { bottom: 18%; right: 12%; --px: -11px; animation: fcFxPetalFloat 3.5s 2.1s linear infinite; }
+
+/* Frost Phantom */
+.fc-dec-animated .fc-dec-motion-frost {
+  animation: fcMotionFrost 2.4s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-ice {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  background: #f0f9ff;
+  clip-path: polygon(50% 0%, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0% 50%, 38% 38%);
+  box-shadow: 0 0 7px rgba(56, 189, 248, 0.95);
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-ice-1 { top: 10%; left: 20%; animation: fcFxIceSparkle 1.8s ease-in-out infinite; }
+.fc-dec-animated .fc-fx-ice-2 { top: 18%; right: 12%; animation: fcFxIceSparkle 2.1s 0.4s ease-in-out infinite; }
+.fc-dec-animated .fc-fx-ice-3 { bottom: 18%; left: 12%; animation: fcFxIceSparkle 1.9s 0.85s ease-in-out infinite; }
+.fc-dec-animated .fc-fx-ice-4 { bottom: 12%; right: 18%; animation: fcFxIceSparkle 2.2s 1.2s ease-in-out infinite; }
+
+/* Divine Crown */
+.fc-dec-animated .fc-dec-motion-crown {
+  animation: fcMotionCrown 2.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-crown-shimmer {
+  position: absolute;
+  inset: -25%;
+  background: linear-gradient(
+    90deg,
+    transparent 38%,
+    rgba(254, 240, 138, 0.65) 50%,
+    transparent 62%
+  );
+  animation: fcFxCrownShimmer 2.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* Galaxy Soul */
+.fc-dec-animated .fc-dec-motion-galaxy {
+  animation: fcMotionGalaxy 3.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-galaxy-orbit {
+  animation: fcFxGalaxyOrbit 8s linear infinite;
+  will-change: transform;
+}
+.fc-dec-animated .fc-fx-star {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: #fef08a;
+  box-shadow: 0 0 7px rgba(192, 132, 252, 0.95);
+}
+.fc-dec-animated .fc-fx-star-1 { top: 4%; left: 48%; }
+.fc-dec-animated .fc-fx-star-2 { top: 48%; right: 4%; background: #e9d5ff; width: 4px; height: 4px; }
+.fc-dec-animated .fc-fx-star-3 { bottom: 4%; left: 46%; background: #fde047; }
+.fc-dec-animated .fc-fx-star-4 { top: 46%; left: 4%; background: #7dd3fc; width: 4px; height: 4px; }
+
+/* Dragon Spirit */
+.fc-dec-animated .fc-dec-motion-dragon {
+  animation: fcMotionDragon 2.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-chi-orb {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: #6ee7b7;
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.95);
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-chi-orb-1 { top: 24%; left: 10%; --mx: -3px; animation: fcFxMoteRise 2s ease-out infinite; }
+.fc-dec-animated .fc-fx-chi-orb-2 { top: 24%; right: 10%; --mx: 3px; animation: fcFxMoteRise 2.2s 0.7s ease-out infinite; }
+.fc-dec-animated .fc-fx-chi-orb-3 { bottom: 16%; left: 48%; --mx: 2px; animation: fcFxMoteRise 1.9s 1.2s ease-out infinite; }
+
+/* Cyber Phantom */
+.fc-dec-animated .fc-dec-motion-cyber {
+  animation: fcMotionCyber 2.4s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+.fc-dec-animated .fc-fx-cyber-scan {
+  position: absolute;
+  left: 6%;
+  right: 6%;
+  top: 0;
+  height: 14%;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(74, 222, 128, 0.75) 50%,
+    transparent 100%
+  );
+  animation: fcFxCyberScan 2s linear infinite;
+  will-change: transform, opacity;
+}
+
+.fc-dec-static *,
+.fc-dec-static {
+  animation: none !important;
+}
+
+
 /* Profile Effect Overlay Animations (GPU-composited transform & opacity only) */
 @keyframes sakuraFall {
   0% {
@@ -607,9 +1122,7 @@ body,
   .fc-red-border::before,
   .typing-dot,
   .fc-skeleton::after,
-  .fc-particle,
-  .fc-dec-animated *,
-  .fc-effect-animated * {
+  .fc-particle {
     animation: none !important;
   }
   .smooth-scroll-y,
