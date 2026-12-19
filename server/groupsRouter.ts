@@ -6,7 +6,7 @@ import type {
   GroupPermissionKey,
   GroupPermissions,
   GroupRole,
-} from '../src/types/flick';
+} from '../src/types/flick.ts';
 
 export interface GroupsVerifiedUser {
   uid: string;

@@ -8,8 +8,8 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { cert, getApps as getAdminApps, initializeApp as initializeAdminApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { SignJWT } from 'jose';
-import { createGroupsRouter } from './server/groupsRouter';
-import { createShopRouter } from './server/shopRouter';
+import { createGroupsRouter } from './server/groupsRouter.ts';
+import { createShopRouter } from './server/shopRouter.ts';
 
 export interface VerifiedFirebaseUser {
   uid: string;

@@ -1,4 +1,4 @@
-import type { AvatarDecoration, DecorationRarity, ProfileEffect } from '../types/flick';
+import type { AvatarDecoration, DecorationRarity, ProfileEffect } from '../types/flick.ts';
 
 export const FLICK_AVATAR_PRESETS: Array<{
   id: string;

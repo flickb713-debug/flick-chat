@@ -3,14 +3,14 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   DEFAULT_AVATAR_DECORATIONS,
   DEFAULT_PROFILE_EFFECTS,
-} from '../src/data/shopCatalog';
+} from '../src/data/shopCatalog.ts';
 import type {
   AvatarDecoration,
   ProfileEffect,
   ShopStatePayload,
   UserDecoration,
   UserProfileEffect,
-} from '../src/types/flick';
+} from '../src/types/flick.ts';
 
 export interface ShopVerifiedUser {
   uid: string;

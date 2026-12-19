@@ -2,7 +2,7 @@ import 'dotenv/config';
 import {
   backfillFirebaseAuthenticatedRoleClaims,
   ensureFirebaseAdmin,
-} from '../server';
+} from '../server.ts';
 
 async function main() {
   const adminState = ensureFirebaseAdmin();
