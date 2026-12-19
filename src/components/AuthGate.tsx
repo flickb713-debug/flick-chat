@@ -487,8 +487,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       setError('Please enter a valid account email address.');
       return;
     }
-    if (password.length < 8) {
-      setError('Password must be at least 8 characters.');
+    if (!password) {
+      setError('Please enter your account password.');
       return;
     }
 
@@ -496,7 +496,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setSubmitting(true);
     onPendingAuthSuccess(true);
     try {
-      const res = await signInWithEmail(email, password);
+      const res = await signInWithEmail(email.trim().toLowerCase(), password);
       setSyncedProfile(res.profile);
       setSuccessKind('login');
     } catch (err) {

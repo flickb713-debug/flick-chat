@@ -456,7 +456,11 @@ export const ShopView: React.FC<ShopViewProps> = ({
         whileHover={reducedMotion ? undefined : { y: -2 }}
         transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
         onClick={() => handleOpenDecoration(dec)}
-        aria-label={`${dec.name} — ${dec.price_coins} Coins`}
+        aria-label={
+          owned
+            ? `${dec.name} — ${equipped ? 'Equipped' : 'Owned'}`
+            : `${dec.name} — ${dec.price_coins} Coins`
+        }
         className={`group flex flex-col items-center text-center cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-white rounded-[24px] ${
           gridMode ? 'w-full' : 'shrink-0 w-[138px] sm:w-[164px]'
         }`}
@@ -497,10 +501,22 @@ export const ShopView: React.FC<ShopViewProps> = ({
           <p className="font-display text-xs sm:text-sm font-semibold text-white truncate">
             {dec.name}
           </p>
-          <div className="flex items-center justify-center gap-1 text-[11px] font-mono-tabular text-[#A0A0A0]">
-            <CoinIcon className="w-3.5 h-3.5" />
-            <span>{dec.price_coins}</span>
-          </div>
+          {owned ? (
+            <div
+              data-testid={`shop-owned-label-${dec.id}`}
+              className="flex items-center justify-center gap-1 text-[11px] font-display font-bold uppercase tracking-[0.12em] text-white/90"
+            >
+              <span>OWNED</span>
+            </div>
+          ) : (
+            <div
+              data-testid={`shop-price-label-${dec.id}`}
+              className="flex items-center justify-center gap-1 text-[11px] font-mono-tabular text-[#A0A0A0]"
+            >
+              <CoinIcon className="w-3.5 h-3.5" />
+              <span>{dec.price_coins}</span>
+            </div>
+          )}
         </div>
       </motion.button>
     );
@@ -927,17 +943,23 @@ export const ShopView: React.FC<ShopViewProps> = ({
                     }
 
                     return (
-                      <button
-                        type="button"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleEquipDecoration(activeDecorationModal.id)}
-                        className="w-full min-h-[50px] px-6 rounded-full bg-white hover:bg-[#E5E5E5] text-[#080808] font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer press-scale disabled:opacity-50"
-                      >
-                        <Sparkles className="w-4 h-4" />
-                        <span>
-                          {busyAction === 'equip' ? 'Equipping...' : 'Equip Decoration'}
-                        </span>
-                      </button>
+                      <>
+                        <div className="w-full min-h-[40px] px-5 rounded-full bg-[#1C1C1C] border border-[#303030] text-white/90 text-xs font-display font-bold uppercase tracking-[0.14em] inline-flex items-center justify-center gap-1.5">
+                          <Check className="w-3.5 h-3.5" />
+                          <span>OWNED</span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleEquipDecoration(activeDecorationModal.id)}
+                          className="w-full min-h-[50px] px-6 rounded-full bg-white hover:bg-[#E5E5E5] text-[#080808] font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer press-scale disabled:opacity-50"
+                        >
+                          <Sparkles className="w-4 h-4" />
+                          <span>
+                            {busyAction === 'equip' ? 'Equipping...' : 'Equip Decoration'}
+                          </span>
+                        </button>
+                      </>
                     );
                   }
 

@@ -35,6 +35,8 @@ interface DecorationFrameConfig {
   imageUrl: string;
   label: string;
   overlayScale: number;
+  offsetXPct: number;
+  offsetYPct: number;
   innerCutoutPct: number;
   animClass: string;
   motionClass: string;
@@ -45,8 +47,10 @@ const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
     id: 'inferno_aura',
     imageUrl: '/assets/decorations/inferno_aura.png',
     label: 'Inferno Aura',
-    overlayScale: 2.18,
-    innerCutoutPct: 40,
+    overlayScale: 2.48,
+    offsetXPct: 0,
+    offsetYPct: 1.8,
+    innerCutoutPct: 39,
     animClass: 'fc-dec-anim-inferno',
     motionClass: 'fc-dec-motion-inferno',
   },
@@ -54,8 +58,10 @@ const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
     id: 'thunder_soul',
     imageUrl: '/assets/decorations/thunder_soul.png',
     label: 'Thunder Soul',
-    overlayScale: 1.38,
-    innerCutoutPct: 68,
+    overlayScale: 1.54,
+    offsetXPct: -3.2,
+    offsetYPct: 0,
+    innerCutoutPct: 65,
     animClass: 'fc-dec-anim-thunder',
     motionClass: 'fc-dec-motion-thunder',
   },
@@ -63,8 +69,10 @@ const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
     id: 'angel_wings',
     imageUrl: '/assets/decorations/angel_wings.png',
     label: 'Angel Wings',
-    overlayScale: 1.74,
-    innerCutoutPct: 52,
+    overlayScale: 1.86,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 54,
     animClass: 'fc-dec-anim-angel',
     motionClass: 'fc-dec-motion-angel',
   },
@@ -72,8 +80,10 @@ const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
     id: 'sakura_dream',
     imageUrl: '/assets/decorations/sakura_dream.png',
     label: 'Sakura Dream',
-    overlayScale: 1.44,
-    innerCutoutPct: 65,
+    overlayScale: 1.5,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 66,
     animClass: 'fc-dec-anim-sakura',
     motionClass: 'fc-dec-motion-sakura',
   },
@@ -81,8 +91,10 @@ const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
     id: 'frost_phantom',
     imageUrl: '/assets/decorations/frost_phantom.png',
     label: 'Frost Phantom',
-    overlayScale: 1.56,
-    innerCutoutPct: 59,
+    overlayScale: 1.65,
+    offsetXPct: -0.1,
+    offsetYPct: 0,
+    innerCutoutPct: 60,
     animClass: 'fc-dec-anim-frost',
     motionClass: 'fc-dec-motion-frost',
   },
@@ -90,8 +102,10 @@ const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
     id: 'divine_crown',
     imageUrl: '/assets/decorations/divine_crown.png',
     label: 'Divine Crown',
-    overlayScale: 2.3,
-    innerCutoutPct: 38,
+    overlayScale: 2.45,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 39,
     animClass: 'fc-dec-anim-crown',
     motionClass: 'fc-dec-motion-crown',
   },
@@ -99,8 +113,10 @@ const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
     id: 'galaxy_soul',
     imageUrl: '/assets/decorations/galaxy_soul.png',
     label: 'Galaxy Soul',
-    overlayScale: 1.38,
-    innerCutoutPct: 67,
+    overlayScale: 1.44,
+    offsetXPct: -1.2,
+    offsetYPct: 0.8,
+    innerCutoutPct: 69,
     animClass: 'fc-dec-anim-galaxy',
     motionClass: 'fc-dec-motion-galaxy',
   },
@@ -108,8 +124,10 @@ const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
     id: 'dragon_spirit',
     imageUrl: '/assets/decorations/dragon_spirit.png',
     label: 'Dragon Spirit',
-    overlayScale: 1.8,
-    innerCutoutPct: 49,
+    overlayScale: 1.94,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 51,
     animClass: 'fc-dec-anim-dragon',
     motionClass: 'fc-dec-motion-dragon',
   },
@@ -117,8 +135,10 @@ const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
     id: 'cyber_phantom',
     imageUrl: '/assets/decorations/cyber_phantom.png',
     label: 'Cyber Phantom',
-    overlayScale: 1.94,
-    innerCutoutPct: 46,
+    overlayScale: 2.12,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 47,
     animClass: 'fc-dec-anim-cyber',
     motionClass: 'fc-dec-motion-cyber',
   },
@@ -375,17 +395,27 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
         <div
           aria-hidden="true"
           data-decoration-id={normalizedDecId}
-          className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none select-none z-10 overflow-hidden ${animStateClass} ${frameConfig.animClass}`}
+          className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none select-none z-10 overflow-visible ${animStateClass} ${frameConfig.animClass}`}
           style={{ width: overlaySize, height: overlaySize }}
         >
-          <img
-            src={frameConfig.imageUrl}
-            alt=""
-            decoding="async"
-            draggable={false}
-            referrerPolicy="no-referrer"
-            className={`w-full h-full object-contain pointer-events-none select-none ${frameConfig.motionClass}`}
-          />
+          <div
+            className="w-full h-full pointer-events-none select-none"
+            style={
+              frameConfig.offsetXPct !== 0 || frameConfig.offsetYPct !== 0
+                ? { transform: `translate(${frameConfig.offsetXPct}%, ${frameConfig.offsetYPct}%)` }
+                : undefined
+            }
+          >
+            <img
+              src={frameConfig.imageUrl}
+              alt=""
+              decoding="async"
+              draggable={false}
+              referrerPolicy="no-referrer"
+              className={`w-full h-full object-contain object-center pointer-events-none select-none ${frameConfig.motionClass}`}
+              style={{ transformOrigin: 'center center' }}
+            />
+          </div>
           {animated && <DecorationAmbientLayer config={frameConfig} />}
         </div>
       )}

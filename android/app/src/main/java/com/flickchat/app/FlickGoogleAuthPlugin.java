@@ -81,16 +81,11 @@ public class FlickGoogleAuthPlugin extends Plugin {
         CredentialManager credentialManager = CredentialManager.create(context);
         Executor executor = ContextCompat.getMainExecutor(context);
 
+        // Android Credential Manager forbids combining GetSignInWithGoogleOption with any other option.
         GetSignInWithGoogleOption explicitOption = new GetSignInWithGoogleOption.Builder(clientId).build();
-        GetGoogleIdOption googleIdOption = new GetGoogleIdOption.Builder()
-                .setFilterByAuthorizedAccounts(false)
-                .setServerClientId(clientId)
-                .setAutoSelectEnabled(false)
-                .build();
 
         GetCredentialRequest primaryRequest = new GetCredentialRequest.Builder()
                 .addCredentialOption(explicitOption)
-                .addCredentialOption(googleIdOption)
                 .build();
 
         credentialManager.getCredentialAsync(
@@ -117,7 +112,7 @@ public class FlickGoogleAuthPlugin extends Plugin {
                                 lowerMsg.contains("package_name") ||
                                 lowerMsg.contains("client_id");
 
-                        if (e instanceof NoCredentialException) {
+                        if (e instanceof NoCredentialException || lowerMsg.contains("cannot be combined")) {
                             tryFallbackGoogleIdFlow(call, activity, context, credentialManager, executor, clientId);
                             return;
                         }

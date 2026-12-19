@@ -466,229 +466,209 @@ body,
 /* ── 9 Tailored Avatar Decoration Animations (GPU-composited transform + opacity only) ── */
 @keyframes fcMotionInferno {
   0%, 100% {
-    transform: translate3d(0, 1px, 0) scale(0.96) rotate(-2.4deg);
-    opacity: 0.92;
+    transform: translate3d(0, 0.5px, 0) scale(0.988) rotate(-1.2deg);
+    opacity: 0.94;
   }
   50% {
-    transform: translate3d(0, -2.5px, 0) scale(1.045) rotate(2.4deg);
+    transform: translate3d(0, -1.5px, 0) scale(1.028) rotate(1.2deg);
     opacity: 1;
   }
 }
 
 @keyframes fcFxInfernoGlow {
   0% {
-    transform: rotate(0deg) scale(0.97);
-    opacity: 0.6;
+    transform: rotate(0deg) scale(0.98);
+    opacity: 0.65;
   }
   50% {
-    transform: rotate(180deg) scale(1.04);
-    opacity: 0.95;
+    transform: rotate(180deg) scale(1.03);
+    opacity: 0.9;
   }
   100% {
-    transform: rotate(360deg) scale(0.97);
-    opacity: 0.6;
+    transform: rotate(360deg) scale(0.98);
+    opacity: 0.65;
   }
 }
 
 @keyframes fcFxEmberRise {
   0% {
-    transform: translate3d(0, 10px, 0) scale(0.5);
+    transform: translate3d(0, 8px, 0) scale(0.55);
     opacity: 0;
   }
   25% {
-    opacity: 1;
+    opacity: 0.95;
   }
   100% {
-    transform: translate3d(var(--ex, 4px), -22px, 0) scale(1.2);
+    transform: translate3d(var(--ex, 4px), -20px, 0) scale(1.1);
     opacity: 0;
   }
 }
 
 @keyframes fcMotionThunder {
   0%, 100% {
-    transform: scale(0.985) rotate(0deg);
-    opacity: 0.88;
-  }
-  12% {
-    transform: scale(1.048) rotate(1.5deg);
-    opacity: 1;
-  }
-  18% {
-    transform: scale(0.975) rotate(-1deg);
-    opacity: 0.72;
-  }
-  24% {
-    transform: scale(1.055) rotate(1deg);
-    opacity: 1;
-  }
-  55% {
-    transform: scale(1.01) rotate(-0.8deg);
+    transform: scale(0.992) rotate(0deg);
     opacity: 0.9;
   }
-  68% {
-    transform: scale(1.05) rotate(1.4deg);
+  30% {
+    transform: scale(1.022) rotate(0.7deg);
     opacity: 1;
   }
-  74% {
-    transform: scale(0.985) rotate(0deg);
-    opacity: 0.78;
+  52% {
+    transform: scale(0.99) rotate(-0.5deg);
+    opacity: 0.84;
+  }
+  72% {
+    transform: scale(1.028) rotate(0.6deg);
+    opacity: 1;
   }
 }
 
 @keyframes fcFxThunderFlash {
   0%, 100% {
-    opacity: 0.18;
-    transform: rotate(0deg) scale(0.97);
-  }
-  14% {
-    opacity: 0.95;
-    transform: rotate(55deg) scale(1.04);
-  }
-  22% {
     opacity: 0.25;
-    transform: rotate(105deg) scale(0.99);
+    transform: scale(0.98);
   }
-  68% {
-    opacity: 0.92;
-    transform: rotate(235deg) scale(1.04);
+  35% {
+    opacity: 0.9;
+    transform: scale(1.03);
+  }
+  70% {
+    opacity: 0.85;
+    transform: scale(1.02);
   }
 }
 
 @keyframes fcMotionAngel {
   0%, 100% {
-    transform: translate3d(0, 3px, 0) scale(0.965);
-    opacity: 0.94;
+    transform: translate3d(0, 1.5px, 0) scale(0.985);
+    opacity: 0.95;
   }
   50% {
-    transform: translate3d(0, -4px, 0) scale(1.042);
+    transform: translate3d(0, -2.5px, 0) scale(1.028);
     opacity: 1;
   }
 }
 
 @keyframes fcFxAngelGlow {
   0%, 100% {
-    opacity: 0.45;
-    transform: scale(0.96);
+    opacity: 0.5;
+    transform: scale(0.98);
   }
   50% {
-    opacity: 0.98;
-    transform: scale(1.05);
+    opacity: 0.92;
+    transform: scale(1.035);
   }
 }
 
 @keyframes fcFxMoteRise {
   0% {
-    transform: translate3d(0, 8px, 0) scale(0.6);
+    transform: translate3d(0, 6px, 0) scale(0.65);
     opacity: 0;
   }
   30% {
-    opacity: 0.95;
+    opacity: 0.9;
   }
   100% {
-    transform: translate3d(var(--mx, 3px), -20px, 0) scale(1.1);
+    transform: translate3d(var(--mx, 3px), -18px, 0) scale(1.05);
     opacity: 0;
   }
 }
 
 @keyframes fcMotionSakura {
   0%, 100% {
-    transform: translate3d(0, 1px, 0) rotate(-3deg) scale(0.98);
+    transform: translate3d(0, 0.5px, 0) rotate(-1.6deg) scale(0.99);
   }
   50% {
-    transform: translate3d(0, -2.5px, 0) rotate(3deg) scale(1.03);
+    transform: translate3d(0, -1.5px, 0) rotate(1.6deg) scale(1.02);
   }
 }
 
 @keyframes fcFxPetalFloat {
   0% {
-    transform: translate3d(0, -10px, 0) rotate(0deg) scale(0.75);
+    transform: translate3d(0, -8px, 0) rotate(0deg) scale(0.75);
     opacity: 0;
   }
   20% {
-    opacity: 1;
+    opacity: 0.95;
   }
   80% {
-    opacity: 0.92;
+    opacity: 0.85;
   }
   100% {
-    transform: translate3d(var(--px, -16px), 26px, 0) rotate(220deg) scale(1.05);
+    transform: translate3d(var(--px, -14px), 22px, 0) rotate(180deg) scale(1);
     opacity: 0;
   }
 }
 
 @keyframes fcMotionFrost {
   0%, 100% {
-    transform: scale(0.975) rotate(-1deg);
-    opacity: 0.92;
+    transform: scale(0.988) rotate(-0.6deg);
+    opacity: 0.93;
   }
   50% {
-    transform: scale(1.035) rotate(1deg);
+    transform: scale(1.024) rotate(0.6deg);
     opacity: 1;
   }
 }
 
 @keyframes fcFxIceSparkle {
   0%, 100% {
-    transform: scale(0.25) rotate(0deg);
-    opacity: 0.1;
+    transform: scale(0.35) rotate(0deg);
+    opacity: 0.15;
   }
-  45% {
-    transform: scale(1.32) rotate(45deg);
-    opacity: 1;
-  }
-  70% {
-    transform: scale(0.6) rotate(75deg);
-    opacity: 0.35;
+  50% {
+    transform: scale(1.18) rotate(45deg);
+    opacity: 0.96;
   }
 }
 
 @keyframes fcMotionCrown {
   0%, 100% {
-    transform: translate3d(0, 2.5px, 0) scale(0.975);
-    opacity: 0.94;
+    transform: translate3d(0, 1.5px, 0) scale(0.986);
+    opacity: 0.95;
   }
   50% {
-    transform: translate3d(0, -3.5px, 0) scale(1.038);
+    transform: translate3d(0, -2px, 0) scale(1.025);
     opacity: 1;
   }
 }
 
 @keyframes fcFxCrownAura {
   0%, 100% {
-    opacity: 0.4;
-    transform: scale(0.97);
+    opacity: 0.45;
+    transform: scale(0.98);
   }
   50% {
-    opacity: 0.88;
-    transform: scale(1.04);
+    opacity: 0.85;
+    transform: scale(1.03);
   }
 }
 
 @keyframes fcFxCrownShimmer {
   0% {
-    transform: translate3d(-125%, -15%, 0) rotate(24deg);
+    transform: translate3d(-120%, -12%, 0) rotate(24deg);
     opacity: 0;
   }
   25% {
-    opacity: 0.95;
+    opacity: 0.88;
   }
   58% {
-    transform: translate3d(135%, 15%, 0) rotate(24deg);
+    transform: translate3d(130%, 12%, 0) rotate(24deg);
     opacity: 0;
   }
   100% {
-    transform: translate3d(135%, 15%, 0) rotate(24deg);
+    transform: translate3d(130%, 12%, 0) rotate(24deg);
     opacity: 0;
   }
 }
 
 @keyframes fcMotionGalaxy {
   0%, 100% {
-    transform: scale(0.975) rotate(-3deg);
-    opacity: 0.94;
+    transform: scale(0.988) rotate(-1.5deg);
+    opacity: 0.95;
   }
   50% {
-    transform: scale(1.035) rotate(3deg);
+    transform: scale(1.024) rotate(1.5deg);
     opacity: 1;
   }
 }
@@ -713,11 +693,11 @@ body,
 
 @keyframes fcMotionDragon {
   0%, 100% {
-    transform: translate3d(0, 1.5px, 0) scale(0.968);
-    opacity: 0.93;
+    transform: translate3d(0, 1px, 0) scale(0.985);
+    opacity: 0.94;
   }
   50% {
-    transform: translate3d(0, -2.5px, 0) scale(1.042);
+    transform: translate3d(0, -1.8px, 0) scale(1.026);
     opacity: 1;
   }
 }
@@ -728,8 +708,8 @@ body,
     opacity: 0.45;
   }
   50% {
-    transform: rotate(180deg) scale(1.04);
-    opacity: 0.95;
+    transform: rotate(180deg) scale(1.03);
+    opacity: 0.88;
   }
   100% {
     transform: rotate(360deg) scale(0.98);
@@ -739,11 +719,11 @@ body,
 
 @keyframes fcMotionCyber {
   0%, 100% {
-    transform: scale(0.985);
-    opacity: 0.94;
+    transform: scale(0.99);
+    opacity: 0.95;
   }
   50% {
-    transform: scale(1.028);
+    transform: scale(1.02);
     opacity: 1;
   }
 }
@@ -754,10 +734,10 @@ body,
     opacity: 0;
   }
   15% {
-    opacity: 1;
+    opacity: 0.88;
   }
   85% {
-    opacity: 1;
+    opacity: 0.88;
   }
   100% {
     transform: translate3d(0, 520%, 0);

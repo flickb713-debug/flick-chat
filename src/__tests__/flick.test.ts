@@ -6616,6 +6616,98 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
     expect(pluginKt).toContain('ScreenShareService.isForegroundActive()');
     expect(managerKt).toContain('buffer.rewind()');
   });
+
+  it('fixes Google Sign-In options, CORS allowlist, network security config, decoration alignment, and OWNED label hiding prices', () => {
+    // 1. Android Credential Manager MUST NOT combine GetSignInWithGoogleOption with GetGoogleIdOption
+    const javaSource = fs.readFileSync(
+      path.join(process.cwd(), 'android/app/src/main/java/com/flickchat/app/FlickGoogleAuthPlugin.java'),
+      'utf8'
+    );
+    const primaryMatch = javaSource.match(/GetCredentialRequest primaryRequest =[\s\S]*?\.build\(\);/);
+    expect(primaryMatch).not.toBeNull();
+    expect(primaryMatch![0]).toContain('addCredentialOption(explicitOption)');
+    expect(primaryMatch![0]).not.toContain('googleIdOption');
+
+    // 2. CORS allowlist covers Capacitor Android & production host
+    expect(isAllowedCorsOrigin('https://localhost')).toBe(true);
+    expect(isAllowedCorsOrigin('http://localhost')).toBe(true);
+    expect(isAllowedCorsOrigin('capacitor://localhost')).toBe(true);
+    expect(isAllowedCorsOrigin('https://flick-chat.ethiodeploy.app')).toBe(true);
+
+    // 3. Explicit HTTPS network security config wired in AndroidManifest.xml
+    const netCfg = fs.readFileSync(
+      path.join(process.cwd(), 'android/app/src/main/res/xml/network_security_config.xml'),
+      'utf8'
+    );
+    const manifest = fs.readFileSync(
+      path.join(process.cwd(), 'android/app/src/main/AndroidManifest.xml'),
+      'utf8'
+    );
+    expect(netCfg).toContain('cleartextTrafficPermitted="false"');
+    expect(netCfg).toContain('flick-chat.ethiodeploy.app');
+    expect(manifest).toContain('android:networkSecurityConfig="@xml/network_security_config"');
+
+    // 4. Decoration alignment uses overflow-visible and exact hole offsets
+    const thunderHtml = renderToStaticMarkup(
+      React.createElement(AnimatedAvatarDecoration, {
+        avatarUrl: 'https://cdn.example.com/a.png',
+        decorationId: 'thunder_soul',
+        size: 64,
+        animated: true,
+      })
+    );
+    expect(thunderHtml).toContain('overflow-visible');
+    expect(thunderHtml).toContain('translate(-3.2%, 0%)');
+    expect(thunderHtml).toContain('transform-origin:center center');
+
+    // 5. ShopView hides prices/coin icons and displays OWNED for owned decorations
+    const now = '2026-12-19T12:00:00.000Z';
+    const profile: Profile = {
+      id: 'u-shop-test',
+      firebase_uid: 'fb-shop',
+      email: 'shop@flickchat.gg',
+      flick_id: 'FLICK-SHOP',
+      username: 'shopper',
+      display_name: 'Shopper',
+      avatar_url: null,
+      banner_url: null,
+      bio: '',
+      gender: 'prefer_not_to_say',
+      favorite_games: [],
+      status: 'online',
+      privacy_profile: 'public',
+      show_online_status: true,
+      coins: 5000,
+      shards: 0,
+      equipped_decoration_id: 'inferno_aura',
+      last_coin_claim_at: null,
+      notification_prefs: { messages: true, friend_requests: true, group_invites: true, mentions: true, system: true },
+      push_token: null,
+      last_seen_at: now,
+      created_at: now,
+    };
+    const shopHtml = renderToStaticMarkup(
+      React.createElement(ShopView, {
+        profile,
+        catalog: DEFAULT_AVATAR_DECORATIONS,
+        coins: 5000,
+        ownedDecorationIds: ['inferno_aura', 'divine_crown'],
+        equippedDecorationId: 'inferno_aura',
+        lastCoinClaimAt: null,
+        reducedMotion: false,
+        onClose: () => {},
+        onPurchase: async () => {},
+        onEquip: async () => {},
+        onClaimCoins: async () => ({ awarded: 250, coins: 5250, nextClaimAt: now }),
+      })
+    );
+    expect(shopHtml).toContain('data-testid="shop-owned-label-inferno_aura"');
+    expect(shopHtml).not.toContain('data-testid="shop-price-label-inferno_aura"');
+    expect(shopHtml).toContain('data-testid="shop-owned-label-divine_crown"');
+    expect(shopHtml).not.toContain('data-testid="shop-price-label-divine_crown"');
+    expect(shopHtml).toContain('data-testid="shop-price-label-thunder_soul"');
+    expect(shopHtml).toContain('OWNED');
+  });
 });
 
 

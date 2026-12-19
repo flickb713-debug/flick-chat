@@ -114,7 +114,9 @@ export function formatFirebaseAuthError(err: unknown): string {
       case 'auth/invalid-credential':
       case 'auth/wrong-password':
       case 'auth/user-not-found':
-        return 'Invalid email or password.';
+        return 'Invalid email or password. If this account was created with Google, tap "Continue with Google" instead.';
+      case 'auth/user-disabled':
+        return 'This account has been disabled. Contact support for help.';
       case 'auth/email-already-in-use':
         return 'An account with this email already exists.';
       case 'auth/invalid-email':
@@ -492,7 +494,8 @@ export async function signInWithEmail(
   }
 
   try {
-    const credential = await signInWithEmailAndPassword(auth, email.trim(), password);
+    const normalizedEmail = email.trim().toLowerCase();
+    const credential = await signInWithEmailAndPassword(auth, normalizedEmail, password);
     const synced = await syncFirebaseSessionWithBackend(credential.user);
     return { profile: synced.profile, firebaseUser: credential.user };
   } catch (err) {

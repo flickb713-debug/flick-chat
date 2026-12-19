@@ -799,6 +799,7 @@ export function isAllowedCorsOrigin(origin: string | undefined): boolean {
     'http://localhost',
     'capacitor://localhost',
     'ionic://localhost',
+    'https://flick-chat.ethiodeploy.app',
     'https://ais-pre-to4rkbhprtekdgk4ou2wmv-402179108700.asia-northeast1.run.app',
     'https://ais-dev-to4rkbhprtekdgk4ou2wmv-402179108700.asia-northeast1.run.app',
   ]);
