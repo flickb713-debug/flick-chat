@@ -8,19 +8,24 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  ChevronDown,
   Eye,
   EyeOff,
+  Globe,
   KeyRound,
   Loader2,
   Lock,
   Mail,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
   User,
+  X,
   XCircle,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
+import { ALL_COUNTRIES, findCountryByCode, searchCountries } from '../data/countries';
 import { checkBackendConnectivity, formatNetworkFetchError } from '../lib/apiConfig';
 import { isNativeAndroid, pickNativeImageAsFile } from '../lib/capacitorBridge';
 import {
@@ -38,22 +43,28 @@ import {
   validateUsername,
 } from '../lib/validation';
 import {
+  AuthAccountConflictError,
   checkUsernameAvailability,
+  linkPendingGoogleCredentialWithPassword,
+  resolveSignInMethods,
   sendPasswordReset,
   signInWithEmail,
   signInWithGoogle,
   signUpWithEmail,
+  type AuthConflictKind,
 } from '../services/flickApi';
 import type { Profile } from '../types/flick';
 
 interface AuthGateProps {
   reducedMotion: boolean;
   initialSuccessKind?: 'login' | 'signup' | null;
+  initialAuthError?: string | null;
+  initialPendingLink?: AuthAccountConflictError | null;
   onPendingAuthSuccess: (pending: boolean) => void;
   onAuthConfirmed: (profile?: Profile) => void;
 }
 
-type SignupStep = 1 | 2 | 3 | 4 | 5 | 6;
+type SignupStep = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 type UsernameCheckState =
   | { status: 'idle'; checkedFor: string; message: string | null; suggestions: string[] }
@@ -118,6 +129,8 @@ function getTodayIsoDate(): string {
 export const AuthGate: React.FC<AuthGateProps> = ({
   reducedMotion,
   initialSuccessKind = null,
+  initialAuthError = null,
+  initialPendingLink = null,
   onPendingAuthSuccess,
   onAuthConfirmed,
 }) => {
@@ -144,12 +157,21 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
   const [avatarPreviewUrl, setAvatarPreviewUrl] = useState<string | null>(null);
   const [pickingAvatar, setPickingAvatar] = useState(false);
+  const [countryCode, setCountryCode] = useState<string>('');
+  const [countrySearch, setCountrySearch] = useState('');
+  const [countryDropdownOpen, setCountryDropdownOpen] = useState(true);
 
   const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [retryingBackend, setRetryingBackend] = useState(false);
   const [connectivityError, setConnectivityError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialAuthError);
+  const [conflictKind, setConflictKind] = useState<AuthConflictKind | null>(
+    initialPendingLink?.kind ?? null
+  );
+  const [pendingGoogleLink, setPendingGoogleLink] = useState<AuthAccountConflictError | null>(
+    initialPendingLink
+  );
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [successKind, setSuccessKind] = useState<'login' | 'signup' | null>(initialSuccessKind);
   const [syncedProfile, setSyncedProfile] = useState<Profile | undefined>(undefined);
@@ -188,6 +210,20 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       }
     };
   }, [avatarPreviewUrl]);
+
+  useEffect(() => {
+    if (initialPendingLink) {
+      setPendingGoogleLink(initialPendingLink);
+      setConflictKind(initialPendingLink.kind);
+      if (initialPendingLink.email) {
+        setEmail(initialPendingLink.email);
+      }
+      setMode('login');
+      setError(initialPendingLink.message);
+    } else if (initialAuthError) {
+      setError(initialAuthError);
+    }
+  }, [initialPendingLink, initialAuthError]);
 
   const supabaseReady = configDiag.supabaseConfigured || isSupabaseConfigured;
   const firebaseReady = configDiag.firebaseConfigured && isFirebaseConfigured;
@@ -401,6 +437,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const passwordErr = password ? validatePasswordStrength(password) : null;
   const passwordValid = password.length >= 8 && passwordErr === null;
   const passwordsMatch = confirmPassword.length > 0 && password === confirmPassword;
+  const selectedCountry = findCountryByCode(countryCode);
+  const filteredCountries = searchCountries(countrySearch);
 
   const goToStep = (next: SignupStep) => {
     setError(null);
@@ -417,6 +455,24 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         setError('Please enter a valid Gmail or email address.');
         return;
       }
+      const normalizedEmail = email.trim().toLowerCase();
+      setEmail(normalizedEmail);
+      const existingMethods = await resolveSignInMethods(normalizedEmail);
+      if (existingMethods.length > 0) {
+        if (existingMethods.includes('google.com') && !existingMethods.includes('password')) {
+          setConflictKind('google_account_exists');
+          setError(
+            'An account with this email already exists via Google. Tap "Continue with Google" to sign in.'
+          );
+          return;
+        }
+        setConflictKind('email_account_exists');
+        setError(
+          'An account with this email already exists. Log in with your password or reset it.'
+        );
+        return;
+      }
+      setConflictKind(null);
       goToStep(2);
       return;
     }
@@ -470,6 +526,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         return;
       }
       goToStep(6);
+      return;
+    }
+
+    if (signupStep === 6) {
+      goToStep(7);
     }
   };
 
@@ -477,6 +538,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     e.preventDefault();
     if (submitLockRef.current || submitting || googleLoading) return;
     setError(null);
+    setConflictKind(null);
     setInfoMsg(null);
 
     if (!backendReady) {
@@ -492,21 +554,38 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       return;
     }
 
+    const normalizedEmail = email.trim().toLowerCase();
     submitLockRef.current = true;
     setSubmitting(true);
     onPendingAuthSuccess(true);
     try {
-      const res = await signInWithEmail(email.trim().toLowerCase(), password);
+      if (pendingGoogleLink && pendingGoogleLink.pendingCredential) {
+        const res = await linkPendingGoogleCredentialWithPassword(
+          normalizedEmail,
+          password,
+          pendingGoogleLink.pendingCredential
+        );
+        setPendingGoogleLink(null);
+        setSyncedProfile(res.profile);
+        setInfoMsg('Google has been linked to your account.');
+        setSuccessKind('login');
+        return;
+      }
+
+      const res = await signInWithEmail(normalizedEmail, password);
       setSyncedProfile(res.profile);
       setSuccessKind('login');
     } catch (err) {
       onPendingAuthSuccess(false);
-      setError(
-        formatNetworkFetchError(
-          err instanceof Error ? err.message : 'Unable to log in. Check your credentials.',
-          'FLICK CHAT backend'
-        )
-      );
+      if (err instanceof AuthAccountConflictError) {
+        setConflictKind(err.kind);
+        setError(err.message);
+      } else {
+        setConflictKind(null);
+        setError(
+          err instanceof Error ? err.message : 'Unable to log in. Check your credentials.'
+        );
+      }
     } finally {
       submitLockRef.current = false;
       setSubmitting(false);
@@ -556,6 +635,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       setError(finalPwErr || 'Passwords do not match.');
       return;
     }
+    if (!selectedCountry) {
+      goToStep(7);
+      setError('Please select your country to continue.');
+      return;
+    }
 
     submitLockRef.current = true;
     setSubmitting(true);
@@ -568,18 +652,22 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         displayName: name,
         username,
         dateOfBirth,
+        country: selectedCountry.name,
+        countryCode: selectedCountry.code,
         avatarFile,
       });
       setSyncedProfile(res.profile);
       setSuccessKind('signup');
     } catch (err) {
       onPendingAuthSuccess(false);
-      setError(
-        formatNetworkFetchError(
-          err instanceof Error ? err.message : 'Account creation failed.',
-          'FLICK CHAT backend'
-        )
-      );
+      if (err instanceof AuthAccountConflictError) {
+        setConflictKind(err.kind);
+        goToStep(1);
+        setError(err.message);
+      } else {
+        setConflictKind(null);
+        setError(err instanceof Error ? err.message : 'Account creation failed.');
+      }
     } finally {
       submitLockRef.current = false;
       setSubmitting(false);
@@ -612,6 +700,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const handleGoogleAuth = async () => {
     if (submitLockRef.current || submitting || googleLoading) return;
     setError(null);
+    setConflictKind(null);
     setInfoMsg(null);
     if (!backendReady) {
       setError('Service configuration incomplete. Check your Firebase and Supabase environment variables.');
@@ -626,6 +715,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         return;
       }
       if (res.profile) {
+        setPendingGoogleLink(null);
         setSyncedProfile(res.profile);
         setSuccessKind(res.isNewUser ? 'signup' : 'login');
       } else {
@@ -633,23 +723,27 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       }
     } catch (err) {
       onPendingAuthSuccess(false);
+      if (err instanceof AuthAccountConflictError && err.kind === 'link_google_to_password') {
+        setPendingGoogleLink(err);
+        setConflictKind(err.kind);
+        if (err.email) {
+          setEmail(err.email);
+        }
+        setPassword('');
+        setMode('login');
+        setError(err.message);
+        return;
+      }
       const rawMsg = err instanceof Error ? err.message : String(err ?? '');
       if (rawMsg === 'Google sign-in was cancelled.') {
-        // User intentionally cancelled or dismissed the Google account picker
         setError(null);
       } else {
-        setError(
-          formatNetworkFetchError(
-            rawMsg || 'Google sign-in failed. Please try again.',
-            'Google Sign-In'
-          )
-        );
+        setError(rawMsg || 'Google sign-in failed. Please try again.');
       }
     } finally {
       submitLockRef.current = false;
       setGoogleLoading(false);
     }
-
   };
 
   const primaryWhiteBtnClass =
@@ -827,6 +921,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 onClick={() => {
                   setMode('login');
                   setError(null);
+                  setConflictKind(null);
                   setInfoMsg(null);
                 }}
                 className={`min-h-[42px] rounded-xl text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap press-scale ${
@@ -841,6 +936,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 type="button"
                 onClick={() => {
                   setMode('signup');
+                  setPendingGoogleLink(null);
+                  setConflictKind(null);
                   setError(null);
                   setInfoMsg(null);
                 }}
@@ -883,16 +980,37 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                       <XCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
                       <span>{error}</span>
                     </div>
-                    {error.toLowerCase().includes('retry') && (
-                      <button
-                        type="button"
-                        onClick={() => void handleRetryConnection()}
-                        className="min-h-[32px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        <span>Retry</span>
-                      </button>
-                    )}
+                    <div className="flex flex-wrap gap-2">
+                      {error.toLowerCase().includes('retry') && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRetryConnection()}
+                          className="min-h-[32px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Retry</span>
+                        </button>
+                      )}
+                      {pendingGoogleLink && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingGoogleLink(null);
+                            setConflictKind(null);
+                            setError(null);
+                          }}
+                          className="min-h-[32px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-white cursor-pointer"
+                        >
+                          Cancel Linking
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {pendingGoogleLink && (
+                  <div className="rounded-2xl border border-white/15 bg-white/[0.05] px-3.5 py-2.5 text-[11px] text-[#D4D4D8]">
+                    Link Google sign-in to <span className="font-semibold text-white">{pendingGoogleLink.email || email}</span> by entering your existing password below.
                   </div>
                 )}
 
@@ -973,10 +1091,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                     {submitting ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>SIGNING IN...</span>
+                        <span>{pendingGoogleLink ? 'LINKING GOOGLE...' : 'SIGNING IN...'}</span>
                       </>
                     ) : (
-                      <span>LOGIN</span>
+                      <span>{pendingGoogleLink ? 'SIGN IN & LINK GOOGLE' : 'LOGIN'}</span>
                     )}
                   </button>
                 </form>
@@ -1009,7 +1127,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
                 className="space-y-4"
               >
-                {/* 6-Step Progress Bar & Navigation Header */}
+                {/* 7-Step Progress Bar & Navigation Header */}
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between gap-2 min-h-[28px]">
                     {signupStep > 1 ? (
@@ -1027,19 +1145,21 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                       </span>
                     )}
                     <span className="text-[11px] font-mono-tabular text-[#A1A1AA]">
-                      Step {signupStep} of 6
+                      Step {signupStep} of 7
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-6 gap-1.5" aria-label="Account setup progress">
-                    {([1, 2, 3, 4, 5, 6] as SignupStep[]).map((stepIdx) => (
+                  <div className="grid grid-cols-7 gap-1.5" aria-label="Account setup progress">
+                    {([1, 2, 3, 4, 5, 6, 7] as SignupStep[]).map((stepIdx) => (
                       <span
                         key={stepIdx}
                         className={`h-1 rounded-full transition-all duration-200 ${
                           stepIdx < signupStep
                             ? 'bg-white'
                             : stepIdx === signupStep
-                            ? 'bg-[#EF4444]'
+                            ? signupStep === 7
+                              ? 'bg-sky-400'
+                              : 'bg-[#EF4444]'
                             : 'bg-white/12'
                         }`}
                       />
@@ -1050,10 +1170,41 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 {error && (
                   <div
                     role="alert"
-                    className="rounded-2xl border border-[#EF4444]/40 bg-[#EF4444]/10 px-3.5 py-2.5 text-xs text-white flex items-start gap-2"
+                    className="rounded-2xl border border-[#EF4444]/40 bg-[#EF4444]/10 px-3.5 py-2.5 text-xs text-white space-y-2"
                   >
-                    <XCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
-                    <span className="flex-1">{error}</span>
+                    <div className="flex items-start gap-2">
+                      <XCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                      <span className="flex-1">{error}</span>
+                    </div>
+                    {(conflictKind === 'email_account_exists' ||
+                      conflictKind === 'google_account_exists') && (
+                      <div className="flex flex-wrap gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMode('login');
+                            setError(null);
+                            setConflictKind(null);
+                          }}
+                          className="min-h-[30px] px-3 rounded-lg bg-white/12 hover:bg-white/20 text-[11px] font-semibold text-white cursor-pointer"
+                        >
+                          Go to Login
+                        </button>
+                        {conflictKind === 'email_account_exists' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMode('forgot');
+                              setError(null);
+                              setConflictKind(null);
+                            }}
+                            className="min-h-[30px] px-3 rounded-lg bg-white/12 hover:bg-white/20 text-[11px] font-semibold text-white cursor-pointer"
+                          >
+                            Reset Password
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1535,7 +1686,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   {signupStep === 6 && (
                     <motion.form
                       key="signup-step-6"
-                      onSubmit={handleFinalSignupSubmit}
+                      onSubmit={handleStepContinue}
                       initial={reducedMotion ? false : { opacity: 0, x: stepDirection * 18 }}
                       animate={{ opacity: 1, x: 0 }}
                       exit={reducedMotion ? undefined : { opacity: 0, x: -stepDirection * 18 }}
@@ -1620,8 +1771,157 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
                       <button
                         type="submit"
-                        disabled={submitting || googleLoading || !backendReady}
+                        disabled={submitting || googleLoading}
                         className={primaryWhiteBtnClass}
+                      >
+                        <span>Continue</span>
+                      </button>
+                    </motion.form>
+                  )}
+
+                  {signupStep === 7 && (
+                    <motion.form
+                      key="signup-step-7"
+                      onSubmit={handleFinalSignupSubmit}
+                      initial={reducedMotion ? false : { opacity: 0, x: stepDirection * 18 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={reducedMotion ? undefined : { opacity: 0, x: -stepDirection * 18 }}
+                      transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+                      className="space-y-4"
+                    >
+                      <div>
+                        <h1 className="font-display text-xl font-bold text-white tracking-tight">
+                          Select Your Country
+                        </h1>
+                        <p className="text-xs text-[#A1A1AA] mt-1">
+                          Choose your country to see the correct Shards subscription prices.
+                        </p>
+                      </div>
+
+                      {/* Premium Rounded Country Selection Box */}
+                      <button
+                        type="button"
+                        onClick={() => setCountryDropdownOpen((prev) => !prev)}
+                        aria-expanded={countryDropdownOpen}
+                        aria-label="Select Your Country"
+                        className={`w-full min-h-[54px] px-4 rounded-2xl border flex items-center justify-between gap-3 transition-all cursor-pointer press-scale ${
+                          selectedCountry
+                            ? 'bg-sky-500/15 border-sky-400 shadow-[0_0_24px_-10px_rgba(56,189,248,0.7)]'
+                            : 'bg-[#111116] border-white/15 hover:border-white/30'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          {selectedCountry ? (
+                            <span className="text-xl leading-none shrink-0" aria-hidden="true">
+                              {selectedCountry.flag}
+                            </span>
+                          ) : (
+                            <Globe className="w-5 h-5 text-sky-400 shrink-0" />
+                          )}
+                          <div className="min-w-0 text-left">
+                            <p className="text-sm font-semibold text-white truncate">
+                              {selectedCountry ? selectedCountry.name : 'Choose a country or territory'}
+                            </p>
+                            <p className="text-[11px] font-mono-tabular text-[#A1A1AA]">
+                              {selectedCountry
+                                ? `${selectedCountry.code} · ${selectedCountry.currency}`
+                                : `${ALL_COUNTRIES.length} countries & territories`}
+                            </p>
+                          </div>
+                        </div>
+                        <ChevronDown
+                          className={`w-4 h-4 text-[#A1A1AA] shrink-0 transition-transform ${
+                            countryDropdownOpen ? 'rotate-180 text-sky-300' : ''
+                          }`}
+                        />
+                      </button>
+
+                      {/* Searchable Dropdown List */}
+                      {countryDropdownOpen && (
+                        <div className="rounded-2xl bg-[#0E1016] border border-white/12 overflow-hidden shadow-[0_18px_40px_rgba(0,0,0,0.65)]">
+                          <div className="p-2.5 border-b border-white/10">
+                            <div className="flex items-center gap-2 px-3 min-h-[40px] rounded-xl bg-[#151822] border border-white/10 focus-within:border-sky-400/70">
+                              <Search className="w-4 h-4 text-[#8E96A8] shrink-0" />
+                              <input
+                                type="text"
+                                value={countrySearch}
+                                onChange={(e) => setCountrySearch(e.target.value)}
+                                placeholder="Search country name or ISO code..."
+                                aria-label="Search country"
+                                className="w-full bg-transparent text-xs text-white placeholder:text-[#6B7280] focus:outline-none"
+                              />
+                              {countrySearch && (
+                                <button
+                                  type="button"
+                                  onClick={() => setCountrySearch('')}
+                                  aria-label="Clear country search"
+                                  className="text-[#8E96A8] hover:text-white cursor-pointer"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div
+                            role="listbox"
+                            aria-label="Countries and territories"
+                            className="max-h-56 overflow-y-auto p-1.5 space-y-1"
+                          >
+                            {filteredCountries.length === 0 ? (
+                              <p className="py-6 text-center text-xs text-[#8E96A8]">
+                                No matching country or territory found.
+                              </p>
+                            ) : (
+                              filteredCountries.map((country) => {
+                                const isSelected = country.code === selectedCountry?.code;
+                                return (
+                                  <button
+                                    key={country.code}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={isSelected}
+                                    onClick={() => {
+                                      setCountryCode(country.code);
+                                      setCountryDropdownOpen(false);
+                                      setError(null);
+                                    }}
+                                    className={`w-full px-3 py-2.5 rounded-xl border flex items-center justify-between gap-2.5 text-left transition-all cursor-pointer ${
+                                      isSelected
+                                        ? 'bg-sky-500/20 border-sky-400 text-white'
+                                        : 'bg-transparent border-transparent hover:bg-white/[0.06] text-[#E4E7EE]'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <span className="text-lg leading-none shrink-0" aria-hidden="true">
+                                        {country.flag}
+                                      </span>
+                                      <span className="text-xs font-medium truncate">
+                                        {country.name}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        className={`text-[11px] font-mono-tabular ${
+                                          isSelected ? 'text-sky-300 font-semibold' : 'text-[#8E96A8]'
+                                        }`}
+                                      >
+                                        {country.code}
+                                      </span>
+                                      {isSelected && <Check className="w-3.5 h-3.5 text-sky-400" />}
+                                    </div>
+                                  </button>
+                                );
+                              })
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={!selectedCountry || submitting || googleLoading || !backendReady}
+                        className="w-full min-h-[48px] rounded-2xl bg-sky-500 hover:bg-sky-400 text-[#031321] font-display font-bold tracking-wider text-sm flex items-center justify-center gap-2 shadow-[0_10px_28px_-10px_rgba(56,189,248,0.85)] transition-all duration-150 press-scale disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                       >
                         {submitting ? (
                           <>
@@ -1629,7 +1929,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                             <span>Creating Account...</span>
                           </>
                         ) : (
-                          <span>Create Account</span>
+                          <span>Continue</span>
                         )}
                       </button>
                     </motion.form>

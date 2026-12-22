@@ -1,4 +1,4 @@
-name: Build Single Flick-chat.apk
+name: Build Signed Flick-chat.apk
 
 on:
   push:
@@ -106,7 +106,6 @@ jobs:
           VITE_GOOGLE_WEB_CLIENT_ID: ${{ env.VITE_GOOGLE_WEB_CLIENT_ID || secrets.VITE_GOOGLE_WEB_CLIENT_ID || vars.VITE_GOOGLE_WEB_CLIENT_ID || '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com' }}
         run: npm run build
 
-
       - name: Sync Capacitor Android
         run: npx cap sync android
 
@@ -123,7 +122,7 @@ jobs:
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           if [ ! -d "$SDK_ROOT" ]; then
-            echo "ERROR: Android SDK root directory not found at '$SDK_ROOT' (ANDROID_HOME='${ANDROID_HOME:-}', ANDROID_SDK_ROOT='${ANDROID_SDK_ROOT:-}')."
+            echo "ERROR: Android SDK root directory not found at '$SDK_ROOT'."
             exit 1
           fi
 
@@ -139,13 +138,9 @@ jobs:
           fi
 
           if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "ERROR: Could not locate sdkmanager under '$SDK_ROOT/cmdline-tools' or PATH."
-            ls -la "$SDK_ROOT" || true
+            echo "ERROR: Could not locate sdkmanager."
             exit 1
           fi
-
-          echo "Using Android SDK root: $SDK_ROOT"
-          echo "Using sdkmanager: $SDKMANAGER"
 
           set +o pipefail
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
@@ -156,22 +151,7 @@ jobs:
             exit 1
           fi
 
-          if ! "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-37.2" "build-tools;37.0.0"; then
-            echo "ERROR: Failed to install required Android SDK packages (platform-tools, platforms;android-37.2, build-tools;37.0.0)."
-            echo "Available packages matching android-37 or build-tools;37:"
-            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list | grep -E "platform-tools|platforms;android-3[6-9]|build-tools;3[6-9]" || true
-            exit 1
-          fi
-
-          for required_dir in \
-            "$SDK_ROOT/platform-tools" \
-            "$SDK_ROOT/platforms/android-37.2" \
-            "$SDK_ROOT/build-tools/37.0.0"; do
-            if [ ! -d "$required_dir" ]; then
-              echo "ERROR: Required Android SDK directory missing after installation: $required_dir"
-              exit 1
-            fi
-          done
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-37.2" "build-tools;37.0.0"
 
           if [ -d "$SDK_ROOT/platforms/android-37.2" ] && [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
             ln -s "$SDK_ROOT/platforms/android-37.2" "$SDK_ROOT/platforms/android-37"
@@ -180,46 +160,98 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/build-tools/37.0.0" >> "$GITHUB_PATH"
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
-          echo "Verified Android SDK directories:"
-          ls -ld "$SDK_ROOT/platform-tools" "$SDK_ROOT/platforms/android-37.2" "$SDK_ROOT/build-tools/37.0.0"
-          cat "$SDK_ROOT/platforms/android-37.2/source.properties" || true
+      - name: Verify & Decode Release Keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] && MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] && MISSING+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -z "${ANDROID_KEY_ALIAS:-}" ] && MISSING+=("ANDROID_KEY_ALIAS")
+          [ -z "${ANDROID_KEY_PASSWORD:-}" ] && MISSING+=("ANDROID_KEY_PASSWORD")
+
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Missing required release signing secrets: ${MISSING[*]}. Refusing to ship an unsigned or debug-signed APK."
+            echo "Generate a release keystore with: keytool -genkeypair -v -keystore flick-release.jks -alias flickchat -keyalg RSA -keysize 4096 -validity 10000"
+            echo "Then encode it with: base64 -w 0 flick-release.jks"
+            exit 1
+          fi
+
+          KEYSTORE_PATH="$RUNNER_TEMP/flick-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
 
       - name: Clean Stale APK Outputs
         run: |
           rm -rf android/app/build/outputs/apk/ release-apk/
 
-      - name: Build Single Android APK
+      - name: Build Signed Release Android APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ env.ANDROID_KEYSTORE_PATH }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x android/gradlew
-          ./android/gradlew -p android assembleDebug --no-daemon --stacktrace
+          ./android/gradlew -p android assembleRelease --no-daemon --stacktrace
 
-
-      - name: Package & Verify Single Flick-chat.apk
+      - name: Package & Independently Verify Signed Flick-chat.apk
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release-apk
-          APK_COUNT=$(find android/app/build/outputs/apk -type f -name "*.apk" | wc -l)
+          APK_COUNT=$(find android/app/build/outputs/apk/release -type f -name "*.apk" | wc -l)
           if [ "$APK_COUNT" -ne 1 ]; then
-            echo "ERROR: Expected exactly 1 APK, found $APK_COUNT"
+            echo "ERROR: Expected exactly 1 release APK, found $APK_COUNT"
             find android/app/build/outputs/apk -type f -name "*.apk" || true
             exit 1
           fi
-          APK_SRC=$(find android/app/build/outputs/apk -type f -name "*.apk")
+          APK_SRC=$(find android/app/build/outputs/apk/release -type f -name "*.apk")
           cp "$APK_SRC" release-apk/Flick-chat.apk
           rm -rf android/app/build/outputs/apk/
           test -f release-apk/Flick-chat.apk
           test -s release-apk/Flick-chat.apk
           unzip -tq release-apk/Flick-chat.apk
+
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/37.0.0"
+          echo "=== apksigner signature verification ==="
+          CERT_OUT=$("$BUILD_TOOLS/apksigner" verify --verbose --print-certs release-apk/Flick-chat.apk)
+          echo "$CERT_OUT"
+          if echo "$CERT_OUT" | grep -qi "CN=Android Debug"; then
+            echo "::error::APK is signed with the Android Debug certificate instead of your release keystore!"
+            exit 1
+          fi
+
+          if [ -x "$BUILD_TOOLS/aapt2" ]; then
+            echo "=== aapt2 manifest & permission audit ==="
+            BADGING=$("$BUILD_TOOLS/aapt2" dump badging release-apk/Flick-chat.apk)
+            echo "$BADGING" | grep -E "^(package:|application-label:|application-debuggable|uses-permission:|uses-feature:)" || true
+            if echo "$BADGING" | grep -q "application-debuggable"; then
+              echo "::error::Release APK must not be debuggable!"
+              exit 1
+            fi
+          fi
+
           REMAINING_APKS=$(find . -type f -name "*.apk" -not -path "./node_modules/*" | wc -l)
           if [ "$REMAINING_APKS" -ne 1 ]; then
             echo "ERROR: Expected only release-apk/Flick-chat.apk, found $REMAINING_APKS APKs"
-            find . -type f -name "*.apk" -not -path "./node_modules/*" || true
             exit 1
           fi
           ls -lh release-apk/Flick-chat.apk
+
+      - name: Cleanup Temporary Release Keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/flick-release.jks"
 
       - name: Upload Single Flick-chat.apk Artifact
         uses: actions/upload-artifact@v4
@@ -236,7 +268,7 @@ jobs:
           files: release-apk/Flick-chat.apk
           name: FLICK CHAT ${{ github.ref_name }}
           body: |
-            Automated build for FLICK CHAT.
+            Automated signed release build for FLICK CHAT.
             - Single installable APK: Flick-chat.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

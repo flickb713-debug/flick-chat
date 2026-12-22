@@ -1592,7 +1592,7 @@ describe('Unique Username System & Create Account Rebuild', () => {
     }
   });
 
-  it('orders the 6-step Create Account flow (Gmail -> Name -> DOB -> Username -> Password -> Avatar) and renders green success screen cleanly', () => {
+  it('orders the 7-step Create Account flow (Gmail -> Name -> DOB -> Username -> Password -> Avatar -> Country) and renders green success screen cleanly', () => {
     const authGateSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/AuthGate.tsx'), 'utf8');
     const emailIdx = authGateSrc.indexOf('id="signup-email"');
     const nameIdx = authGateSrc.indexOf('id="signup-name"');
@@ -1601,7 +1601,8 @@ describe('Unique Username System & Create Account Rebuild', () => {
     const pwIdx = authGateSrc.indexOf('id="signup-pw"');
     const cpwIdx = authGateSrc.indexOf('id="signup-cpw"');
     const avatarIdx = authGateSrc.indexOf('id="signup-avatar"');
-    const submitIdx = authGateSrc.indexOf('<span>Create Account</span>');
+    const countryIdx = authGateSrc.indexOf('aria-label="Select Your Country"');
+    const submitIdx = authGateSrc.indexOf('<span>Continue</span>', countryIdx);
 
     expect(emailIdx).toBeGreaterThan(-1);
     expect(nameIdx).toBeGreaterThan(emailIdx);
@@ -1610,7 +1611,8 @@ describe('Unique Username System & Create Account Rebuild', () => {
     expect(pwIdx).toBeGreaterThan(usernameIdx);
     expect(cpwIdx).toBeGreaterThan(pwIdx);
     expect(avatarIdx).toBeGreaterThan(cpwIdx);
-    expect(submitIdx).toBeGreaterThan(avatarIdx);
+    expect(countryIdx).toBeGreaterThan(avatarIdx);
+    expect(submitIdx).toBeGreaterThan(countryIdx);
     expect(authGateSrc).not.toContain('FLICK-ID');
     expect(authGateSrc).not.toContain('FLICK ID');
 
@@ -3431,8 +3433,12 @@ describe('Add Friend Real Discovery, Friend Requests, Notifications & RLS (Zero 
 
     const chatSource = fs.readFileSync(path.join(process.cwd(), 'src/components/ChatThread.tsx'), 'utf8');
     expect(chatSource).toContain('aria-label="Attachment menu"');
-    expect(chatSource).toContain('<span>Image</span>');
-    expect(chatSource).toContain('<span>Video</span>');
+    expect(chatSource).toContain("label: 'Photos'");
+    expect(chatSource).toContain("label: 'Videos'");
+    expect(chatSource).toContain("label: 'Files'");
+    expect(chatSource).toContain("label: 'Documents'");
+    expect(chatSource).toContain("label: 'GIFs'");
+    expect(chatSource).toContain("label: 'Stickers'");
     expect(chatSource).toContain('aria-label="Call options menu"');
     expect(chatSource).toContain('Voice Call');
     expect(chatSource).toContain('Video Call');
@@ -6190,6 +6196,44 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
     expect(migSql).toContain('m.sender_id <> public.get_my_profile_id()');
     expect(migSql).toContain('supabase_realtime');
     expect(migSql).toContain('message_reads');
+
+    // DM last_read_at fallback: strictly newer marks Seen; equal/older stays unseen; groups ignore it
+    const olderMsg: Message = {
+      ...makeMsg('m-older', alice, 'Earlier Hy', []),
+      created_at: '2026-12-20T04:06:00.000Z',
+    };
+    const newerMsg: Message = {
+      ...makeMsg('m-newer', alice, 'Later voice note', []),
+      created_at: '2026-12-20T15:05:00.000Z',
+    };
+    const dmWithPeerLastRead: Conversation = {
+      ...dmConv,
+      members: [
+        dmConv.members![0]!,
+        { ...dmConv.members![1]!, last_read_at: '2026-12-20T04:36:00.000Z' },
+      ],
+    };
+    expect(computeMessageSeenState(olderMsg, alice.id, dmWithPeerLastRead)).toMatchObject({
+      seen: true,
+      seenAt: '2026-12-20T04:36:00.000Z',
+    });
+    expect(computeMessageSeenState(newerMsg, alice.id, dmWithPeerLastRead).seen).toBe(false);
+    expect(
+      computeMessageSeenState(
+        { ...olderMsg, created_at: '2026-12-20T04:36:00.000Z' },
+        alice.id,
+        dmWithPeerLastRead
+      ).seen
+    ).toBe(false);
+
+    // Group chat must NOT use last_read_at fallback
+    const groupWithLastRead: Conversation = {
+      ...groupConv,
+      members: groupConv.members!.map((m) =>
+        m.user_id === alice.id ? m : { ...m, last_read_at: '2026-12-20T20:00:00.000Z' }
+      ),
+    };
+    expect(computeMessageSeenState(olderMsg, alice.id, groupWithLastRead).seen).toBe(false);
   });
 
   it('fixes forward, read receipts, reactions backend routes and ForwardMessageModal UI', async () => {

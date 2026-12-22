@@ -2,9 +2,11 @@ import { FirebaseError } from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
   deleteUser,
+  fetchSignInMethodsForEmail,
   getAdditionalUserInfo,
   getRedirectResult,
   GoogleAuthProvider,
+  linkWithCredential,
   sendPasswordResetEmail,
   signInWithCredential,
   signInWithEmailAndPassword,
@@ -13,6 +15,7 @@ import {
   signOut,
   updatePassword as firebaseUpdatePassword,
   updateProfile as firebaseUpdateProfile,
+  type AuthCredential,
   type User as FirebaseUser,
 } from 'firebase/auth';
 import {
@@ -58,11 +61,16 @@ import type {
   AppNotification,
   AvatarDecoration,
   CommunityAnnouncement,
+  CommunityBoost,
+  CommunityEvent,
+  CommunityExpression,
+  CommunityTemplateType,
   Conversation,
   ConversationMember,
   Friendship,
   GamingEvent,
   GenderOption,
+  GroupCategory,
   GroupChannel,
   GroupChannelType,
   GroupInvite,
@@ -80,6 +88,13 @@ import type {
   UserStatus,
   VoiceParticipant,
 } from '../types/flick';
+import type {
+  ChannelPermissionKey,
+  ChannelPermissionOverrideRecord,
+  ChannelPermissionOverridesMap,
+  EvaluatedChannelPermissions,
+  PermissionOverrideState,
+} from '../lib/channelPermissions';
 
 function assertConfiguredSupabaseClient(
   client: NonNullable<typeof supabase> | null | undefined
@@ -108,17 +123,79 @@ function requireFirebaseAuth() {
   return firebaseAuth;
 }
 
+export type AuthConflictKind =
+  | 'google_account_exists'
+  | 'email_account_exists'
+  | 'link_google_to_password';
+
+export class AuthAccountConflictError extends Error {
+  kind: AuthConflictKind;
+  email: string;
+  existingMethods: string[];
+  /** Held strictly in JS memory for immediate secure linking; never persisted to storage. */
+  pendingCredential: AuthCredential | null;
+
+  constructor(params: {
+    kind: AuthConflictKind;
+    email: string;
+    message: string;
+    existingMethods?: string[];
+    pendingCredential?: AuthCredential | null;
+  }) {
+    super(params.message);
+    this.name = 'AuthAccountConflictError';
+    this.kind = params.kind;
+    this.email = params.email;
+    this.existingMethods = params.existingMethods ?? [];
+    this.pendingCredential = params.pendingCredential ?? null;
+  }
+}
+
+export async function resolveSignInMethods(email: string): Promise<string[]> {
+  if (!firebaseAuth) return [];
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!isValidEmail(normalizedEmail)) return [];
+  try {
+    const methods = await fetchSignInMethodsForEmail(firebaseAuth, normalizedEmail);
+    return Array.isArray(methods) ? methods : [];
+  } catch {
+    // Email Enumeration Protection or restricted lookup may return empty/error; fall back safely
+    return [];
+  }
+}
+
+function extractConflictEmail(err: unknown, fallbackEmail?: string | null): string {
+  if (err && typeof err === 'object' && 'customData' in err) {
+    const customData = (err as { customData?: { email?: unknown } }).customData;
+    if (typeof customData?.email === 'string' && customData.email.trim()) {
+      return customData.email.trim().toLowerCase();
+    }
+  }
+  return (fallbackEmail ?? '').trim().toLowerCase();
+}
+
 export function formatFirebaseAuthError(err: unknown): string {
+  if (err instanceof AuthAccountConflictError) {
+    return err.message;
+  }
   if (err instanceof FirebaseError) {
     switch (err.code) {
-      case 'auth/invalid-credential':
       case 'auth/wrong-password':
+        return 'Incorrect password. Please try again or tap "Forgot password?" to reset it.';
       case 'auth/user-not-found':
-        return 'Invalid email or password. If this account was created with Google, tap "Continue with Google" instead.';
+        return 'No account was found for this email. Tap "Create Account" to sign up.';
+      case 'auth/invalid-credential':
+        return 'Incorrect email or password. If this account was created with Google, tap "Continue with Google" instead.';
+      case 'auth/account-exists-with-different-credential':
+        return 'An account with this email already exists using a different sign-in method. Sign in with your existing password to link Google.';
+      case 'auth/credential-already-in-use':
+        return 'This Google account is already linked to another FLICK CHAT account.';
+      case 'auth/provider-already-linked':
+        return 'This Google account is already linked to your profile.';
       case 'auth/user-disabled':
         return 'This account has been disabled. Contact support for help.';
       case 'auth/email-already-in-use':
-        return 'An account with this email already exists.';
+        return 'An account with this email already exists. Log in, continue with Google, or reset your password.';
       case 'auth/invalid-email':
         return 'Please enter a valid email address.';
       case 'auth/weak-password':
@@ -286,6 +363,8 @@ export async function syncFirebaseSessionWithBackend(
     username?: string;
     gender?: GenderOption;
     dateOfBirth?: string;
+    country?: string;
+    countryCode?: string;
     avatarUrl?: string;
   }
 ): Promise<{
@@ -317,6 +396,8 @@ export async function syncFirebaseSessionWithBackend(
         username: options?.username,
         gender: options?.gender,
         dateOfBirth: options?.dateOfBirth,
+        country: options?.country,
+        countryCode: options?.countryCode,
         avatarUrl: options?.avatarUrl,
       }),
     },
@@ -391,6 +472,8 @@ export async function signUpWithEmail(params: {
   displayName: string;
   username: string;
   dateOfBirth?: string;
+  country?: string;
+  countryCode?: string;
   avatarFile?: File | null;
   gender?: GenderOption;
 }): Promise<{ profile: Profile; firebaseUser: FirebaseUser }> {
@@ -424,6 +507,29 @@ export async function signUpWithEmail(params: {
     }
   }
 
+  const normalizedEmail = params.email.trim().toLowerCase();
+
+  // Check if an account already exists with this email before creating Firebase user
+  const existingMethods = await resolveSignInMethods(normalizedEmail);
+  if (existingMethods.length > 0) {
+    if (existingMethods.includes('google.com') && !existingMethods.includes('password')) {
+      throw new AuthAccountConflictError({
+        kind: 'google_account_exists',
+        email: normalizedEmail,
+        existingMethods,
+        message:
+          'An account with this email already exists via Google. Tap "Continue with Google" to sign in.',
+      });
+    }
+    throw new AuthAccountConflictError({
+      kind: 'email_account_exists',
+      email: normalizedEmail,
+      existingMethods,
+      message:
+        'An account with this email already exists. Log in with your password or reset it.',
+    });
+  }
+
   // Verify username availability against the actual database before creating Firebase Auth user
   const availability = await checkUsernameAvailability(params.username);
   if (!availability.valid) {
@@ -436,7 +542,7 @@ export async function signUpWithEmail(params: {
   try {
     const credential = await createUserWithEmailAndPassword(
       auth,
-      params.email.trim(),
+      normalizedEmail,
       params.password
     );
     let profileCreated = false;
@@ -446,6 +552,8 @@ export async function signUpWithEmail(params: {
         displayName,
         username: availability.normalized,
         dateOfBirth: params.dateOfBirth?.trim() || undefined,
+        country: params.country?.trim() || undefined,
+        countryCode: params.countryCode?.trim().toUpperCase() || undefined,
         gender: params.gender ?? 'prefer_not_to_say',
       });
       profileCreated = true;
@@ -477,6 +585,26 @@ export async function signUpWithEmail(params: {
       throw syncErr;
     }
   } catch (err) {
+    if (err instanceof AuthAccountConflictError) throw err;
+    if (err instanceof FirebaseError && err.code === 'auth/email-already-in-use') {
+      const methods = await resolveSignInMethods(normalizedEmail);
+      if (methods.includes('google.com') && !methods.includes('password')) {
+        throw new AuthAccountConflictError({
+          kind: 'google_account_exists',
+          email: normalizedEmail,
+          existingMethods: methods,
+          message:
+            'An account with this email already exists via Google. Tap "Continue with Google" to sign in.',
+        });
+      }
+      throw new AuthAccountConflictError({
+        kind: 'email_account_exists',
+        email: normalizedEmail,
+        existingMethods: methods,
+        message:
+          'An account with this email already exists. Log in, continue with Google, or reset your password.',
+      });
+    }
     throw new Error(formatNetworkFetchError(formatFirebaseAuthError(err), 'FLICK CHAT backend'));
   }
 }
@@ -493,11 +621,64 @@ export async function signInWithEmail(
     throw new Error('Please enter your account password.');
   }
 
+  const normalizedEmail = email.trim().toLowerCase();
   try {
-    const normalizedEmail = email.trim().toLowerCase();
     const credential = await signInWithEmailAndPassword(auth, normalizedEmail, password);
     const synced = await syncFirebaseSessionWithBackend(credential.user);
     return { profile: synced.profile, firebaseUser: credential.user };
+  } catch (err) {
+    if (err instanceof AuthAccountConflictError) throw err;
+    if (
+      err instanceof FirebaseError &&
+      (err.code === 'auth/invalid-credential' ||
+        err.code === 'auth/wrong-password' ||
+        err.code === 'auth/user-not-found')
+    ) {
+      const methods = await resolveSignInMethods(normalizedEmail);
+      if (methods.includes('google.com') && !methods.includes('password')) {
+        throw new AuthAccountConflictError({
+          kind: 'google_account_exists',
+          email: normalizedEmail,
+          existingMethods: methods,
+          message:
+            'This email is registered with Google. Tap "Continue with Google" to sign in.',
+        });
+      }
+    }
+    throw new Error(formatNetworkFetchError(formatFirebaseAuthError(err), 'FLICK CHAT backend'));
+  }
+}
+
+export async function linkPendingGoogleCredentialWithPassword(
+  email: string,
+  password: string,
+  pendingCredential: AuthCredential
+): Promise<{ profile: Profile; firebaseUser: FirebaseUser }> {
+  const auth = requireFirebaseAuth();
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!isValidEmail(normalizedEmail)) {
+    throw new Error('Please enter a valid email address.');
+  }
+  if (!password) {
+    throw new Error('Please enter your existing account password to link Google.');
+  }
+  if (!pendingCredential) {
+    throw new Error('The Google sign-in session expired. Tap "Continue with Google" again.');
+  }
+
+  try {
+    const emailCred = await signInWithEmailAndPassword(auth, normalizedEmail, password);
+    try {
+      await linkWithCredential(emailCred.user, pendingCredential);
+    } catch (linkErr) {
+      if (linkErr instanceof FirebaseError && linkErr.code === 'auth/provider-already-linked') {
+        // Already linked to this exact account; continue to sync session normally
+      } else {
+        throw linkErr;
+      }
+    }
+    const synced = await syncFirebaseSessionWithBackend(emailCred.user);
+    return { profile: synced.profile, firebaseUser: emailCred.user };
   } catch (err) {
     throw new Error(formatNetworkFetchError(formatFirebaseAuthError(err), 'FLICK CHAT backend'));
   }
@@ -511,7 +692,7 @@ export async function sendPasswordReset(email: string): Promise<void> {
   try {
     const baseUrl = isNativeApp() ? getApiBaseUrl() : '';
     const resetContinueUrl = baseUrl ? `${baseUrl}/home` : `${window.location.origin}/home`;
-    await sendPasswordResetEmail(auth, email.trim(), {
+    await sendPasswordResetEmail(auth, email.trim().toLowerCase(), {
       url: resetContinueUrl,
     });
   } catch (err) {
@@ -527,6 +708,8 @@ export async function signInWithGoogle(): Promise<{
   const auth = requireFirebaseAuth();
 
   if (isNativeAndroid()) {
+    let pendingNativeCredential: AuthCredential | null = null;
+    let nativeEmail = '';
     try {
       await initializeSupabaseFromRuntime();
       const webClientId =
@@ -535,8 +718,13 @@ export async function signInWithGoogle(): Promise<{
         '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com';
 
       const nativeCred = await nativeGoogleSignIn(webClientId);
-      const credential = GoogleAuthProvider.credential(nativeCred.idToken);
-      const result = await signInWithCredential(auth, credential);
+      const idToken = (nativeCred.idToken ?? '').trim();
+      if (!idToken) {
+        throw new Error('Google Sign-In did not return a valid ID token. Please try again.');
+      }
+      nativeEmail = (nativeCred.email ?? '').trim().toLowerCase();
+      pendingNativeCredential = GoogleAuthProvider.credential(idToken);
+      const result = await signInWithCredential(auth, pendingNativeCredential);
       const info = getAdditionalUserInfo(result);
       const synced = await syncFirebaseSessionWithBackend(result.user, {
         displayName: nativeCred.displayName || result.user.displayName || undefined,
@@ -548,6 +736,25 @@ export async function signInWithGoogle(): Promise<{
         redirecting: false,
       };
     } catch (err) {
+      if (err instanceof AuthAccountConflictError) throw err;
+
+      if (
+        err instanceof FirebaseError &&
+        err.code === 'auth/account-exists-with-different-credential'
+      ) {
+        const conflictEmail = extractConflictEmail(err, nativeEmail);
+        const existingMethods = conflictEmail ? await resolveSignInMethods(conflictEmail) : [];
+        throw new AuthAccountConflictError({
+          kind: 'link_google_to_password',
+          email: conflictEmail,
+          existingMethods,
+          pendingCredential: pendingNativeCredential,
+          message: conflictEmail
+            ? `An account for ${conflictEmail} already exists with a password. Enter your password to sign in and link Google securely.`
+            : 'An account with this email already exists with a password. Enter your password to sign in and link Google securely.',
+        });
+      }
+
       const errObj = err as { code?: unknown; message?: unknown };
       const code = typeof errObj?.code === 'string' ? errObj.code : '';
       const msg = err instanceof Error ? err.message : String(errObj?.message ?? '');
@@ -574,7 +781,6 @@ export async function signInWithGoogle(): Promise<{
     }
   }
 
-
   try {
     const result = await signInWithPopup(auth, googleAuthProvider);
     const info = getAdditionalUserInfo(result);
@@ -585,10 +791,25 @@ export async function signInWithGoogle(): Promise<{
       redirecting: false,
     };
   } catch (err) {
+    if (err instanceof AuthAccountConflictError) throw err;
     if (err instanceof FirebaseError) {
       if (err.code === 'auth/popup-blocked') {
         await signInWithRedirect(auth, googleAuthProvider);
         return { profile: null, isNewUser: false, redirecting: true };
+      }
+      if (err.code === 'auth/account-exists-with-different-credential') {
+        const pendingCredential = GoogleAuthProvider.credentialFromError(err);
+        const conflictEmail = extractConflictEmail(err);
+        const existingMethods = conflictEmail ? await resolveSignInMethods(conflictEmail) : [];
+        throw new AuthAccountConflictError({
+          kind: 'link_google_to_password',
+          email: conflictEmail,
+          existingMethods,
+          pendingCredential,
+          message: conflictEmail
+            ? `An account for ${conflictEmail} already exists with a password. Enter your password to sign in and link Google securely.`
+            : 'An account with this email already exists with a password. Enter your password to sign in and link Google securely.',
+        });
       }
     }
     throw new Error(formatNetworkFetchError(formatFirebaseAuthError(err), 'FLICK CHAT backend'));
@@ -596,8 +817,10 @@ export async function signInWithGoogle(): Promise<{
 }
 
 export async function consumeGoogleRedirectResult(): Promise<{
-  user: FirebaseUser;
+  user: FirebaseUser | null;
   isNewUser: boolean;
+  conflict?: AuthAccountConflictError;
+  errorMessage?: string;
 } | null> {
   if (!firebaseAuth) return null;
   try {
@@ -608,8 +831,33 @@ export async function consumeGoogleRedirectResult(): Promise<{
       user: result.user,
       isNewUser: Boolean(info?.isNewUser),
     };
-  } catch {
-    return null;
+  } catch (err) {
+    if (
+      err instanceof FirebaseError &&
+      err.code === 'auth/account-exists-with-different-credential'
+    ) {
+      const pendingCredential = GoogleAuthProvider.credentialFromError(err);
+      const conflictEmail = extractConflictEmail(err);
+      const existingMethods = conflictEmail ? await resolveSignInMethods(conflictEmail) : [];
+      return {
+        user: null,
+        isNewUser: false,
+        conflict: new AuthAccountConflictError({
+          kind: 'link_google_to_password',
+          email: conflictEmail,
+          existingMethods,
+          pendingCredential,
+          message: conflictEmail
+            ? `An account for ${conflictEmail} already exists with a password. Enter your password to sign in and link Google securely.`
+            : 'An account with this email already exists with a password. Enter your password to sign in and link Google securely.',
+        }),
+      };
+    }
+    return {
+      user: null,
+      isNewUser: false,
+      errorMessage: formatFirebaseAuthError(err),
+    };
   }
 }
 
@@ -1703,16 +1951,22 @@ async function fetchGroupApi<T>(path: string, init: RequestInit = {}): Promise<T
   return data;
 }
 
-export async function createGroupChat(params: {
+export async function createGroupChatWithMeta(params: {
   name: string;
   description: string;
   isPublic: boolean;
   iconUrl?: string | null;
   bannerUrl?: string | null;
+  iconEmoji?: string | null;
   category?: string;
+  communityType?: CommunityTemplateType;
+  memberVisibility?: 'all' | 'admins' | 'hidden';
+  defaultNotifications?: 'all' | 'mentions' | 'none';
+  serverTag?: string | null;
+  serverTemplate?: string | null;
   requireApproval?: boolean;
   accentColor?: string;
-}): Promise<string> {
+}): Promise<{ conversationId: string; inviteCode?: string | null; inviteLink?: string | null }> {
   const cleanName = params.name.trim();
   if (cleanName.length < 2 || cleanName.length > 48) {
     throw new Error('Group name must be between 2 and 48 characters.');
@@ -1722,7 +1976,11 @@ export async function createGroupChat(params: {
 
   if (firebaseAuth?.currentUser) {
     try {
-      const res = await fetchGroupApi<{ conversationId: string }>('/', {
+      const res = await fetchGroupApi<{
+        conversationId: string;
+        inviteCode?: string | null;
+        inviteLink?: string | null;
+      }>('/', {
         method: 'POST',
         body: JSON.stringify({
           name: cleanName,
@@ -1730,12 +1988,26 @@ export async function createGroupChat(params: {
           isPublic: params.isPublic,
           iconUrl: params.iconUrl ?? null,
           bannerUrl: params.bannerUrl ?? null,
-          category: params.category ?? 'Gaming',
+          iconEmoji: params.iconEmoji ?? null,
+          category: params.category ?? 'Community',
+          communityType: params.communityType ?? (params.isPublic ? 'public' : 'private'),
+          memberVisibility: params.memberVisibility ?? 'all',
+          defaultNotifications: params.defaultNotifications ?? 'all',
+          serverTag: params.serverTag ?? null,
+          serverTemplate: params.serverTemplate ?? params.communityType ?? 'custom',
           requireApproval: Boolean(params.requireApproval),
-          accentColor: params.accentColor ?? '#DC2626',
+          accentColor: params.accentColor ?? '#FFFFFF',
         }),
       });
-      if (res.conversationId) return res.conversationId;
+      if (res.conversationId) {
+        return {
+          conversationId: res.conversationId,
+          inviteCode: res.inviteCode ?? null,
+          inviteLink:
+            res.inviteLink ??
+            (res.inviteCode ? `https://flick-chat.app/invite/${res.inviteCode}` : null),
+        };
+      }
     } catch (err) {
       const status = (err as { status?: number })?.status;
       if (status && status < 500) {
@@ -1773,7 +2045,27 @@ export async function createGroupChat(params: {
   if (!data || typeof data !== 'string') {
     throw new Error('Group creation succeeded without returning a conversation ID.');
   }
-  return data;
+  return { conversationId: data, inviteCode: null, inviteLink: null };
+}
+
+export async function createGroupChat(params: {
+  name: string;
+  description: string;
+  isPublic: boolean;
+  iconUrl?: string | null;
+  bannerUrl?: string | null;
+  iconEmoji?: string | null;
+  category?: string;
+  communityType?: CommunityTemplateType;
+  memberVisibility?: 'all' | 'admins' | 'hidden';
+  defaultNotifications?: 'all' | 'mentions' | 'none';
+  serverTag?: string | null;
+  serverTemplate?: string | null;
+  requireApproval?: boolean;
+  accentColor?: string;
+}): Promise<string> {
+  const res = await createGroupChatWithMeta(params);
+  return res.conversationId;
 }
 
 export async function joinGroupCommunity(
@@ -1873,6 +2165,7 @@ export async function fetchConversations(userId: string): Promise<{
     { data: convs, error: convErr },
     { data: allMembers, error: allMemErr },
     channelsRes,
+    categoriesRes,
   ] = await Promise.all([
     client
       .from('conversations')
@@ -1885,6 +2178,11 @@ export async function fetchConversations(userId: string): Promise<{
       .select('*')
       .in('conversation_id', myConvIds)
       .order('position', { ascending: true }),
+    client
+      .from('group_categories')
+      .select('*')
+      .in('conversation_id', myConvIds)
+      .order('position', { ascending: true }),
   ]);
 
   if (convErr) throw convErr;
@@ -1894,6 +2192,15 @@ export async function fetchConversations(userId: string): Promise<{
     channelsRes.error && isMissingSchemaObjectError(channelsRes.error)
       ? []
       : ((channelsRes.data ?? []) as GroupChannel[]);
+  const allCategories =
+    categoriesRes.error && isMissingSchemaObjectError(categoriesRes.error)
+      ? []
+      : ((categoriesRes.data ?? []) as Array<GroupCategory & { is_collapsed_default?: boolean }>).map(
+          (cat) => ({
+            ...cat,
+            is_collapsed: Boolean(cat.is_collapsed_default ?? cat.is_collapsed),
+          })
+        );
 
   const membersList = (allMembers ?? []) as ConversationMember[];
   const userIds = Array.from(new Set(membersList.map((m) => m.user_id)));
@@ -1936,11 +2243,13 @@ export async function fetchConversations(userId: string): Promise<{
       if (myRole === 'owner' || myRole === 'admin') return true;
       return Array.isArray(ch.allowed_roles) && ch.allowed_roles.includes(myRole);
     });
+    const categories = allCategories.filter((cat) => cat.conversation_id === conv.id);
     const peer =
       conv.type === 'dm' ? members.find((m) => m.user_id !== userId)?.profile : undefined;
     return {
       ...conv,
       members,
+      categories,
       channels,
       peer,
       last_message: lastMsgMap.get(conv.id) ?? null,
@@ -1999,7 +2308,12 @@ export async function fetchMessages(
   let reactionsList = (reactionsRes.data ?? []) as MessageReaction[];
   let readsList = (readsRes.data ?? []) as { message_id: string; user_id: string; read_at: string }[];
 
-  if (reactionsRes.error || readsRes.error) {
+  const shouldFetchMetaFallback =
+    Boolean(reactionsRes.error) ||
+    Boolean(readsRes.error) ||
+    (!beforeIso && readsList.length === 0 && new Set(list.map((m) => m.sender_id)).size > 1);
+
+  if (shouldFetchMetaFallback) {
     try {
       const meta = await fetchGroupApi<{
         reactions: MessageReaction[];
@@ -2010,7 +2324,7 @@ export async function fetchMessages(
         )}`
       );
       if (reactionsRes.error) reactionsList = meta.reactions ?? [];
-      if (readsRes.error) readsList = meta.reads ?? [];
+      if (readsRes.error || readsList.length === 0) readsList = meta.reads ?? readsList;
     } catch (metaErr) {
       if (import.meta.env.DEV) {
         console.warn('[flickApi] Failed to fetch message-meta fallback:', metaErr);
@@ -2054,16 +2368,26 @@ export async function sendMessage(params: {
   channelId?: string | null;
   senderId: string;
   content: string;
-  messageType?: 'text' | 'announcement';
+  messageType?: 'text' | 'announcement' | 'gif' | 'sticker';
+  mediaUrl?: string | null;
+  mediaTitle?: string | null;
   replyToId?: string | null;
   attachmentFile?: File | null;
+  maxUploadBytes?: number;
+  uploadTierLabel?: string;
+  onUploadProgress?: (percent: number) => void;
   voiceBlob?: { file: File; durationSeconds: number; waveformPeaks?: number[] } | null;
 }): Promise<Message> {
   const client = requireSupabaseClient();
   let messageType: Message['message_type'] = params.messageType ?? 'text';
-  let attachmentUrl: string | null = null;
-  let attachmentName: string | null = null;
-  let attachmentMime: string | null = null;
+  let attachmentUrl: string | null = params.mediaUrl ?? null;
+  let attachmentName: string | null = params.mediaTitle ?? null;
+  let attachmentMime: string | null =
+    params.messageType === 'gif'
+      ? 'image/gif'
+      : params.messageType === 'sticker'
+      ? 'image/webp'
+      : null;
   let attachmentSize: number | null = null;
   let durationSeconds: number | null = null;
   let waveformPeaks: number[] | null = null;
@@ -2098,11 +2422,28 @@ export async function sendMessage(params: {
         .map((n) => Math.max(0.08, Math.min(1, Number(Number(n).toFixed(3)) || 0.15)));
     }
   } else if (params.attachmentFile) {
-    const check = validateAttachmentFile(params.attachmentFile, 'chat');
+    const check = validateAttachmentFile(params.attachmentFile, 'chat', {
+      maxBytes: params.maxUploadBytes,
+      tierLabel: params.uploadTierLabel,
+    });
     if (!check.ok) throw new Error(check.error);
 
+    // Server-side authoritative upload-limit validation
+    if (firebaseAuth?.currentUser) {
+      const serverCheck = await validateMediaUpload({
+        fileName: params.attachmentFile.name,
+        mimeType: params.attachmentFile.type || 'application/octet-stream',
+        fileSize: params.attachmentFile.size,
+      });
+      if (!serverCheck.allowed) {
+        throw new Error(serverCheck.error || 'File exceeds your plan upload limit.');
+      }
+    }
+
+    params.onUploadProgress?.(12);
     const ext = params.attachmentFile.name.split('.').pop() || 'bin';
     const path = `${params.conversationId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    params.onUploadProgress?.(40);
     const { error: uploadErr } = await client.storage
       .from('chat-media')
       .upload(path, params.attachmentFile, {
@@ -2111,12 +2452,22 @@ export async function sendMessage(params: {
         contentType: params.attachmentFile.type || undefined,
       });
     if (uploadErr) throw uploadErr;
+    params.onUploadProgress?.(88);
 
     messageType = check.mediaType;
     attachmentUrl = `storage://chat-media/${path}`;
     attachmentName = params.attachmentFile.name;
     attachmentMime = params.attachmentFile.type || 'application/octet-stream';
     attachmentSize = params.attachmentFile.size;
+  }
+
+  if (params.messageType === 'gif' || params.messageType === 'sticker') {
+    if (!attachmentUrl?.trim()) {
+      throw new Error('Selected GIF or sticker URL is missing. Please try another item.');
+    }
+    if (!isSafeMediaUrl(attachmentUrl)) {
+      throw new Error('Selected GIF or sticker URL is invalid or unsafe.');
+    }
   }
 
   const insertPayload: Record<string, unknown> = {
@@ -2146,11 +2497,34 @@ export async function sendMessage(params: {
     data = retry.data;
     error = retry.error;
   }
+  // Backwards-compatibility fallback when Migration 026 has not yet added 'gif'/'sticker'
+  // to public.messages.messages_message_type_check (Postgres error 23514).
+  if (
+    error &&
+    (messageType === 'gif' || messageType === 'sticker') &&
+    (error.code === '23514' ||
+      String(error.message || '').toLowerCase().includes('message_type'))
+  ) {
+    const fallbackPayload: Record<string, unknown> = {
+      ...insertPayload,
+      message_type: 'image',
+      attachment_mime: attachmentMime || (messageType === 'gif' ? 'image/gif' : 'image/webp'),
+    };
+    const retry = await client.from('messages').insert(fallbackPayload).select('*').single();
+    data = retry.data;
+    error = retry.error;
+  }
   if (error) {
     if (uploadedVoicePath) {
       await client.storage.from('voice-messages').remove([uploadedVoicePath]).catch(() => {});
     }
-    throw error;
+    if (error instanceof Error) throw error;
+    const msg =
+      typeof (error as { message?: unknown }).message === 'string' &&
+      (error as { message: string }).message.trim()
+        ? (error as { message: string }).message.trim()
+        : 'Unable to send message.';
+    throw new Error(msg);
   }
 
   const created = data as Message;
@@ -2308,19 +2682,31 @@ export async function markMessagesRead(
       .from('message_reads')
       .upsert(rows, { onConflict: 'message_id,user_id', ignoreDuplicates: true });
     if (readsError) throw readsError;
+    if (memberError) {
+      // Ensure last_read_at is persisted server-side too when direct update was blocked
+      void fetchGroupApi<{ markedIds: string[]; readAt: string }>(
+        `/conversations/${encodeURIComponent(conversationId)}/reads`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ messageIds: uniqueIds }),
+        }
+      ).catch(() => {});
+    }
 
     return { markedIds: uniqueIds, readAt };
   } catch (err) {
-    if (isRlsOrPermissionError(err)) {
-      return fetchGroupApi<{ markedIds: string[]; readAt: string }>(
+    try {
+      return await fetchGroupApi<{ markedIds: string[]; readAt: string }>(
         `/conversations/${encodeURIComponent(conversationId)}/reads`,
         {
           method: 'POST',
           body: JSON.stringify({ messageIds: uniqueIds }),
         }
       );
+    } catch (fallbackErr) {
+      if (isRlsOrPermissionError(err)) throw fallbackErr;
+      throw err;
     }
-    throw err;
   }
 }
 
@@ -2714,6 +3100,32 @@ export async function patchGroupSettings(
       | 'slowmode_seconds'
       | 'is_verified'
       | 'is_featured'
+      | 'community_type'
+      | 'server_tag'
+      | 'member_visibility'
+      | 'server_template'
+      | 'theme_preset'
+      | 'welcome_message'
+      | 'member_rules'
+      | 'allow_direct_messages'
+      | 'allow_message_requests'
+      | 'filter_unknown_members'
+      | 'hide_muted_channels'
+      | 'automod_enabled'
+      | 'automod_blocked_words'
+      | 'automod_anti_spam'
+      | 'security_verification_level'
+      | 'security_join_protection'
+      | 'security_suspicious_alerts'
+      | 'community_enabled'
+      | 'inactive_channel_id'
+      | 'inactive_timeout_seconds'
+      | 'system_channel_id'
+      | 'system_welcome_messages'
+      | 'system_welcome_stickers'
+      | 'system_boost_messages'
+      | 'system_setup_tips'
+      | 'show_boost_progress_bar'
     >
   >
 ): Promise<Conversation> {
@@ -2749,7 +3161,15 @@ export async function leaveGroupCommunity(groupId: string): Promise<void> {
 
 export async function createCustomGroupRole(
   groupId: string,
-  payload: { name: string; color: string; permissions: Partial<GroupPermissions> }
+  payload: {
+    name: string;
+    color: string;
+    icon_emoji?: string | null;
+    display_separately?: boolean;
+    allow_mention?: boolean;
+    position?: number;
+    permissions: Partial<GroupPermissions>;
+  }
 ): Promise<GroupRoleDef> {
   const res = await fetchGroupApi<{ role: GroupRoleDef }>(
     `/${encodeURIComponent(groupId)}/roles`,
@@ -2764,7 +3184,15 @@ export async function createCustomGroupRole(
 export async function updateGroupRoleDef(
   groupId: string,
   roleId: string,
-  payload: { name?: string; color?: string; permissions?: Partial<GroupPermissions> }
+  payload: {
+    name?: string;
+    color?: string;
+    icon_emoji?: string | null;
+    display_separately?: boolean;
+    allow_mention?: boolean;
+    position?: number;
+    permissions?: Partial<GroupPermissions>;
+  }
 ): Promise<GroupRoleDef> {
   const res = await fetchGroupApi<{ role: GroupRoleDef }>(
     `/${encodeURIComponent(groupId)}/roles/${encodeURIComponent(roleId)}`,
@@ -2789,6 +3217,7 @@ export async function patchGroupMember(
     role?: GroupRole;
     custom_role_id?: string | null;
     notify_level?: 'all' | 'mentions' | 'mute';
+    hide_muted_channels?: boolean;
   }
 ): Promise<ConversationMember> {
   const res = await fetchGroupApi<{ member: ConversationMember }>(
@@ -2888,9 +3317,11 @@ export async function createGroupChannel(
     name: string;
     description?: string;
     channel_type: GroupChannelType;
+    category_id?: string | null;
     is_private?: boolean;
     is_readonly?: boolean;
     allowed_roles?: string[];
+    slowmode_seconds?: number;
   }
 ): Promise<GroupChannel> {
   const res = await fetchGroupApi<{ channel: GroupChannel }>(
@@ -2907,7 +3338,21 @@ export async function updateGroupChannel(
   groupId: string,
   channelId: string,
   payload: Partial<
-    Pick<GroupChannel, 'name' | 'description' | 'is_private' | 'is_readonly' | 'allowed_roles'>
+    Pick<
+      GroupChannel,
+      | 'name'
+      | 'description'
+      | 'channel_type'
+      | 'category_id'
+      | 'position'
+      | 'is_private'
+      | 'is_readonly'
+      | 'allowed_roles'
+      | 'slowmode_seconds'
+      | 'permissions'
+      | 'notify_default'
+      | 'sync_permissions'
+    >
   >
 ): Promise<GroupChannel> {
   const res = await fetchGroupApi<{ channel: GroupChannel }>(
@@ -2915,6 +3360,19 @@ export async function updateGroupChannel(
     {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }
+  );
+  return res.channel;
+}
+
+export async function duplicateGroupChannel(
+  groupId: string,
+  channelId: string
+): Promise<GroupChannel> {
+  const res = await fetchGroupApi<{ channel: GroupChannel }>(
+    `/${encodeURIComponent(groupId)}/channels/${encodeURIComponent(channelId)}/duplicate`,
+    {
+      method: 'POST',
     }
   );
   return res.channel;
@@ -2978,6 +3436,259 @@ export async function forwardMessageToTarget(
     }
   );
   return res.message;
+}
+
+// ── Community Categories ─────────────────────────────────────────
+export async function createGroupCategory(
+  groupId: string,
+  name: string,
+  options?: {
+    is_private?: boolean;
+    description?: string;
+    permissions?: ChannelPermissionOverridesMap;
+  }
+): Promise<GroupCategory> {
+  const res = await fetchGroupApi<{ category: GroupCategory }>(
+    `/${encodeURIComponent(groupId)}/categories`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ name, ...(options ?? {}) }),
+    }
+  );
+  return res.category;
+}
+
+export async function updateGroupCategory(
+  groupId: string,
+  categoryId: string,
+  payload: Partial<
+    Pick<
+      GroupCategory,
+      | 'name'
+      | 'position'
+      | 'is_collapsed'
+      | 'is_collapsed_default'
+      | 'is_private'
+      | 'description'
+      | 'permissions'
+    >
+  >
+): Promise<GroupCategory> {
+  const res = await fetchGroupApi<{ category: GroupCategory }>(
+    `/${encodeURIComponent(groupId)}/categories/${encodeURIComponent(categoryId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.category;
+}
+
+export async function syncCategoryPermissions(
+  groupId: string,
+  categoryId: string
+): Promise<{ ok: boolean; syncedChannels: number }> {
+  return fetchGroupApi<{ ok: boolean; syncedChannels: number }>(
+    `/${encodeURIComponent(groupId)}/categories/${encodeURIComponent(categoryId)}/sync-permissions`,
+    { method: 'POST' }
+  );
+}
+
+export async function deleteGroupCategory(groupId: string, categoryId: string): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/categories/${encodeURIComponent(categoryId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function reorderGroupCategories(groupId: string, categoryIds: string[]): Promise<void> {
+  await fetchGroupApi(`/${encodeURIComponent(groupId)}/categories/reorder`, {
+    method: 'POST',
+    body: JSON.stringify({ categoryIds }),
+  });
+}
+
+// ── Advanced Channel & Category Permission Overrides (Migration 028) ──
+export async function fetchPermissionOverrides(
+  groupId: string,
+  filter?: { targetType?: 'category' | 'channel'; targetId?: string }
+): Promise<{ overrides: ChannelPermissionOverrideRecord[]; migration028Applied: boolean }> {
+  const qs = new URLSearchParams();
+  if (filter?.targetType) qs.set('targetType', filter.targetType);
+  if (filter?.targetId) qs.set('targetId', filter.targetId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return fetchGroupApi<{ overrides: ChannelPermissionOverrideRecord[]; migration028Applied: boolean }>(
+    `/${encodeURIComponent(groupId)}/permission-overrides${suffix}`
+  );
+}
+
+export async function upsertPermissionOverride(
+  groupId: string,
+  payload: {
+    target_type: 'category' | 'channel';
+    target_id: string;
+    subject_type: 'role' | 'member';
+    subject_id: string;
+    overrides: Partial<Record<ChannelPermissionKey, PermissionOverrideState>>;
+  }
+): Promise<{ override: ChannelPermissionOverrideRecord | null; removed?: boolean }> {
+  return fetchGroupApi<{ override: ChannelPermissionOverrideRecord | null; removed?: boolean }>(
+    `/${encodeURIComponent(groupId)}/permission-overrides`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function deletePermissionOverride(
+  groupId: string,
+  overrideId: string
+): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/permission-overrides/${encodeURIComponent(overrideId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function evaluateChannelPermissions(
+  groupId: string,
+  payload: {
+    channelId?: string | null;
+    categoryId?: string | null;
+    userId?: string;
+  }
+): Promise<EvaluatedChannelPermissions> {
+  return fetchGroupApi<EvaluatedChannelPermissions>(
+    `/${encodeURIComponent(groupId)}/permissions/evaluate`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+// ── Community Events & RSVP ──────────────────────────────────────
+export async function fetchCommunityEvents(
+  groupId: string
+): Promise<{ events: CommunityEvent[]; migration027Applied: boolean }> {
+  return fetchGroupApi<{ events: CommunityEvent[]; migration027Applied: boolean }>(
+    `/${encodeURIComponent(groupId)}/events`
+  );
+}
+
+export async function createCommunityEvent(
+  groupId: string,
+  payload: {
+    title: string;
+    description?: string;
+    location?: string | null;
+    starts_at: string;
+    ends_at?: string | null;
+    cover_url?: string | null;
+  }
+): Promise<CommunityEvent> {
+  const res = await fetchGroupApi<{ event: CommunityEvent }>(
+    `/${encodeURIComponent(groupId)}/events`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.event;
+}
+
+export async function updateCommunityEvent(
+  groupId: string,
+  eventId: string,
+  payload: Partial<Pick<CommunityEvent, 'title' | 'description' | 'location' | 'starts_at' | 'status'>>
+): Promise<CommunityEvent> {
+  const res = await fetchGroupApi<{ event: CommunityEvent }>(
+    `/${encodeURIComponent(groupId)}/events/${encodeURIComponent(eventId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.event;
+}
+
+export async function deleteCommunityEvent(groupId: string, eventId: string): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/events/${encodeURIComponent(eventId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function rsvpCommunityEvent(
+  groupId: string,
+  eventId: string,
+  action: 'join' | 'leave'
+): Promise<{ attending: boolean; attendees_count: number }> {
+  return fetchGroupApi<{ attending: boolean; attendees_count: number }>(
+    `/${encodeURIComponent(groupId)}/events/${encodeURIComponent(eventId)}/rsvp`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }
+  );
+}
+
+// ── Community Server Boost ───────────────────────────────────────
+export async function boostCommunity(
+  groupId: string,
+  tier = 1
+): Promise<{ boost: CommunityBoost; boost_count: number; boost_level: number }> {
+  return fetchGroupApi<{ boost: CommunityBoost; boost_count: number; boost_level: number }>(
+    `/${encodeURIComponent(groupId)}/boost`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ tier }),
+    }
+  );
+}
+
+// ── Community Expressions (Emoji / Stickers / Icons) ─────────────
+export async function createCommunityExpression(
+  groupId: string,
+  payload: { kind: 'emoji' | 'sticker' | 'icon'; name: string; media_url: string }
+): Promise<CommunityExpression> {
+  const res = await fetchGroupApi<{ expression: CommunityExpression }>(
+    `/${encodeURIComponent(groupId)}/expressions`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.expression;
+}
+
+export async function deleteCommunityExpression(groupId: string, exprId: string): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/expressions/${encodeURIComponent(exprId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+// ── Community Slash Commands ─────────────────────────────────────
+export async function executeCommunityCommand(
+  groupId: string,
+  command: string,
+  channelId?: string | null
+): Promise<{
+  command: string;
+  ephemeral?: boolean;
+  message: string;
+  postedMessage?: Message;
+  clearedIds?: string[];
+  clearedCount?: number;
+  slowmodeSeconds?: number;
+  inviteCode?: string;
+}> {
+  return fetchGroupApi(`/${encodeURIComponent(groupId)}/commands`, {
+    method: 'POST',
+    body: JSON.stringify({ command, channelId: channelId ?? null }),
+  });
 }
 
 async function fetchShopApi<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -3078,4 +3789,321 @@ export async function equipProfileEffect(effectId: string | null): Promise<{
     body: JSON.stringify({ effectId }),
   });
 }
+
+export type GiftRecipientRow = Pick<
+  Profile,
+  'id' | 'display_name' | 'username' | 'avatar_url' | 'status' | 'equipped_decoration_id'
+>;
+
+export async function fetchGiftRecipientsPage(params?: {
+  query?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{
+  recipients: GiftRecipientRow[];
+  total: number;
+  hasMore: boolean;
+}> {
+  const qs = new URLSearchParams();
+  if (params?.query?.trim()) qs.set('q', params.query.trim());
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+  if (typeof params?.offset === 'number') qs.set('offset', String(params.offset));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await fetchShopApi<{
+    recipients?: GiftRecipientRow[];
+    total?: number;
+    hasMore?: boolean;
+  }>(`/recipients${suffix}`);
+  const list = Array.isArray(res.recipients) ? res.recipients : [];
+  return {
+    recipients: list,
+    total: typeof res.total === 'number' ? res.total : list.length,
+    hasMore: Boolean(res.hasMore),
+  };
+}
+
+export async function fetchGiftRecipients(query = ''): Promise<GiftRecipientRow[]> {
+  const page = await fetchGiftRecipientsPage({ query, limit: 30, offset: 0 });
+  return page.recipients;
+}
+
+export async function giftShopItem(params: {
+  itemType: 'decoration' | 'profile_effect';
+  itemId: string;
+  recipientUserId: string;
+  message?: string;
+  idempotencyKey?: string;
+}): Promise<{
+  ok: boolean;
+  coins: number;
+  gift: import('../types/flick').ShopGiftRecord;
+}> {
+  return fetchShopApi('/gift', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...params,
+      idempotencyKey:
+        params.idempotencyKey ||
+        `gift_${Date.now()}_${generateCollisionResistantSuffix()}`,
+    }),
+  });
+}
+
+export async function fetchShopGifts(): Promise<import('../types/flick').ShopGiftRecord[]> {
+  const res = await fetchShopApi<{ gifts: import('../types/flick').ShopGiftRecord[] }>('/gifts');
+  return res.gifts ?? [];
+}
+
+async function fetchAuthedJsonApi<T>(
+  basePath: '/api/shards' | '/api/media',
+  path: string,
+  init: RequestInit = {},
+  requireAuth = true
+): Promise<T> {
+  const send = async (forceRefresh: boolean) => {
+    const token = requireAuth ? await getFreshFirebaseIdToken(forceRefresh) : null;
+    if (requireAuth && !token) {
+      throw new Error('Authentication required. Please sign in again.');
+    }
+    const headers: Record<string, string> = {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...((init.headers as Record<string, string>) || {}),
+    };
+    if (init.body && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+    return apiFetchWithRetry(
+      `${basePath}${path}`,
+      { ...init, headers },
+      { retries: 1, timeoutMs: 15_000 }
+    );
+  };
+
+  let res = await send(false);
+  if (requireAuth && res.status === 401) {
+    res = await send(true);
+  }
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
+  if (!res.ok) {
+    const err = new Error(data.error || `Request failed (${res.status}).`) as Error & {
+      status?: number;
+      code?: string;
+    };
+    err.status = res.status;
+    err.code = data.code;
+    throw err;
+  }
+  return data;
+}
+
+export async function fetchShardsConfig(
+  country?: string
+): Promise<import('../types/flick').ShardsConfigPayload> {
+  const qs = country ? `?country=${encodeURIComponent(country)}` : '';
+  return fetchAuthedJsonApi('/api/shards', `/config${qs}`, {}, false);
+}
+
+export async function fetchShardsState(): Promise<import('../types/flick').ShardsStatePayload> {
+  return fetchAuthedJsonApi('/api/shards', '/me');
+}
+
+export async function startShardsCheckout(params: {
+  planId: string;
+  countryCode?: string | null;
+  recipientUserId?: string | null;
+  giftMessage?: string;
+  idempotencyKey?: string;
+}): Promise<{ checkoutUrl?: string; message?: string }> {
+  return fetchAuthedJsonApi('/api/shards', '/checkout', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...params,
+      idempotencyKey:
+        params.idempotencyKey ||
+        `sub_gift_${Date.now()}_${generateCollisionResistantSuffix()}`,
+    }),
+  });
+}
+
+export async function restoreShardsPurchase(): Promise<{
+  restored: boolean;
+  effectiveTier: import('../types/flick').ShardsTier;
+  uploadLimitBytes: number;
+  uploadLimitLabel: string;
+  message: string;
+}> {
+  return fetchAuthedJsonApi('/api/shards', '/restore', {
+    method: 'POST',
+  });
+}
+
+export async function validateMediaUpload(params: {
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+}): Promise<{
+  allowed: boolean;
+  tier?: import('../types/flick').ShardsTier;
+  limitBytes?: number;
+  limitLabel?: string;
+  error?: string;
+}> {
+  try {
+    return await fetchAuthedJsonApi('/api/media', '/validate-upload', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  } catch (err) {
+    const status = (err as { status?: number })?.status;
+    if (status === 413 || status === 415) {
+      return {
+        allowed: false,
+        error: err instanceof Error ? err.message : 'Upload rejected by server policy.',
+      };
+    }
+    throw err;
+  }
+}
+
+export interface GifSearchItem {
+  id: string;
+  slug?: string;
+  title: string;
+  url: string;
+  previewUrl: string;
+  category: string;
+  source: 'klipy' | 'custom';
+}
+
+export interface KlipyCategoryItem {
+  category: string;
+  query: string;
+  previewUrl: string | null;
+}
+
+export async function fetchGifs(params?: {
+  q?: string;
+  category?: string;
+  page?: number;
+  perPage?: number;
+  locale?: string;
+}): Promise<{
+  trending: GifSearchItem[];
+  custom: import('../types/flick').CustomMediaItem[];
+  categories?: string[];
+  klipyCategories?: KlipyCategoryItem[];
+  providerConfigured: boolean;
+  providerName: string | null;
+  providerError?: string | null;
+  customError?: string | null;
+  migration023Applied: boolean;
+}> {
+  const qs = new URLSearchParams();
+  if (params?.q?.trim()) qs.set('q', params.q.trim());
+  if (params?.category?.trim()) qs.set('category', params.category.trim());
+  if (params?.page) qs.set('page', String(params.page));
+  if (params?.perPage) qs.set('per_page', String(params.perPage));
+  if (params?.locale?.trim()) qs.set('locale', params.locale.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return fetchAuthedJsonApi('/api/media', `/gifs${suffix}`);
+}
+
+export async function fetchStickers(params?: {
+  q?: string;
+  category?: string;
+  pack?: string;
+  page?: number;
+  perPage?: number;
+  locale?: string;
+}): Promise<{
+  stickers: import('../types/flick').CustomMediaItem[];
+  trending?: import('../types/flick').CustomMediaItem[];
+  externalTrending?: GifSearchItem[];
+  custom?: import('../types/flick').CustomMediaItem[];
+  packs: string[];
+  categories?: string[];
+  klipyCategories?: KlipyCategoryItem[];
+  providerConfigured?: boolean;
+  providerName?: string | null;
+  providerError?: string | null;
+  customError?: string | null;
+  migration023Applied: boolean;
+}> {
+  const qs = new URLSearchParams();
+  if (params?.q?.trim()) qs.set('q', params.q.trim());
+  if (params?.category?.trim()) qs.set('category', params.category.trim());
+  if (params?.pack?.trim()) qs.set('pack', params.pack.trim());
+  if (params?.page) qs.set('page', String(params.page));
+  if (params?.perPage) qs.set('per_page', String(params.perPage));
+  if (params?.locale?.trim()) qs.set('locale', params.locale.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return fetchAuthedJsonApi('/api/media', `/stickers${suffix}`);
+}
+
+export async function uploadCustomChatMedia(params: {
+  userId: string;
+  kind: 'gif' | 'sticker';
+  title: string;
+  category?: string;
+  packName?: string;
+  file: File;
+  isPublic?: boolean;
+}): Promise<import('../types/flick').CustomMediaItem> {
+  const contentType =
+    params.file.type || (params.kind === 'gif' ? 'image/gif' : 'image/webp');
+
+  const sendUpload = async (forceRefresh: boolean) => {
+    const token = await getFreshFirebaseIdToken(forceRefresh);
+    if (!token) {
+      throw new Error('Authentication required. Please sign in again.');
+    }
+    return apiFetchWithRetry(
+      '/api/media/upload-file',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': contentType,
+          'X-Media-Kind': params.kind,
+          'X-Media-Title': encodeURIComponent(params.title),
+          'X-Media-Category': encodeURIComponent(params.category || 'Custom'),
+          'X-Media-Pack': encodeURIComponent(
+            params.packName || (params.kind === 'sticker' ? 'My Stickers' : 'Custom GIFs')
+          ),
+          'X-Media-File-Name': encodeURIComponent(params.file.name || `${params.kind}.gif`),
+          'X-Media-Public': params.isPublic ? 'true' : 'false',
+        },
+        body: params.file,
+      },
+      { retries: 0, timeoutMs: 30_000 }
+    );
+  };
+
+  let res = await sendUpload(false);
+  if (res.status === 401) {
+    res = await sendUpload(true);
+  }
+  const data = (await res.json().catch(() => ({}))) as {
+    item?: import('../types/flick').CustomMediaItem;
+    error?: string;
+    code?: string;
+  };
+  if (!res.ok || !data.item) {
+    const err = new Error(data.error || `Upload failed (${res.status}).`) as Error & {
+      status?: number;
+      code?: string;
+    };
+    err.status = res.status;
+    err.code = data.code;
+    throw err;
+  }
+  return data.item;
+}
+
+export async function deleteCustomChatMedia(id: string): Promise<void> {
+  await fetchAuthedJsonApi('/api/media', `/custom/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
 

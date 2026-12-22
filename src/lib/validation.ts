@@ -264,7 +264,8 @@ const DOCUMENT_EXT_TO_MIME: Record<string, string> = {
 
 export function validateAttachmentFile(
   file: File,
-  kind: 'avatar' | 'banner' | 'group' | 'chat' | 'voice'
+  kind: 'avatar' | 'banner' | 'group' | 'chat' | 'voice',
+  options?: { maxBytes?: number; tierLabel?: string }
 ): { ok: true; mediaType: 'image' | 'video' | 'voice' | 'file' } | { ok: false; error: string } {
   const normalizedType = (file.type || '').trim().toLowerCase();
   const baseMime = normalizedType.split(';')[0]?.trim() || '';
@@ -312,8 +313,13 @@ export function validateAttachmentFile(
       error: 'Unsupported attachment. Use JPEG, PNG, WEBP, GIF, MP4, WebM, Audio, PDF, ZIP, TXT, CSV, or Office docs.',
     };
   }
-  if (file.size > 50 * 1024 * 1024) {
-    return { ok: false, error: 'Attachment size limit is 50 MB.' };
+  const chatMaxBytes = options?.maxBytes ?? 100 * 1024 * 1024;
+  if (file.size > chatMaxBytes) {
+    const label = options?.tierLabel ? `${options.tierLabel} ` : '';
+    return {
+      ok: false,
+      error: `Attachment exceeds your ${label}limit of ${formatBytes(chatMaxBytes)}.`,
+    };
   }
   return {
     ok: true,
@@ -325,7 +331,8 @@ export function formatBytes(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 export function formatRelativeTime(iso: string): string {

@@ -1,0 +1,404 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { FirebaseError } from 'firebase/app';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const mocks = vi.hoisted(() => ({
+  fetchSignInMethodsForEmail: vi.fn(),
+  signInWithEmailAndPassword: vi.fn(),
+  createUserWithEmailAndPassword: vi.fn(),
+  signInWithPopup: vi.fn(),
+  signInWithRedirect: vi.fn(),
+  signInWithCredential: vi.fn(),
+  linkWithCredential: vi.fn(),
+  getRedirectResult: vi.fn(),
+  getAdditionalUserInfo: vi.fn(),
+  credential: vi.fn((token: string) => ({ providerId: 'google.com', idToken: token })),
+  credentialFromError: vi.fn(),
+  updateProfile: vi.fn(),
+  deleteUser: vi.fn(),
+  sendPasswordResetEmail: vi.fn(),
+  signOut: vi.fn(),
+  isNativeAndroid: vi.fn(() => false),
+  nativeGoogleSignIn: vi.fn(),
+  nativeGoogleSignOut: vi.fn(),
+  apiFetchWithRetry: vi.fn(),
+  initializeSupabaseFromRuntime: vi.fn(async () => true),
+}));
+
+vi.mock('firebase/auth', () => {
+  class MockGoogleAuthProvider {
+    static credential = mocks.credential;
+    static credentialFromError = mocks.credentialFromError;
+    setCustomParameters() {}
+  }
+  return {
+    getAuth: vi.fn(() => ({ currentUser: null })),
+    setPersistence: vi.fn(async () => {}),
+    browserLocalPersistence: {},
+    GoogleAuthProvider: MockGoogleAuthProvider,
+    fetchSignInMethodsForEmail: mocks.fetchSignInMethodsForEmail,
+    signInWithEmailAndPassword: mocks.signInWithEmailAndPassword,
+    createUserWithEmailAndPassword: mocks.createUserWithEmailAndPassword,
+    signInWithPopup: mocks.signInWithPopup,
+    signInWithRedirect: mocks.signInWithRedirect,
+    signInWithCredential: mocks.signInWithCredential,
+    linkWithCredential: mocks.linkWithCredential,
+    getRedirectResult: mocks.getRedirectResult,
+    getAdditionalUserInfo: mocks.getAdditionalUserInfo,
+    updateProfile: mocks.updateProfile,
+    updatePassword: vi.fn(),
+    deleteUser: mocks.deleteUser,
+    sendPasswordResetEmail: mocks.sendPasswordResetEmail,
+    signOut: mocks.signOut,
+  };
+});
+
+vi.mock('../lib/firebase', () => ({
+  firebaseAuth: { currentUser: null },
+  googleAuthProvider: { providerId: 'google.com' },
+  isFirebaseConfigured: true,
+  firebaseConfig: {
+    apiKey: 'mock-api-key',
+    authDomain: 'flick-chat-ec260.firebaseapp.com',
+    projectId: 'flick-chat-ec260',
+    storageBucket: 'flick-chat-ec260.firebasestorage.app',
+    messagingSenderId: '000000000000',
+    appId: '1:000000000000:web:mock',
+  },
+}));
+
+vi.mock('../lib/capacitorBridge', async () => {
+  const actual = await vi.importActual<typeof import('../lib/capacitorBridge')>(
+    '../lib/capacitorBridge'
+  );
+  return {
+    ...actual,
+    isNativeAndroid: mocks.isNativeAndroid,
+    nativeGoogleSignIn: mocks.nativeGoogleSignIn,
+    nativeGoogleSignOut: mocks.nativeGoogleSignOut,
+  };
+});
+
+vi.mock('../lib/apiConfig', async () => {
+  const actual = await vi.importActual<typeof import('../lib/apiConfig')>('../lib/apiConfig');
+  return {
+    ...actual,
+    apiFetchWithRetry: mocks.apiFetchWithRetry,
+  };
+});
+
+vi.mock('../lib/supabase', async () => {
+  const actual = await vi.importActual<typeof import('../lib/supabase')>('../lib/supabase');
+  return {
+    ...actual,
+    isSupabaseConfigured: true,
+    initializeSupabaseFromRuntime: mocks.initializeSupabaseFromRuntime,
+    getFreshFirebaseIdToken: vi.fn(async () => 'mock-firebase-id-token'),
+    setSupabaseBridgeToken: vi.fn(),
+    clearSupabaseBridgeToken: vi.fn(),
+    getGoogleWebClientId: vi.fn(() => '41555563991-test.apps.googleusercontent.com'),
+  };
+});
+
+import {
+  AuthAccountConflictError,
+  consumeGoogleRedirectResult,
+  formatFirebaseAuthError,
+  linkPendingGoogleCredentialWithPassword,
+  signInWithEmail,
+  signInWithGoogle,
+  signUpWithEmail,
+} from '../services/flickApi';
+import { AuthGate } from '../components/AuthGate';
+import type { Profile } from '../types/flick';
+
+const sampleProfile: Profile = {
+  id: '00000000-0000-4000-8000-000000000111',
+  firebase_uid: 'fb-uid-existing',
+  email: 'player@gmail.com',
+  flick_id: 'FLICK-1001',
+  username: 'player_one',
+  display_name: 'Player One',
+  avatar_url: null,
+  banner_url: null,
+  bio: '',
+  gender: 'prefer_not_to_say',
+  favorite_games: [],
+  status: 'online',
+  privacy_profile: 'public',
+  show_online_status: true,
+  coins: 1000,
+  shards: 0,
+  equipped_decoration_id: null,
+  last_coin_claim_at: null,
+  notification_prefs: {
+    messages: true,
+    friend_requests: true,
+    group_invites: true,
+    mentions: true,
+    system: true,
+  },
+  push_token: null,
+  last_seen_at: '2026-12-19T12:00:00.000Z',
+  created_at: '2026-12-19T12:00:00.000Z',
+};
+
+function makeFirebaseUser(uid: string, email: string) {
+  return {
+    uid,
+    email,
+    displayName: 'Player One',
+    photoURL: null,
+    getIdToken: vi.fn(async () => 'mock-firebase-id-token'),
+  };
+}
+
+function mockSessionOk(profile: Profile = sampleProfile) {
+  mocks.apiFetchWithRetry.mockImplementation(async (url: string) => {
+    if (String(url).startsWith('/api/auth/username-check')) {
+      return new Response(
+        JSON.stringify({ valid: true, available: true, normalized: 'new_player', reason: null, suggestions: [] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        profile,
+        supabaseAccessToken: 'mock-supabase-jwt',
+        expiresAt: Date.now() + 3600_000,
+        linkedExisting: true,
+        hasAuthenticatedRoleClaim: true,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  });
+}
+
+describe('Firebase Auth Account Conflict & Secure Linking', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.isNativeAndroid.mockReturnValue(false);
+    mockSessionOk();
+  });
+
+  it('signs into an existing Google account via native Android Credential Manager using GoogleAuthProvider.credential and signInWithCredential', async () => {
+    mocks.isNativeAndroid.mockReturnValue(true);
+    mocks.nativeGoogleSignIn.mockResolvedValueOnce({
+      idToken: 'android-google-id-token',
+      email: 'player@gmail.com',
+      displayName: 'Player One',
+    });
+    const fbUser = makeFirebaseUser('fb-uid-existing', 'player@gmail.com');
+    mocks.signInWithCredential.mockResolvedValueOnce({ user: fbUser });
+    mocks.getAdditionalUserInfo.mockReturnValueOnce({ isNewUser: false });
+
+    const res = await signInWithGoogle();
+
+    expect(mocks.credential).toHaveBeenCalledWith('android-google-id-token');
+    expect(mocks.signInWithCredential).toHaveBeenCalledTimes(1);
+    expect(res.isNewUser).toBe(false);
+    expect(res.profile?.id).toBe(sampleProfile.id);
+    expect(mocks.apiFetchWithRetry).toHaveBeenCalledWith(
+      '/api/auth/session',
+      expect.anything(),
+      expect.anything()
+    );
+  });
+
+  it('registers a brand-new Google account cleanly with isNewUser=true', async () => {
+    const newFbUser = makeFirebaseUser('fb-uid-new-google', 'newgoogle@gmail.com');
+    mocks.signInWithPopup.mockResolvedValueOnce({ user: newFbUser });
+    mocks.getAdditionalUserInfo.mockReturnValueOnce({ isNewUser: true });
+    mockSessionOk({ ...sampleProfile, id: 'u-new-google', firebase_uid: 'fb-uid-new-google', email: 'newgoogle@gmail.com' });
+
+    const res = await signInWithGoogle();
+
+    expect(res.isNewUser).toBe(true);
+    expect(res.profile?.firebase_uid).toBe('fb-uid-new-google');
+  });
+
+  it('logs into an existing email/password account with normalized email and correct password', async () => {
+    const fbUser = makeFirebaseUser('fb-uid-existing', 'player@gmail.com');
+    mocks.signInWithEmailAndPassword.mockResolvedValueOnce({ user: fbUser });
+
+    const res = await signInWithEmail('  Player@Gmail.com  ', 'Secret123');
+
+    expect(mocks.signInWithEmailAndPassword).toHaveBeenCalledWith(
+      expect.anything(),
+      'player@gmail.com',
+      'Secret123'
+    );
+    expect(res.profile.id).toBe(sampleProfile.id);
+  });
+
+  it('detects Google-only email during password login instead of showing misleading invalid password error', async () => {
+    mocks.signInWithEmailAndPassword.mockRejectedValueOnce(
+      new FirebaseError('auth/invalid-credential', 'Invalid credential')
+    );
+    mocks.fetchSignInMethodsForEmail.mockResolvedValueOnce(['google.com']);
+
+    await expect(signInWithEmail('player@gmail.com', 'WrongPass1')).rejects.toMatchObject({
+      name: 'AuthAccountConflictError',
+      kind: 'google_account_exists',
+      email: 'player@gmail.com',
+    });
+  });
+
+  it('preserves pending Google credential on auth/account-exists-with-different-credential and links it securely after password sign-in', async () => {
+    const pendingCred = { providerId: 'google.com', idToken: 'link-token-123' } as any;
+    const conflictErr = Object.assign(
+      new FirebaseError('auth/account-exists-with-different-credential', 'Account exists'),
+      { customData: { email: 'Player@Gmail.com' } }
+    );
+    mocks.signInWithPopup.mockRejectedValueOnce(conflictErr);
+    mocks.credentialFromError.mockReturnValueOnce(pendingCred);
+    mocks.fetchSignInMethodsForEmail.mockResolvedValueOnce(['password']);
+
+    let caughtConflict: AuthAccountConflictError | null = null;
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      caughtConflict = err as AuthAccountConflictError;
+    }
+
+    expect(caughtConflict).toBeInstanceOf(AuthAccountConflictError);
+    expect(caughtConflict?.kind).toBe('link_google_to_password');
+    expect(caughtConflict?.email).toBe('player@gmail.com');
+    expect(caughtConflict?.pendingCredential).toBe(pendingCred);
+
+    const existingUser = makeFirebaseUser('fb-uid-existing', 'player@gmail.com');
+    mocks.signInWithEmailAndPassword.mockResolvedValueOnce({ user: existingUser });
+    mocks.linkWithCredential.mockResolvedValueOnce({ user: existingUser });
+
+    const linked = await linkPendingGoogleCredentialWithPassword(
+      caughtConflict!.email,
+      'MyExistingPass1',
+      caughtConflict!.pendingCredential!
+    );
+
+    expect(mocks.linkWithCredential).toHaveBeenCalledWith(existingUser, pendingCred);
+    expect(linked.firebaseUser.uid).toBe('fb-uid-existing');
+    expect(linked.profile.id).toBe(sampleProfile.id);
+  });
+
+  it('preserves pending Google credential on native Android auth/account-exists-with-different-credential', async () => {
+    mocks.isNativeAndroid.mockReturnValue(true);
+    mocks.nativeGoogleSignIn.mockResolvedValueOnce({
+      idToken: 'android-link-token',
+      email: 'Player@Gmail.com',
+    });
+    const conflictErr = Object.assign(
+      new FirebaseError('auth/account-exists-with-different-credential', 'Account exists'),
+      { customData: { email: 'Player@Gmail.com' } }
+    );
+    mocks.signInWithCredential.mockRejectedValueOnce(conflictErr);
+    mocks.fetchSignInMethodsForEmail.mockResolvedValueOnce(['password']);
+
+    await expect(signInWithGoogle()).rejects.toMatchObject({
+      name: 'AuthAccountConflictError',
+      kind: 'link_google_to_password',
+      email: 'player@gmail.com',
+      pendingCredential: { providerId: 'google.com', idToken: 'android-link-token' },
+    });
+  });
+
+  it('blocks duplicate email registration cleanly both via provider pre-check and auth/email-already-in-use fallback', async () => {
+    mocks.fetchSignInMethodsForEmail.mockResolvedValueOnce(['password']);
+    await expect(
+      signUpWithEmail({
+        email: 'player@gmail.com',
+        password: 'Password123',
+        confirmPassword: 'Password123',
+        displayName: 'Player One',
+        username: 'new_player',
+      })
+    ).rejects.toMatchObject({
+      name: 'AuthAccountConflictError',
+      kind: 'email_account_exists',
+    });
+    expect(mocks.createUserWithEmailAndPassword).not.toHaveBeenCalled();
+
+    // Enumeration-protected fallback (fetchSignInMethodsForEmail returns [])
+    mocks.fetchSignInMethodsForEmail.mockResolvedValueOnce([]);
+    mocks.createUserWithEmailAndPassword.mockRejectedValueOnce(
+      new FirebaseError('auth/email-already-in-use', 'Email in use')
+    );
+    mocks.fetchSignInMethodsForEmail.mockResolvedValueOnce([]);
+
+    await expect(
+      signUpWithEmail({
+        email: 'player@gmail.com',
+        password: 'Password123',
+        confirmPassword: 'Password123',
+        displayName: 'Player One',
+        username: 'new_player',
+      })
+    ).rejects.toMatchObject({
+      name: 'AuthAccountConflictError',
+      kind: 'email_account_exists',
+    });
+  });
+
+  it('returns conflict instead of swallowing errors in consumeGoogleRedirectResult', async () => {
+    const pendingCred = { providerId: 'google.com', idToken: 'redir-token' } as any;
+    const conflictErr = Object.assign(
+      new FirebaseError('auth/account-exists-with-different-credential', 'Account exists'),
+      { customData: { email: 'player@gmail.com' } }
+    );
+    mocks.getRedirectResult.mockRejectedValueOnce(conflictErr);
+    mocks.credentialFromError.mockReturnValueOnce(pendingCred);
+    mocks.fetchSignInMethodsForEmail.mockResolvedValueOnce(['password']);
+
+    const res = await consumeGoogleRedirectResult();
+
+    expect(res?.user).toBeNull();
+    expect(res?.conflict).toBeInstanceOf(AuthAccountConflictError);
+    expect(res?.conflict?.pendingCredential).toBe(pendingCred);
+  });
+
+  it('renders accurate distinct messages for Firebase Auth error codes and inline linking UI in AuthGate', () => {
+    expect(formatFirebaseAuthError(new FirebaseError('auth/wrong-password', 'x'))).toContain(
+      'Incorrect password'
+    );
+    expect(formatFirebaseAuthError(new FirebaseError('auth/user-not-found', 'x'))).toContain(
+      'No account was found'
+    );
+    expect(
+      formatFirebaseAuthError(new FirebaseError('auth/account-exists-with-different-credential', 'x'))
+    ).toContain('different sign-in method');
+
+    const conflict = new AuthAccountConflictError({
+      kind: 'link_google_to_password',
+      email: 'player@gmail.com',
+      message: 'Enter your password to link Google securely.',
+      pendingCredential: { providerId: 'google.com' } as any,
+    });
+    const html = renderToStaticMarkup(
+      React.createElement(AuthGate, {
+        reducedMotion: true,
+        initialPendingLink: conflict,
+        initialAuthError: conflict.message,
+        onPendingAuthSuccess: () => {},
+        onAuthConfirmed: () => {},
+      })
+    );
+    expect(html).toContain('SIGN IN &amp; LINK GOOGLE');
+    expect(html).toContain('Cancel Linking');
+    expect(html).toContain('player@gmail.com');
+  });
+
+  it('keeps Credential Manager config error checks consistent in both primary and fallback Android flows', () => {
+    const pluginPath = path.resolve(
+      process.cwd(),
+      'android/app/src/main/java/com/flickchat/app/FlickGoogleAuthPlugin.java'
+    );
+    const source = fs.readFileSync(pluginPath, 'utf8');
+    const matches = source.match(/boolean isConfigError =/g) ?? [];
+    expect(matches.length).toBe(2);
+    expect(source).toContain('GoogleIdTokenCredential.createFrom');
+    expect(source).toContain('ret.put("idToken", idToken);');
+  });
+});

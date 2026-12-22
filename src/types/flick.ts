@@ -9,9 +9,30 @@ export type MessageType =
   | 'image'
   | 'video'
   | 'voice'
+  | 'gif'
+  | 'sticker'
   | 'file'
   | 'announcement'
   | 'system';
+
+export type CommunityTemplateType =
+  | 'create_my_own'
+  | 'tiktok'
+  | 'friends'
+  | 'gaming'
+  | 'school_club'
+  | 'study_group'
+  | 'artists_creators'
+  | 'local_community'
+  | 'private'
+  | 'public'
+  | 'custom'
+  | 'tiktok_community'
+  | 'friends_group'
+  | 'gaming_community'
+  | 'private_group'
+  | 'public_community'
+  | 'custom_community';
 
 export type GroupPermissionKey =
   | 'manage_messages'
@@ -22,7 +43,18 @@ export type GroupPermissionKey =
   | 'kick_members'
   | 'ban_members'
   | 'manage_channels'
+  | 'create_channels'
+  | 'delete_channels'
+  | 'manage_categories'
   | 'manage_roles'
+  | 'manage_invites'
+  | 'manage_events'
+  | 'manage_voice_rooms'
+  | 'manage_automod'
+  | 'manage_security'
+  | 'manage_community'
+  | 'manage_banner'
+  | 'manage_logo'
   | 'edit_group_info'
   | 'manage_group_settings'
   | 'manage_announcements'
@@ -36,6 +68,7 @@ export type GroupChannelType =
   | 'text'
   | 'announcement'
   | 'media'
+  | 'memes'
   | 'staff'
   | 'voice';
 
@@ -59,6 +92,8 @@ export interface Profile {
   bio: string;
   gender: GenderOption;
   date_of_birth?: string | null;
+  country?: string | null;
+  country_code?: string | null;
   status: UserStatus;
   favorite_games: string[];
   privacy_profile: PrivacyVisibility;
@@ -71,8 +106,110 @@ export interface Profile {
   equipped_decoration_id?: string | null;
   equipped_profile_effect_id?: string | null;
   last_coin_claim_at?: string | null;
+  shards_tier?: ShardsTier;
   last_seen_at: string;
   created_at: string;
+}
+
+export type ShardsTier = 'free' | 'basic' | 'shards';
+export type ShardsBillingCycle = 'monthly' | 'yearly';
+
+export interface ShardsPlanPricing {
+  planId:
+    | 'shards_monthly'
+    | 'shards_yearly'
+    | 'shards_basic_monthly'
+    | 'shards_basic_yearly';
+  tier: Exclude<ShardsTier, 'free'>;
+  billingCycle: ShardsBillingCycle;
+  name: string;
+  durationLabel: string;
+  uploadLimitBytes: number;
+  benefits: string[];
+  currency: string;
+  countryCode: string;
+  amountMinor: number | null;
+  pricingConfigured: boolean;
+  providerPriceId: string | null;
+}
+
+export interface ShardsConfigPayload {
+  country: string;
+  countryName?: string;
+  currency: string;
+  paymentProviderConfigured: boolean;
+  paymentProviderName: string | null;
+  gifProviderConfigured: boolean;
+  gifProviderName: string | null;
+  plans: ShardsPlanPricing[];
+}
+
+export interface UserSubscription {
+  id: string | null;
+  user_id: string;
+  plan_id: string | null;
+  tier: ShardsTier;
+  billing_cycle: ShardsBillingCycle | null;
+  status: 'active' | 'cancelled' | 'expired' | 'pending' | 'gifted' | 'free';
+  started_at: string | null;
+  expires_at: string | null;
+  renew_at: string | null;
+  provider: string;
+  gifted_by: string | null;
+}
+
+export interface ShopGiftRecord {
+  id: string;
+  sender_id: string;
+  recipient_id: string;
+  gift_type: 'decoration' | 'profile_effect' | 'shards_plan';
+  item_id: string;
+  item_name: string;
+  price_coins: number;
+  payment_method?: 'coins' | 'payment_provider';
+  currency?: string | null;
+  amount_minor?: number | null;
+  country_code?: string | null;
+  duration_days?: number | null;
+  message: string;
+  status: 'completed' | 'pending_payment' | 'refunded' | 'failed' | 'cancelled';
+  created_at: string;
+  sender?: Pick<Profile, 'id' | 'display_name' | 'username' | 'avatar_url'> | null;
+  recipient?: Pick<Profile, 'id' | 'display_name' | 'username' | 'avatar_url'> | null;
+}
+
+export interface CustomMediaItem {
+  id: string;
+  owner_id: string;
+  kind: 'gif' | 'sticker';
+  title: string;
+  category: string;
+  pack_name: string;
+  url: string;
+  mime_type: string;
+  file_size: number;
+  is_public: boolean;
+  moderation_status: 'approved' | 'pending' | 'rejected';
+  created_at: string;
+}
+
+export interface ShardsStatePayload {
+  subscription: UserSubscription;
+  effectiveTier: ShardsTier;
+  uploadLimitBytes: number;
+  uploadLimitLabel: string;
+  entitlements: {
+    customEmojiAnywhere: boolean;
+    specialBadge: boolean;
+    unlimitedSuperReactions: boolean;
+    hdScreenSharing: boolean;
+    profileCustomization: 'none' | 'basic' | 'full';
+    premiumGifsAndStickers: boolean;
+    customMediaUploads: boolean;
+    giftSubscriptions: boolean;
+  };
+  gifts: ShopGiftRecord[];
+  migration023Applied: boolean;
 }
 
 export type DecorationRarity =
@@ -163,15 +300,33 @@ export interface GroupRoleDef {
   name: string;
   slug: string;
   color: string;
+  icon_emoji?: string | null;
+  display_separately?: boolean;
+  allow_mention?: boolean;
   position: number;
   is_system: boolean;
   permissions: GroupPermissions;
   created_at: string;
 }
 
+export interface GroupCategory {
+  id: string;
+  conversation_id: string;
+  name: string;
+  description?: string;
+  is_private?: boolean;
+  permissions?: Record<string, unknown>;
+  position: number;
+  is_collapsed?: boolean;
+  is_collapsed_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface GroupChannel {
   id: string;
   conversation_id: string;
+  category_id?: string | null;
   name: string;
   slug: string;
   description: string;
@@ -180,9 +335,70 @@ export interface GroupChannel {
   is_private: boolean;
   allowed_roles: string[];
   is_readonly: boolean;
+  slowmode_seconds?: number;
+  notify_default?: 'all' | 'mentions' | 'none';
+  sync_permissions?: boolean;
+  permissions?: Record<string, boolean>;
   unread_count?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface CommunityEventRsvp {
+  event_id: string;
+  user_id: string;
+  status: 'going' | 'interested';
+  created_at: string;
+  profile?: Profile;
+}
+
+export interface CommunityEvent {
+  id: string;
+  conversation_id: string;
+  creator_id: string;
+  title: string;
+  description: string;
+  location?: string;
+  location_label: string;
+  starts_at: string;
+  ends_at?: string | null;
+  status: 'scheduled' | 'cancelled' | 'completed';
+  attendees_count?: number;
+  attending_by_me?: boolean;
+  attendees?: CommunityEventRsvp[];
+  creator?: Profile;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommunityBoost {
+  id: string;
+  conversation_id: string;
+  user_id: string;
+  created_at: string;
+  profile?: Profile;
+}
+
+export interface CommunityExpression {
+  id: string;
+  conversation_id: string;
+  created_by: string;
+  kind: 'emoji' | 'sticker' | 'icon';
+  name: string;
+  url: string;
+  media_url?: string;
+  created_at: string;
+}
+
+export interface CommunityPoll {
+  id: string;
+  conversation_id: string;
+  channel_id?: string | null;
+  created_by: string;
+  question: string;
+  options: string[];
+  votes: Record<string, number>;
+  created_at: string;
 }
 
 export interface GroupInvite {
@@ -294,6 +510,34 @@ export interface Conversation {
   discoverable?: boolean;
   accent_color?: string;
   icon_emoji?: string | null;
+  community_type?: CommunityTemplateType | string;
+  server_tag?: string | null;
+  member_visibility?: 'public' | 'members' | 'staff';
+  server_template?: string;
+  theme_preset?: string;
+  welcome_message?: string;
+  member_rules?: string;
+  allow_direct_messages?: boolean;
+  allow_message_requests?: boolean;
+  filter_unknown_members?: boolean;
+  hide_muted_channels?: boolean;
+  automod_enabled?: boolean;
+  automod_blocked_words?: string[];
+  automod_anti_spam?: boolean;
+  security_verification_level?: 'none' | 'low' | 'medium' | 'high';
+  security_join_protection?: boolean;
+  security_suspicious_alerts?: boolean;
+  boost_count?: number;
+  boost_level?: number;
+  community_enabled?: boolean;
+  inactive_channel_id?: string | null;
+  inactive_timeout_seconds?: number;
+  system_channel_id?: string | null;
+  system_welcome_messages?: boolean;
+  system_welcome_stickers?: boolean;
+  system_boost_messages?: boolean;
+  system_setup_tips?: boolean;
+  show_boost_progress_bar?: boolean;
   privacy_level?: 'open' | 'approval' | 'invite_only';
   default_notifications?: 'all' | 'mentions' | 'none';
   slowmode_seconds?: number;
@@ -305,6 +549,7 @@ export interface Conversation {
   created_at: string;
   updated_at: string;
   members?: ConversationMember[];
+  categories?: GroupCategory[];
   channels?: GroupChannel[];
   roles?: GroupRoleDef[];
   peer?: Profile;
@@ -317,13 +562,30 @@ export interface GroupWorkspacePayload {
   myPermissions: GroupPermissions;
   stats: GroupDashboardStats;
   roles: GroupRoleDef[];
+  categories?: GroupCategory[];
   channels: GroupChannel[];
+  events?: CommunityEvent[];
+  boosts?: CommunityBoost[];
+  expressions?: CommunityExpression[];
   invites: GroupInvite[];
   bans: GroupBan[];
   joinRequests: GroupJoinRequest[];
   reports: GroupReport[];
   auditLogs: GroupAuditLog[];
+  permissionOverrides?: Array<{
+    id: string;
+    conversation_id: string;
+    target_type: 'category' | 'channel';
+    target_id: string;
+    subject_type: 'role' | 'member';
+    subject_id: string;
+    overrides: Partial<Record<string, 'allow' | 'deny' | 'inherit'>>;
+    created_at?: string;
+    updated_at?: string;
+  }>;
   migration009Applied: boolean;
+  migration027Applied?: boolean;
+  migration028Applied?: boolean;
 }
 
 export interface MessageReaction {

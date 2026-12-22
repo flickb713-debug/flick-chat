@@ -24,13 +24,14 @@ import {
 import { Avatar } from './Avatar';
 import { ProfileEffectOverlay } from './ProfileEffectOverlay';
 import { BrandLogo } from './BrandLogo';
+import { CreateCommunityWizard } from './CreateCommunityWizard';
 import {
   isSafeMediaUrl,
   sanitizeUsernameSearchQuery,
   validateUsernameSearchQuery,
 } from '../lib/validation';
 import { extractApiErrorMessage } from '../services/flickApi';
-import type { Conversation, Friendship, Message, Profile } from '../types/flick';
+import type { CommunityTemplateType, Conversation, Friendship, Message, Profile } from '../types/flick';
 
 function shuffleProfiles(list: Profile[]): Profile[] {
   const arr = [...list];
@@ -1070,274 +1071,52 @@ interface CreateGroupModalProps {
     iconFile?: File | null;
     bannerFile?: File | null;
     presetBanner?: string | null;
+    iconEmoji?: string | null;
     category?: string;
+    communityType?: CommunityTemplateType;
+    memberVisibility?: 'all' | 'admins' | 'hidden';
+    defaultNotifications?: 'all' | 'mentions' | 'none';
     requireApproval?: boolean;
     accentColor?: string;
-  }) => Promise<void>;
+  }) => Promise<{ conversationId: string; inviteCode?: string | null; inviteLink?: string | null } | void>;
+  onFinishCreated?: (conversationId: string) => Promise<void> | void;
+  onInviteFriend?: (conversationId: string, friendUserId: string) => Promise<void>;
+  friends?: Friendship[];
 }
 
 export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
   open,
   onClose,
-  reducedMotion,
   onCreateGroup,
+  onFinishCreated,
+  onInviteFriend,
+  friends = [],
 }) => {
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [category, setCategory] = useState<string>('Gaming');
-  const [accentColor, setAccentColor] = useState('#DC2626');
-  const [isPublic, setIsPublic] = useState(true);
-  const [requireApproval, setRequireApproval] = useState(false);
-  const [iconFile, setIconFile] = useState<File | null>(null);
-  const [bannerFile, setBannerFile] = useState<File | null>(null);
-  const [presetBanner, setPresetBanner] = useState(
-    '/src/assets/images/group_banner_arena_1796905960334.jpg'
-  );
-  const [iconPreviewUrl, setIconPreviewUrl] = useState<string | null>(null);
-  const [bannerPreviewUrl, setBannerPreviewUrl] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!iconFile) {
-      setIconPreviewUrl(null);
-      return;
-    }
-    const url = URL.createObjectURL(iconFile);
-    setIconPreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [iconFile]);
-
-  useEffect(() => {
-    if (!bannerFile) {
-      setBannerPreviewUrl(null);
-      return;
-    }
-    const url = URL.createObjectURL(bannerFile);
-    setBannerPreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [bannerFile]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (name.trim().length < 2) {
-      setError('Group name must be at least 2 characters.');
-      return;
-    }
-    setSubmitting(true);
-    setError(null);
-    try {
-      await onCreateGroup({
-        name: name.trim(),
-        description: description.trim(),
-        isPublic,
-        iconFile,
-        bannerFile,
-        presetBanner: bannerFile ? null : presetBanner,
-        category,
-        requireApproval,
-        accentColor,
-      });
-      setName('');
-      setDescription('');
-      setCategory('Gaming');
-      setRequireApproval(false);
-      setIconFile(null);
-      setBannerFile(null);
-      onClose();
-    } catch (err) {
-      setError(extractApiErrorMessage(err, 'Unable to create group.'));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
+  if (!open) return null;
   return (
-    <ModalShell open={open} onClose={onClose} title="Create Community Group" reducedMotion={reducedMotion}>
-      <form onSubmit={handleSubmit} className="space-y-4">
-        {error && (
-          <div className="p-3 rounded-xl bg-[#FF3333]/10 border border-[#FF3333]/50 text-xs text-[#FF3333]">
-            {error}
-          </div>
-        )}
-
-        <div>
-          <label className="block text-xs text-[#B3B3B3] mb-1.5">Group Name</label>
-          <input
-            type="text"
-            required
-            minLength={2}
-            maxLength={48}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="e.g. Obsidian Scrim Unit"
-            className="w-full min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-[#DC2626]"
-          />
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="block text-xs text-[#B3B3B3] mb-1.5">Community Category</label>
-            <select
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
-              className="w-full min-h-[42px] px-3 rounded-xl bg-black border border-[#292929] text-xs text-white focus:outline-none focus:border-[#DC2626]"
-            >
-              {GROUP_CREATE_CATEGORIES.map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs text-[#B3B3B3] mb-1.5">Accent Theme</label>
-            <div className="min-h-[42px] px-2.5 rounded-xl bg-black border border-[#292929] flex items-center gap-2">
-              {GROUP_ACCENT_SWATCHES.map((swatch) => (
-                <button
-                  key={swatch}
-                  type="button"
-                  aria-label={`Select accent ${swatch}`}
-                  onClick={() => setAccentColor(swatch)}
-                  className={`w-6 h-6 rounded-full cursor-pointer border-2 transition-transform ${
-                    accentColor === swatch ? 'border-white scale-110' : 'border-transparent opacity-75'
-                  }`}
-                  style={{ backgroundColor: swatch }}
-                />
-              ))}
-            </div>
-          </div>
-        </div>
-
-        <div>
-          <label className="block text-xs text-[#B3B3B3] mb-1.5">Group Information</label>
-          <textarea
-            rows={2}
-            maxLength={300}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder="Squad schedule, rank goals, voice rules"
-            className="w-full p-3 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-[#DC2626]"
-          />
-        </div>
-
-        <div className="grid grid-cols-2 gap-3">
-          <label className="p-3 rounded-xl bg-black border border-[#292929] text-xs text-[#B3B3B3] cursor-pointer hover:border-white/50">
-            <span className="block font-semibold text-white mb-1.5">Group Logo</span>
-            {iconPreviewUrl ? (
-              <div className="flex items-center gap-2">
-                <img
-                  src={iconPreviewUrl}
-                  alt="Selected group logo preview"
-                  className="w-8 h-8 rounded-lg object-cover border border-[#292929] shrink-0"
-                />
-                <span className="truncate block text-white">{iconFile?.name}</span>
-              </div>
-            ) : (
-              <span className="truncate block">Upload PNG/JPG</span>
-            )}
-            <input
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(e) => {
-                setError(null);
-                setIconFile(e.target.files?.[0] ?? null);
-              }}
-            />
-          </label>
-
-          <label className="p-3 rounded-xl bg-black border border-[#292929] text-xs text-[#B3B3B3] cursor-pointer hover:border-white/50">
-            <span className="block font-semibold text-white mb-1.5">Group Banner</span>
-            {bannerPreviewUrl ? (
-              <div className="flex items-center gap-2">
-                <img
-                  src={bannerPreviewUrl}
-                  alt="Selected group banner preview"
-                  className="w-12 h-8 rounded-lg object-cover border border-[#292929] shrink-0"
-                />
-                <span className="truncate block text-white">{bannerFile?.name}</span>
-              </div>
-            ) : (
-              <span className="truncate block">Or preset below</span>
-            )}
-            <input
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(e) => {
-                setError(null);
-                setBannerFile(e.target.files?.[0] ?? null);
-              }}
-            />
-          </label>
-        </div>
-
-        {!bannerFile && (
-          <div className="grid grid-cols-2 gap-2.5">
-            {[
-              { label: 'Arena', url: '/src/assets/images/group_banner_arena_1796905960334.jpg' },
-              { label: 'Hangar', url: '/src/assets/images/group_banner_hangar_1796905959717.jpg' },
-            ].map((preset) => (
-              <button
-                key={preset.url}
-                type="button"
-                onClick={() => setPresetBanner(preset.url)}
-                className={`relative h-16 rounded-xl overflow-hidden border cursor-pointer ${
-                  presetBanner === preset.url ? 'border-[#DC2626] ring-1 ring-[#DC2626]/50' : 'border-[#292929] opacity-65'
-                }`}
-              >
-                <img
-                  src={preset.url}
-                  alt={preset.label}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
-                <span className="absolute inset-x-0 bottom-0 bg-black/80 text-[10px] py-0.5 text-center text-white">
-                  {preset.label}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        <div className="space-y-2">
-          <label className="flex items-center justify-between p-3 rounded-xl bg-black border border-[#292929] cursor-pointer">
-            <div>
-              <p className="text-sm font-medium text-white">Discoverable Public Group</p>
-              <p className="text-xs text-[#B3B3B3]">Show in Discover gaming communities</p>
-            </div>
-            <input
-              type="checkbox"
-              checked={isPublic}
-              onChange={(e) => setIsPublic(e.target.checked)}
-              className="w-5 h-5 accent-[#DC2626]"
-            />
-          </label>
-
-          <label className="flex items-center justify-between p-3 rounded-xl bg-black border border-[#292929] cursor-pointer">
-            <div>
-              <p className="text-sm font-medium text-white">Require Moderator Approval</p>
-              <p className="text-xs text-[#B3B3B3]">Review new join requests before granting access</p>
-            </div>
-            <input
-              type="checkbox"
-              checked={requireApproval}
-              onChange={(e) => setRequireApproval(e.target.checked)}
-              className="w-5 h-5 accent-[#DC2626]"
-            />
-          </label>
-        </div>
-
-        <button
-          type="submit"
-          disabled={submitting}
-          className="w-full min-h-[46px] rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white font-semibold text-sm cursor-pointer press-scale disabled:opacity-50"
-        >
-          {submitting ? 'Creating Community...' : 'Create Group'}
-        </button>
-      </form>
-    </ModalShell>
+    <CreateCommunityWizard
+      onClose={onClose}
+      friends={friends}
+      onInviteFriend={onInviteFriend}
+      onFinish={onFinishCreated}
+      onCreate={async (params) => {
+        return onCreateGroup({
+          name: params.name,
+          description: params.description,
+          isPublic: params.isPublic,
+          iconFile: params.iconFile ?? null,
+          bannerFile: params.bannerFile ?? null,
+          presetBanner: null,
+          iconEmoji: params.iconEmoji,
+          category: params.category,
+          communityType: params.communityType,
+          memberVisibility: params.memberVisibility,
+          defaultNotifications: params.defaultNotifications,
+          requireApproval: false,
+          accentColor: '#FFFFFF',
+        });
+      }}
+    />
   );
 };
 

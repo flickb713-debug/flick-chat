@@ -21,6 +21,11 @@ import {
   type ProfileSubView,
   type SettingsSectionId,
 } from './components/ProfileView';
+import { ChannelPermissionsModal } from './components/ChannelPermissionsModal';
+import { CommunityEventsModal } from './components/CommunityEventsModal';
+import { CommunityOverviewModal } from './components/CommunityOverviewModal';
+import type { GroupSettingsSectionId } from './components/GroupSettingsModal';
+import { ShardsView } from './components/ShardsView';
 import { ShopView, type ShopSubView } from './components/ShopView';
 import { DEFAULT_AVATAR_DECORATIONS, DEFAULT_PROFILE_EFFECTS } from './data/shopCatalog';
 import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
@@ -43,6 +48,7 @@ import { callManager, type CallSession } from './lib/callManager';
 import { mergeMessageReadReceipt } from './lib/readReceipts';
 import { joinGroupVoiceRoom, type VoiceRoomSession } from './lib/voiceRoom';
 import * as api from './services/flickApi';
+import type { ChannelPermissionOverrideRecord } from './lib/channelPermissions';
 import type {
   AppNotification,
   AvatarDecoration,
@@ -50,7 +56,10 @@ import type {
   Conversation,
   Friendship,
   GamingEvent,
+  GroupCategory,
+  GroupPermissions,
   GroupRole,
+  GroupRoleDef,
   MainTab,
   Message,
   MotionPreferences,
@@ -92,6 +101,9 @@ export default function App() {
   const [pendingAuthSuccess, setPendingAuthSuccess] = useState(false);
   const pendingAuthSuccessRef = useRef(false);
   const [redirectSuccessKind, setRedirectSuccessKind] = useState<'login' | 'signup' | null>(null);
+  const [redirectAuthError, setRedirectAuthError] = useState<string | null>(null);
+  const [redirectPendingLink, setRedirectPendingLink] =
+    useState<api.AuthAccountConflictError | null>(null);
 
   const [activeTab, setActiveTab] = useState<MainTab>(() =>
     parseTabFromPath(typeof window !== 'undefined' ? window.location.pathname : '/home')
@@ -133,10 +145,54 @@ export default function App() {
   >(null);
   const [inspectedProfile, setInspectedProfile] = useState<Profile | null>(null);
   const [settingsGroupId, setSettingsGroupId] = useState<string | null>(null);
+  const [groupSettingsInitialSection, setGroupSettingsInitialSection] =
+    useState<GroupSettingsSectionId>('overview');
+  const [communityOverviewGroupId, setCommunityOverviewGroupId] = useState<string | null>(null);
+  const [communityEventsGroupId, setCommunityEventsGroupId] = useState<string | null>(null);
+  const [communityEventsInitialCreate, setCommunityEventsInitialCreate] = useState(false);
+  const [groupCategoriesByConv, setGroupCategoriesByConv] = useState<
+    Record<string, GroupCategory[]>
+  >({});
+  const [groupPermissionsByConv, setGroupPermissionsByConv] = useState<
+    Record<string, GroupPermissions>
+  >({});
+  const [groupRolesByConv, setGroupRolesByConv] = useState<Record<string, GroupRoleDef[]>>({});
+  const [groupOverridesByConv, setGroupOverridesByConv] = useState<
+    Record<string, ChannelPermissionOverrideRecord[]>
+  >({});
+  const [groupMigration028ByConv, setGroupMigration028ByConv] = useState<Record<string, boolean>>(
+    {}
+  );
+  const [permModalTarget, setPermModalTarget] = useState<{
+    groupId: string;
+    targetType: 'category' | 'channel';
+    targetId: string;
+  } | null>(null);
+  const [hideMutedChannelsByConv, setHideMutedChannelsByConv] = useState<Record<string, boolean>>(
+    () => {
+      try {
+        const raw = localStorage.getItem('flick_hide_muted_channels_v1');
+        return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+      } catch {
+        return {};
+      }
+    }
+  );
+  const [developerMode, setDeveloperMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('flick_dev_mode_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [forwardingMessage, setForwardingMessage] = useState<Message | null>(null);
   const [lightboxMedia, setLightboxMedia] = useState<{ url: string; alt: string } | null>(null);
 
   const [globalNotice, setGlobalNotice] = useState<string | null>(null);
+  const [shardsOpen, setShardsOpen] = useState(false);
+  const [shardsState, setShardsState] = useState<import('./types/flick').ShardsStatePayload | null>(
+    null
+  );
   const [shopOpen, setShopOpen] = useState(false);
   const [shopInitialView, setShopInitialView] = useState<ShopSubView>('home');
   const [shopInitialDecorationId, setShopInitialDecorationId] = useState<string | null>(null);
@@ -289,6 +345,10 @@ export default function App() {
         setJoinGroupOpen(false);
         return true;
       }
+      if (shardsOpen) {
+        setShardsOpen(false);
+        return true;
+      }
       if (shopOpen) {
         setShopOpen(false);
         return true;
@@ -315,6 +375,7 @@ export default function App() {
     addFriendOpen,
     createGroupOpen,
     joinGroupOpen,
+    shardsOpen,
     shopOpen,
     activeTab,
     activeConversationId,
@@ -343,20 +404,33 @@ export default function App() {
     []
   );
 
+  const refreshShardsState = useCallback(async () => {
+    if (!firebaseAuth?.currentUser) return;
+    const next = await api.fetchShardsState().catch(() => null);
+    if (next) setShardsState(next);
+  }, []);
+
   const loadWorkspaceData = useCallback(async (uid: string) => {
-    const [myProf, friends, convRes, notifs, discover, discoverGroups, shopRes] = await Promise.all([
-      api.fetchMyProfile(uid),
-      api.fetchFriendships(uid),
-      api.fetchConversations(uid),
-      api.fetchNotifications(uid),
-      api.fetchDiscoverFeed(uid),
-      firebaseAuth?.currentUser
-        ? api.fetchDiscoverCommunities().catch(() => null)
-        : Promise.resolve(null),
-      firebaseAuth?.currentUser
-        ? api.fetchShopState().catch(() => null)
-        : Promise.resolve(null),
-    ]);
+    const [myProf, friends, convRes, notifs, discover, discoverGroups, shopRes, shardsRes] =
+      await Promise.all([
+        api.fetchMyProfile(uid),
+        api.fetchFriendships(uid),
+        api.fetchConversations(uid),
+        api.fetchNotifications(uid),
+        api.fetchDiscoverFeed(uid),
+        firebaseAuth?.currentUser
+          ? api.fetchDiscoverCommunities().catch(() => null)
+          : Promise.resolve(null),
+        firebaseAuth?.currentUser
+          ? api.fetchShopState().catch(() => null)
+          : Promise.resolve(null),
+        firebaseAuth?.currentUser
+          ? api.fetchShardsState().catch(() => null)
+          : Promise.resolve(null),
+      ]);
+    if (shardsRes) {
+      setShardsState(shardsRes);
+    }
     if (shopRes) {
       if (Array.isArray(shopRes.catalog) && shopRes.catalog.length > 0) {
         setShopCatalog(shopRes.catalog);
@@ -390,6 +464,16 @@ export default function App() {
     }
     setFriendships(friends);
     setConversations(convRes.memberConversations);
+    conversationsRef.current = convRes.memberConversations;
+    setGroupCategoriesByConv((prev) => {
+      const next = { ...prev };
+      for (const c of convRes.memberConversations) {
+        if (c.type === 'group' && Array.isArray(c.categories) && c.categories.length > 0) {
+          next[c.id] = c.categories;
+        }
+      }
+      return next;
+    });
     setPublicGroups(
       Array.isArray(discoverGroups)
         ? discoverGroups.filter((g) => !g.is_member)
@@ -417,10 +501,21 @@ export default function App() {
         if (!mounted || !firebaseAuth) return;
         const redirectRes = await api.consumeGoogleRedirectResult();
         if (redirectRes && mounted) {
-          pendingAuthSuccessRef.current = true;
-          setPendingAuthSuccess(true);
-          setRedirectSuccessKind(redirectRes.isNewUser ? 'signup' : 'login');
-          return;
+          if (redirectRes.conflict) {
+            setRedirectPendingLink(redirectRes.conflict);
+            setRedirectAuthError(redirectRes.conflict.message);
+            return;
+          }
+          if (redirectRes.errorMessage) {
+            setRedirectAuthError(redirectRes.errorMessage);
+            return;
+          }
+          if (redirectRes.user) {
+            pendingAuthSuccessRef.current = true;
+            setPendingAuthSuccess(true);
+            setRedirectSuccessKind(redirectRes.isNewUser ? 'signup' : 'login');
+            return;
+          }
         }
         if (firebaseAuth.currentUser && !pendingAuthSuccessRef.current && isSupabaseConfigured) {
           try {
@@ -444,9 +539,16 @@ export default function App() {
 
       const redirectRes = await api.consumeGoogleRedirectResult();
       if (redirectRes && mounted) {
-        pendingAuthSuccessRef.current = true;
-        setPendingAuthSuccess(true);
-        setRedirectSuccessKind(redirectRes.isNewUser ? 'signup' : 'login');
+        if (redirectRes.conflict) {
+          setRedirectPendingLink(redirectRes.conflict);
+          setRedirectAuthError(redirectRes.conflict.message);
+        } else if (redirectRes.errorMessage) {
+          setRedirectAuthError(redirectRes.errorMessage);
+        } else if (redirectRes.user) {
+          pendingAuthSuccessRef.current = true;
+          setPendingAuthSuccess(true);
+          setRedirectSuccessKind(redirectRes.isNewUser ? 'signup' : 'login');
+        }
       }
 
       unsubscribeIdToken = onIdTokenChanged(firebaseAuth, async (fbUser) => {
@@ -521,7 +623,7 @@ export default function App() {
 
   // Select Conversation & Load Paginated Messages
   const handleSelectConversation = useCallback(
-    async (convId: string | null) => {
+    async (convId: string | null, opts?: { isGroup?: boolean }) => {
       setActiveConversationId(convId);
       if (!convId || !sessionUserId) return;
 
@@ -538,6 +640,63 @@ export default function App() {
         if (channelId) {
           void api.markChannelRead(channelId, sessionUserId);
         }
+        const targetConv = conversationsRef.current.find((c) => c.id === convId);
+        if (opts?.isGroup || targetConv?.type === 'group') {
+          void api
+            .fetchGroupWorkspace(convId)
+            .then((ws) => {
+              if (Array.isArray(ws.categories)) {
+                setGroupCategoriesByConv((prev) => ({ ...prev, [convId]: ws.categories ?? [] }));
+              }
+              if (ws.myPermissions) {
+                setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
+              }
+              if (Array.isArray(ws.roles)) {
+                setGroupRolesByConv((prev) => ({ ...prev, [convId]: ws.roles ?? [] }));
+              }
+              if (Array.isArray(ws.permissionOverrides)) {
+                setGroupOverridesByConv((prev) => ({
+                  ...prev,
+                  [convId]: ws.permissionOverrides ?? [],
+                }));
+              }
+              if (typeof ws.migration028Applied === 'boolean') {
+                setGroupMigration028ByConv((prev) => ({
+                  ...prev,
+                  [convId]: Boolean(ws.migration028Applied),
+                }));
+              }
+              if (ws.group || Array.isArray(ws.channels) || Array.isArray(ws.categories)) {
+                setConversations((prev) => {
+                  const updated = prev.map((c) =>
+                    c.id === convId
+                      ? {
+                          ...c,
+                          ...(ws.group ? ws.group : {}),
+                          categories: Array.isArray(ws.categories) ? ws.categories : c.categories,
+                          channels: Array.isArray(ws.channels) ? ws.channels : c.channels,
+                          members: c.members,
+                        }
+                      : c
+                  );
+                  conversationsRef.current = updated;
+                  return updated;
+                });
+                if (!activeChannelByConvRef.current[convId] && Array.isArray(ws.channels) && ws.channels.length > 0) {
+                  const firstText =
+                    ws.channels.find((ch) => ch.channel_type !== 'voice')?.id ?? ws.channels[0].id;
+                  if (firstText) {
+                    setActiveChannelByConv((prev) => ({ ...prev, [convId]: firstText }));
+                    activeChannelByConvRef.current = {
+                      ...activeChannelByConvRef.current,
+                      [convId]: firstText,
+                    };
+                  }
+                }
+              }
+            })
+            .catch(() => {});
+        }
       } catch (err) {
         setGlobalNotice(api.extractApiErrorMessage(err, 'Failed to load messages.'));
       } finally {
@@ -546,6 +705,38 @@ export default function App() {
     },
     [sessionUserId, resolveActiveChannelId]
   );
+
+  const canManageSettingsByConv = useMemo(() => {
+    const map: Record<string, boolean> = {};
+    const uid = profile?.id ?? sessionUserId;
+    if (!uid) return map;
+    for (const c of conversations) {
+      if (c.type !== 'group') continue;
+      const member = c.members?.find((m) => m.user_id === uid);
+      const isOwner = c.created_by === uid || member?.role === 'owner';
+      const isStaffRole =
+        isOwner || member?.role === 'admin' || member?.role === 'moderator' || member?.role === 'staff';
+      const perms = groupPermissionsByConv[c.id];
+      const hasMgmtPerm = Boolean(
+        perms &&
+          (perms.manage_group_settings ||
+            perms.manage_community ||
+            perms.manage_channels ||
+            perms.create_channels ||
+            perms.manage_categories ||
+            perms.edit_group_info ||
+            perms.manage_banner ||
+            perms.manage_logo ||
+            perms.manage_roles ||
+            perms.manage_members ||
+            perms.manage_security ||
+            perms.manage_automod ||
+            perms.view_audit_log)
+      );
+      map[c.id] = isStaffRole || hasMgmtPerm;
+    }
+    return map;
+  }, [conversations, groupPermissionsByConv, profile?.id, sessionUserId]);
 
   const handleStartDm = useCallback(
     async (targetUserId: string) => {
@@ -834,6 +1025,91 @@ export default function App() {
         {
           event: '*',
           schema: 'public',
+          table: 'group_categories',
+          filter: `conversation_id=eq.${convId}`,
+        },
+        () => {
+          void api
+            .fetchGroupWorkspace(convId)
+            .then((ws) => {
+              if (Array.isArray(ws.categories)) {
+                setGroupCategoriesByConv((prev) => ({ ...prev, [convId]: ws.categories ?? [] }));
+              }
+            })
+            .catch(() => {});
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'channel_permission_overrides',
+          filter: `conversation_id=eq.${convId}`,
+        },
+        () => {
+          void api
+            .fetchGroupWorkspace(convId)
+            .then((ws) => {
+              if (Array.isArray(ws.permissionOverrides)) {
+                setGroupOverridesByConv((prev) => ({
+                  ...prev,
+                  [convId]: ws.permissionOverrides ?? [],
+                }));
+              }
+              if (ws.myPermissions) {
+                setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
+              }
+              if (Array.isArray(ws.channels)) {
+                setConversations((prev) =>
+                  prev.map((c) => (c.id === convId ? { ...c, channels: ws.channels } : c))
+                );
+              }
+            })
+            .catch(() => {});
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'group_roles',
+          filter: `conversation_id=eq.${convId}`,
+        },
+        () => {
+          void api
+            .fetchGroupWorkspace(convId)
+            .then((ws) => {
+              if (Array.isArray(ws.roles)) {
+                setGroupRolesByConv((prev) => ({ ...prev, [convId]: ws.roles ?? [] }));
+              }
+              if (ws.myPermissions) {
+                setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
+              }
+            })
+            .catch(() => {});
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'community_boosts',
+          filter: `conversation_id=eq.${convId}`,
+        },
+        () => {
+          void api.fetchConversations(sessionUserId).then((res) => {
+            setConversations(res.memberConversations);
+          });
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
           table: 'voice_room_participants',
           filter: `conversation_id=eq.${convId}`,
         },
@@ -901,14 +1177,30 @@ export default function App() {
           }));
         }, 2400);
       })
-      .subscribe();
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          refetchCurrentChannelMessages();
+        }
+      });
 
     activeChannelRef.current = channel;
     void api.fetchVoiceParticipants(convId).then((list) => {
       setVoiceByConv((prev) => ({ ...prev, [convId]: list }));
     });
 
+    const handleResumeSync = () => {
+      if (document.visibilityState !== 'visible') return;
+      refetchCurrentChannelMessages();
+      void api.fetchConversations(sessionUserId).then((res) => {
+        setConversations(res.memberConversations);
+      });
+    };
+    document.addEventListener('visibilitychange', handleResumeSync);
+    window.addEventListener('focus', handleResumeSync);
+
     return () => {
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      window.removeEventListener('focus', handleResumeSync);
       activeChannelRef.current = null;
       void channel.unsubscribe();
     };
@@ -1000,9 +1292,12 @@ export default function App() {
     convId: string,
     params: {
       content: string;
-      messageType?: 'text' | 'announcement';
+      messageType?: 'text' | 'announcement' | 'gif' | 'sticker';
+      mediaUrl?: string | null;
+      mediaTitle?: string | null;
       replyToId?: string | null;
       attachmentFile?: File | null;
+      onUploadProgress?: (percent: number) => void;
       voiceBlob?: { file: File; durationSeconds: number; waveformPeaks?: number[] } | null;
       channelId?: string | null;
     }
@@ -1014,8 +1309,18 @@ export default function App() {
       senderId: profile.id,
       content: params.content,
       messageType: params.messageType,
+      mediaUrl: params.mediaUrl,
+      mediaTitle: params.mediaTitle,
       replyToId: params.replyToId,
       attachmentFile: params.attachmentFile,
+      maxUploadBytes: shardsState?.uploadLimitBytes,
+      uploadTierLabel:
+        shardsState?.effectiveTier === 'shards'
+          ? 'Shards'
+          : shardsState?.effectiveTier === 'basic'
+          ? 'Shards Basic'
+          : 'Free',
+      onUploadProgress: params.onUploadProgress,
       voiceBlob: params.voiceBlob,
       channelId: targetChannelId,
     });
@@ -1027,6 +1332,20 @@ export default function App() {
         [convId]: [...list, { ...created, sender: profile, reactions: [], reads: [] }],
       };
     });
+
+    // Replying in a conversation confirms the sender viewed incoming messages currently loaded.
+    const unreadIncomingIds = (messagesByConv[convId] ?? [])
+      .filter(
+        (m) =>
+          m.sender_id !== profile.id &&
+          !m.deleted_at &&
+          m.message_type !== 'system' &&
+          !(m.reads ?? []).some((r) => r.user_id === profile.id)
+      )
+      .map((m) => m.id);
+    if (unreadIncomingIds.length > 0) {
+      handleMessagesViewed(convId, unreadIncomingIds);
+    }
   };
 
   const handleJoinVoice = async (convId: string) => {
@@ -1072,6 +1391,105 @@ export default function App() {
     [conversations, settingsGroupId]
   );
 
+  const communityOverviewGroup = useMemo(
+    () => conversations.find((c) => c.id === communityOverviewGroupId) ?? null,
+    [conversations, communityOverviewGroupId]
+  );
+
+  const communityEventsGroup = useMemo(
+    () => conversations.find((c) => c.id === communityEventsGroupId) ?? null,
+    [conversations, communityEventsGroupId]
+  );
+
+  const handleToggleDeveloperMode = useCallback((next: boolean) => {
+    setDeveloperMode(next);
+    try {
+      localStorage.setItem('flick_dev_mode_v1', next ? 'true' : 'false');
+    } catch {
+      // Ignore storage error
+    }
+    setGlobalNotice(next ? 'Developer Mode enabled.' : 'Developer Mode disabled.');
+  }, []);
+
+  const handleToggleHideMuted = useCallback((groupId: string, next: boolean) => {
+    setHideMutedChannelsByConv((prev) => {
+      const updated = { ...prev, [groupId]: next };
+      try {
+        localStorage.setItem('flick_hide_muted_channels_v1', JSON.stringify(updated));
+      } catch {
+        // Ignore storage error
+      }
+      return updated;
+    });
+    if (sessionUserId) {
+      void api
+        .patchGroupMember(groupId, sessionUserId, {
+          hide_muted_channels: next,
+        })
+        .catch(() => {});
+    }
+  }, [sessionUserId]);
+
+  const handleCopyInviteLink = useCallback((grp: Conversation) => {
+    const code = grp.invite_code || grp.id;
+    const text =
+      typeof window !== 'undefined' ? `${window.location.origin}/?invite=${code}` : code;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).then(
+        () => setGlobalNotice(`Invite copied (${code}).`),
+        () => setGlobalNotice(`Invite code: ${code}`)
+      );
+    } else {
+      setGlobalNotice(`Invite code: ${code}`);
+    }
+  }, []);
+
+  const handleBoostCommunity = useCallback(
+    async (grp: Conversation) => {
+      if (!profile) return;
+      try {
+        const res = await api.boostCommunity(grp.id, 1);
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === grp.id
+              ? { ...c, boost_count: res.boost_count, boost_level: res.boost_level }
+              : c
+          )
+        );
+        setGlobalNotice(`Boosted ${grp.name || 'community'} to Level ${res.boost_level}!`);
+      } catch (err) {
+        setGlobalNotice(api.extractApiErrorMessage(err, 'Unable to boost community.'));
+      }
+    },
+    [profile]
+  );
+
+  const handleExecuteCommand = useCallback(
+    async (convId: string, command: string, channelId?: string | null) => {
+      const res = await api.executeCommunityCommand(convId, command, channelId);
+      if (res.inviteCode && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(res.inviteCode).catch(() => {});
+      }
+      if (res.clearedIds && res.clearedIds.length > 0) {
+        const removed = new Set(res.clearedIds);
+        setMessagesByConv((prev) => ({
+          ...prev,
+          [convId]: (prev[convId] ?? []).filter((m) => !removed.has(m.id)),
+        }));
+      }
+      if (res.postedMessage) {
+        const posted = res.postedMessage;
+        setMessagesByConv((prev) => {
+          const cur = prev[convId] ?? [];
+          if (cur.some((m) => m.id === posted.id)) return prev;
+          return { ...prev, [convId]: [...cur, posted] };
+        });
+      }
+      return { message: res.message, clearedIds: res.clearedIds };
+    },
+    []
+  );
+
   const friendsCount = useMemo(
     () => friendships.filter((f) => f.status === 'accepted').length,
     [friendships]
@@ -1103,6 +1521,8 @@ export default function App() {
       <AuthGate
         reducedMotion={motionPrefs.reducedMotion}
         initialSuccessKind={redirectSuccessKind}
+        initialAuthError={redirectAuthError}
+        initialPendingLink={redirectPendingLink}
         onPendingAuthSuccess={(pending) => {
           pendingAuthSuccessRef.current = pending;
           setPendingAuthSuccess(pending);
@@ -1111,6 +1531,8 @@ export default function App() {
           pendingAuthSuccessRef.current = false;
           setPendingAuthSuccess(false);
           setRedirectSuccessKind(null);
+          setRedirectAuthError(null);
+          setRedirectPendingLink(null);
 
           if (confirmedProfile) {
             setProfile(confirmedProfile);
@@ -1224,6 +1646,8 @@ export default function App() {
                   isSpeaking={isSpeaking}
                   reducedMotion={motionPrefs.reducedMotion}
                   redGlowBorders={motionPrefs.redGlowBorders}
+                  shardsState={shardsState}
+                  onOpenShards={() => setShardsOpen(true)}
                   onSelectConversation={(id) => void handleSelectConversation(id)}
                   onSelectChannel={(convId, chId) => void handleSelectChannel(convId, chId)}
                   onJumpToNotifications={() => navigateToTab('notification')}
@@ -1320,7 +1744,178 @@ export default function App() {
                     setGlobalNotice('Message reported to community moderation queue.');
                   }}
                   onTypingSignal={handleTypingSignal}
-                  onOpenGroupSettings={(grp) => setSettingsGroupId(grp.id)}
+                  onOpenGroupSettings={(grp) => {
+                    setGroupSettingsInitialSection('menu');
+                    setSettingsGroupId(grp.id);
+                  }}
+                  categoriesByConv={groupCategoriesByConv}
+                  hideMutedChannelsByConv={hideMutedChannelsByConv}
+                  canManageSettingsByConv={canManageSettingsByConv}
+                  onToggleCategoryCollapsed={(convId, categoryId, nextCollapsed) => {
+                    if (canManageSettingsByConv[convId]) {
+                      void api
+                        .updateGroupCategory(convId, categoryId, {
+                          is_collapsed_default: nextCollapsed,
+                        })
+                        .catch(() => {});
+                    }
+                  }}
+                  onManageChannelPermissions={(convId, channel) =>
+                    setPermModalTarget({
+                      groupId: convId,
+                      targetType: 'channel',
+                      targetId: channel.id,
+                    })
+                  }
+                  onManageCategoryPermissions={(convId, category) =>
+                    setPermModalTarget({
+                      groupId: convId,
+                      targetType: 'category',
+                      targetId: category.id,
+                    })
+                  }
+                  onDuplicateChannel={async (convId, channel) => {
+                    try {
+                      const copy = await api.duplicateGroupChannel(convId, channel.id);
+                      await loadWorkspaceData(profile.id);
+                      setGlobalNotice(`Duplicated as #${copy.name}.`);
+                    } catch (err) {
+                      setGlobalNotice(api.extractApiErrorMessage(err));
+                    }
+                  }}
+                  onDeleteChannel={async (convId, channel) => {
+                    try {
+                      await api.deleteGroupChannel(convId, channel.id);
+                      await loadWorkspaceData(profile.id);
+                      setGlobalNotice(`Deleted #${channel.name}.`);
+                    } catch (err) {
+                      setGlobalNotice(api.extractApiErrorMessage(err));
+                    }
+                  }}
+                  onSyncCategoryPermissions={async (convId, category) => {
+                    try {
+                      const res = await api.syncCategoryPermissions(convId, category.id);
+                      const ws = await api.fetchGroupWorkspace(convId);
+                      setGroupCategoriesByConv((prev) => ({
+                        ...prev,
+                        [convId]: ws.categories ?? [],
+                      }));
+                      setGroupOverridesByConv((prev) => ({
+                        ...prev,
+                        [convId]: ws.permissionOverrides ?? [],
+                      }));
+                      setGlobalNotice(
+                        `Synced ${category.name} permissions to ${res.syncedChannels} channel(s).`
+                      );
+                    } catch (err) {
+                      setGlobalNotice(api.extractApiErrorMessage(err));
+                    }
+                  }}
+                  onDeleteCategory={async (convId, category) => {
+                    try {
+                      await api.deleteGroupCategory(convId, category.id);
+                      const ws = await api.fetchGroupWorkspace(convId);
+                      setGroupCategoriesByConv((prev) => ({
+                        ...prev,
+                        [convId]: ws.categories ?? [],
+                      }));
+                      await loadWorkspaceData(profile.id);
+                      setGlobalNotice(`Deleted category ${category.name}.`);
+                    } catch (err) {
+                      setGlobalNotice(api.extractApiErrorMessage(err));
+                    }
+                  }}
+                  onMoveCategory={async (convId, categoryId, direction) => {
+                    const list = groupCategoriesByConv[convId] ?? [];
+                    const idx = list.findIndex((c) => c.id === categoryId);
+                    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+                    if (idx === -1 || swapIdx < 0 || swapIdx >= list.length) return;
+                    const ids = list.map((c) => c.id);
+                    [ids[idx], ids[swapIdx]] = [ids[swapIdx], ids[idx]];
+                    try {
+                      await api.reorderGroupCategories(convId, ids);
+                      const ws = await api.fetchGroupWorkspace(convId);
+                      setGroupCategoriesByConv((prev) => ({
+                        ...prev,
+                        [convId]: ws.categories ?? [],
+                      }));
+                    } catch (err) {
+                      setGlobalNotice(api.extractApiErrorMessage(err));
+                    }
+                  }}
+                  onMoveChannel={async (convId, channelId, direction) => {
+                    const conv = conversationsRef.current.find((c) => c.id === convId);
+                    const list = conv?.channels ?? [];
+                    const idx = list.findIndex((c) => c.id === channelId);
+                    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+                    if (idx === -1 || swapIdx < 0 || swapIdx >= list.length) return;
+                    const ids = list.map((c) => c.id);
+                    [ids[idx], ids[swapIdx]] = [ids[swapIdx], ids[idx]];
+                    try {
+                      await api.reorderGroupChannels(convId, ids);
+                      await loadWorkspaceData(profile.id);
+                    } catch (err) {
+                      setGlobalNotice(api.extractApiErrorMessage(err));
+                    }
+                  }}
+                  onOpenCommunityOverview={(grp) => setCommunityOverviewGroupId(grp.id)}
+                  onOpenCommunityEvents={(grp) => {
+                    setCommunityEventsInitialCreate(false);
+                    setCommunityEventsGroupId(grp.id);
+                  }}
+                  onBoostCommunity={handleBoostCommunity}
+                  onCopyInviteLink={handleCopyInviteLink}
+                  onCreateChannel={(grp) => {
+                    setGroupSettingsInitialSection('channels');
+                    setSettingsGroupId(grp.id);
+                  }}
+                  onCreateCategory={(grp) => {
+                    setGroupSettingsInitialSection('channels');
+                    setSettingsGroupId(grp.id);
+                  }}
+                  onRefreshChannels={async (convId) => {
+                    try {
+                      const ws = await api.fetchGroupWorkspace(convId);
+                      setGroupCategoriesByConv((prev) => ({ ...prev, [convId]: ws.categories ?? [] }));
+                      setGroupRolesByConv((prev) => ({ ...prev, [convId]: ws.roles ?? [] }));
+                      setGroupOverridesByConv((prev) => ({
+                        ...prev,
+                        [convId]: ws.permissionOverrides ?? [],
+                      }));
+                      if (ws.myPermissions) {
+                        setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
+                      }
+                      if (Array.isArray(ws.channels)) {
+                        setConversations((prev) => {
+                          const updated = prev.map((c) =>
+                            c.id === convId
+                              ? {
+                                  ...c,
+                                  categories: ws.categories ?? c.categories,
+                                  channels: ws.channels ?? c.channels,
+                                }
+                              : c
+                          );
+                          conversationsRef.current = updated;
+                          return updated;
+                        });
+                        if (!activeChannelByConvRef.current[convId] && ws.channels.length > 0) {
+                          const firstText =
+                            ws.channels.find((ch) => ch.channel_type !== 'voice')?.id ?? ws.channels[0].id;
+                          if (firstText) {
+                            setActiveChannelByConv((prev) => ({ ...prev, [convId]: firstText }));
+                            activeChannelByConvRef.current = {
+                              ...activeChannelByConvRef.current,
+                              [convId]: firstText,
+                            };
+                          }
+                        }
+                      }
+                    } catch (err) {
+                      setGlobalNotice(api.extractApiErrorMessage(err, 'Unable to load channels.'));
+                    }
+                  }}
+                  onExecuteCommand={handleExecuteCommand}
                   onJoinVoice={handleJoinVoice}
                   onLeaveVoice={handleLeaveVoice}
                   onToggleMute={() => {
@@ -1500,6 +2095,19 @@ export default function App() {
                           : prev
                       );
                     }}
+                    onGiftDecoration={async ({ decorationId, recipientUserId, message }) => {
+                      const res = await api.giftShopItem({
+                        itemType: 'decoration',
+                        itemId: decorationId,
+                        recipientUserId,
+                        message,
+                      });
+                      setProfile((prev) => (prev ? { ...prev, coins: res.coins } : prev));
+                      setGlobalNotice(
+                        `Gift sent to ${res.gift.recipient?.display_name || 'your friend'}!`
+                      );
+                      void refreshShardsState();
+                    }}
                     onClaimCoins={async () => {
                       const res = await api.claimDailyCoins();
                       setLastCoinClaimAt(res.lastCoinClaimAt);
@@ -1537,14 +2145,18 @@ export default function App() {
                     ownedProfileEffectIds={ownedProfileEffectIds}
                     ownedProfileEffectRecords={ownedProfileEffectRecords}
                     equippedProfileEffectId={profile.equipped_profile_effect_id ?? null}
+                    shardsState={shardsState}
                     requestedSettingsSection={requestedSettingsSection}
                     requestedSubView={requestedProfileSubView}
+                    developerMode={developerMode}
+                    onToggleDeveloperMode={handleToggleDeveloperMode}
                     onUpdateMotionPrefs={setMotionPrefs}
                     onOpenShop={(initialView = 'home', decorationId = null) => {
                       setShopInitialView(initialView);
                       setShopInitialDecorationId(decorationId);
                       setShopOpen(true);
                     }}
+                    onOpenShards={() => setShardsOpen(true)}
                     onSelectAvatarPreset={async (avatarUrl) => {
                       const updated = await api.updateMyProfile(profile.id, { avatar_url: avatarUrl });
                       setProfile(updated);
@@ -1715,6 +2327,14 @@ export default function App() {
         open={createGroupOpen}
         onClose={() => setCreateGroupOpen(false)}
         reducedMotion={motionPrefs.reducedMotion}
+        friends={friendships}
+        onInviteFriend={async (convId, friendUserId) => {
+          await api.inviteFriendToGroup(convId, friendUserId);
+        }}
+        onFinishCreated={async (convId) => {
+          await loadWorkspaceData(profile.id);
+          await handleSelectConversation(convId, { isGroup: true });
+        }}
         onCreateGroup={async ({
           name,
           description,
@@ -1722,7 +2342,11 @@ export default function App() {
           iconFile,
           bannerFile,
           presetBanner,
+          iconEmoji,
           category,
+          communityType,
+          memberVisibility,
+          defaultNotifications,
           requireApproval,
           accentColor,
         }) => {
@@ -1732,18 +2356,22 @@ export default function App() {
           if (bannerFile)
             bannerUrl = await api.uploadPublicAsset('group-assets', profile.id, bannerFile);
 
-          const convId = await api.createGroupChat({
+          const created = await api.createGroupChatWithMeta({
             name,
             description,
             isPublic,
             iconUrl,
             bannerUrl,
+            iconEmoji,
             category,
+            communityType,
+            memberVisibility,
+            defaultNotifications,
             requireApproval,
             accentColor,
           });
           await loadWorkspaceData(profile.id);
-          await handleSelectConversation(convId);
+          return created;
         }}
       />
 
@@ -1770,7 +2398,30 @@ export default function App() {
         currentUserId={profile.id}
         friends={friendships}
         isPlatformAdmin={isPlatformAdmin}
-        onWorkspaceUpdated={() => loadWorkspaceData(profile.id)}
+        developerMode={developerMode}
+        initialSection={groupSettingsInitialSection}
+        onWorkspaceUpdated={async () => {
+          await loadWorkspaceData(profile.id);
+          if (settingsGroupId) {
+            void api
+              .fetchGroupWorkspace(settingsGroupId)
+              .then((ws) => {
+                if (Array.isArray(ws.categories)) {
+                  setGroupCategoriesByConv((prev) => ({
+                    ...prev,
+                    [settingsGroupId]: ws.categories ?? [],
+                  }));
+                }
+                if (ws.myPermissions) {
+                  setGroupPermissionsByConv((prev) => ({
+                    ...prev,
+                    [settingsGroupId]: ws.myPermissions,
+                  }));
+                }
+              })
+              .catch(() => {});
+          }
+        }}
         onInviteFriend={async (groupId, friendUserId) => {
           await api.inviteFriendToGroup(groupId, friendUserId);
           await loadWorkspaceData(profile.id);
@@ -1801,7 +2452,183 @@ export default function App() {
           setSettingsGroupId(null);
           await loadWorkspaceData(profile.id);
         }}
+        onOpenPermissions={(targetType, targetId) => {
+          if (!settingsGroupId) return;
+          setPermModalTarget({ groupId: settingsGroupId, targetType, targetId });
+        }}
       />
+
+      {permModalTarget && (() => {
+        const permConv = conversations.find((c) => c.id === permModalTarget.groupId);
+        if (!permConv) return null;
+        const cats = groupCategoriesByConv[permConv.id] ?? permConv.categories ?? [];
+        const chs = permConv.channels ?? [];
+        const target =
+          permModalTarget.targetType === 'category'
+            ? cats.find((c) => c.id === permModalTarget.targetId) ?? null
+            : chs.find((c) => c.id === permModalTarget.targetId) ?? null;
+        const parentCat =
+          permModalTarget.targetType === 'channel' && target && 'category_id' in target
+            ? cats.find((c) => c.id === target.category_id) ?? null
+            : null;
+        const ownerMatch =
+          permConv.created_by === profile.id ||
+          permConv.members?.find((m) => m.user_id === profile.id)?.role === 'owner';
+        return (
+          <ChannelPermissionsModal
+            open={Boolean(target)}
+            onClose={() => setPermModalTarget(null)}
+            groupId={permConv.id}
+            targetType={permModalTarget.targetType}
+            target={target}
+            parentCategory={parentCat}
+            roles={groupRolesByConv[permConv.id] ?? []}
+            members={permConv.members ?? []}
+            overrides={groupOverridesByConv[permConv.id] ?? []}
+            isOwner={ownerMatch}
+            currentUserId={profile.id}
+            migration028Applied={groupMigration028ByConv[permConv.id] ?? true}
+            onUpdated={async () => {
+              const ws = await api.fetchGroupWorkspace(permConv.id);
+              setGroupCategoriesByConv((prev) => ({ ...prev, [permConv.id]: ws.categories ?? [] }));
+              setGroupRolesByConv((prev) => ({ ...prev, [permConv.id]: ws.roles ?? [] }));
+              setGroupOverridesByConv((prev) => ({
+                ...prev,
+                [permConv.id]: ws.permissionOverrides ?? [],
+              }));
+              if (ws.myPermissions) {
+                setGroupPermissionsByConv((prev) => ({
+                  ...prev,
+                  [permConv.id]: ws.myPermissions,
+                }));
+              }
+              if (Array.isArray(ws.channels)) {
+                setConversations((prev) =>
+                  prev.map((c) => (c.id === permConv.id ? { ...c, channels: ws.channels } : c))
+                );
+              }
+            }}
+          />
+        );
+      })()}
+
+      {communityOverviewGroup && (
+        <CommunityOverviewModal
+          group={communityOverviewGroup}
+          myPermissions={groupPermissionsByConv[communityOverviewGroup.id] ?? null}
+          isOwner={
+            communityOverviewGroup.created_by === profile.id ||
+            communityOverviewGroup.members?.find((m) => m.user_id === profile.id)?.role ===
+              'owner'
+          }
+          totalMembers={communityOverviewGroup.members?.length ?? 1}
+          onlineCount={
+            communityOverviewGroup.members?.filter(
+              (m) => m.profile?.status === 'online' || m.user_id === profile.id
+            ).length ?? 1
+          }
+          developerMode={developerMode}
+          hideMutedChannels={Boolean(hideMutedChannelsByConv[communityOverviewGroup.id])}
+          onClose={() => setCommunityOverviewGroupId(null)}
+          onBoost={() => handleBoostCommunity(communityOverviewGroup)}
+          onInvite={() => handleCopyInviteLink(communityOverviewGroup)}
+          onNotifications={() => {
+            const targetId = communityOverviewGroup.id;
+            setCommunityOverviewGroupId(null);
+            setGroupSettingsInitialSection('notifications');
+            setSettingsGroupId(targetId);
+          }}
+          onOpenSettings={(section) => {
+            const targetId = communityOverviewGroup.id;
+            setCommunityOverviewGroupId(null);
+            setGroupSettingsInitialSection((section as GroupSettingsSectionId) || 'menu');
+            setSettingsGroupId(targetId);
+          }}
+          onOpenEvents={() => {
+            const targetId = communityOverviewGroup.id;
+            setCommunityOverviewGroupId(null);
+            setCommunityEventsInitialCreate(false);
+            setCommunityEventsGroupId(targetId);
+          }}
+          onMarkAsRead={() => {
+            const chId = resolveActiveChannelId(communityOverviewGroup.id);
+            if (chId) {
+              void api.markChannelRead(chId, profile.id).catch(() => {});
+            }
+            setGlobalNotice('Marked community channels as read.');
+          }}
+          onCreateChannel={() => {
+            const targetId = communityOverviewGroup.id;
+            setCommunityOverviewGroupId(null);
+            setGroupSettingsInitialSection('channels');
+            setSettingsGroupId(targetId);
+          }}
+          onCreateCategory={() => {
+            const targetId = communityOverviewGroup.id;
+            setCommunityOverviewGroupId(null);
+            setGroupSettingsInitialSection('channels');
+            setSettingsGroupId(targetId);
+          }}
+          onCreateEvent={() => {
+            const targetId = communityOverviewGroup.id;
+            setCommunityOverviewGroupId(null);
+            setCommunityEventsInitialCreate(true);
+            setCommunityEventsGroupId(targetId);
+          }}
+          onEditProfile={() => {
+            const targetId = communityOverviewGroup.id;
+            setCommunityOverviewGroupId(null);
+            setGroupSettingsInitialSection('personalization');
+            setSettingsGroupId(targetId);
+          }}
+          onToggleHideMuted={(next) => handleToggleHideMuted(communityOverviewGroup.id, next)}
+          onUpdatePrivacyToggle={async (key, next) => {
+            try {
+              await api.patchGroupSettings(communityOverviewGroup.id, { [key]: next });
+              await loadWorkspaceData(profile.id);
+            } catch (err) {
+              setGlobalNotice(api.extractApiErrorMessage(err, 'Unable to update privacy setting.'));
+            }
+          }}
+          onReportCommunity={() => {
+            void api
+              .submitReport({
+                reporterId: profile.id,
+                conversationId: communityOverviewGroup.id,
+                reason: 'Community reported from overview screen',
+              })
+              .then(() => setGlobalNotice('Community reported to moderation queue.'))
+              .catch((err) =>
+                setGlobalNotice(api.extractApiErrorMessage(err, 'Unable to submit report.'))
+              );
+          }}
+          onOpenSecurity={() => {
+            const targetId = communityOverviewGroup.id;
+            setCommunityOverviewGroupId(null);
+            setGroupSettingsInitialSection('security');
+            setSettingsGroupId(targetId);
+          }}
+        />
+      )}
+
+      {communityEventsGroup && (
+        <CommunityEventsModal
+          groupId={communityEventsGroup.id}
+          groupName={communityEventsGroup.name || 'Community'}
+          canManageEvents={
+            communityEventsGroup.created_by === profile.id ||
+            ['owner', 'admin'].includes(
+              communityEventsGroup.members?.find((m) => m.user_id === profile.id)?.role || ''
+            ) ||
+            Boolean(groupPermissionsByConv[communityEventsGroup.id]?.manage_events)
+          }
+          initialShowCreate={communityEventsInitialCreate}
+          onClose={() => {
+            setCommunityEventsGroupId(null);
+            setCommunityEventsInitialCreate(false);
+          }}
+        />
+      )}
 
       <ForwardMessageModal
         open={Boolean(forwardingMessage)}
@@ -1868,6 +2695,27 @@ export default function App() {
       <MediaLightboxModal media={lightboxMedia} onClose={() => setLightboxMedia(null)} />
 
       <CallOverlay session={callSession} currentUser={profile} />
+
+      <AnimatePresence>
+        {shardsOpen && (
+          <motion.div
+            key="shards-overlay"
+            initial={motionPrefs.reducedMotion ? false : { opacity: 0, y: 18 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={motionPrefs.reducedMotion ? undefined : { opacity: 0, y: 18 }}
+            transition={{ duration: motionPrefs.reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="fixed inset-0 z-[60] bg-[#050608]"
+          >
+            <ShardsView
+              profile={profile}
+              shardsState={shardsState}
+              reducedMotion={motionPrefs.reducedMotion}
+              onClose={() => setShardsOpen(false)}
+              onRefreshState={refreshShardsState}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

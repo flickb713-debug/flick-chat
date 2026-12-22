@@ -9,7 +9,10 @@ import { cert, getApps as getAdminApps, initializeApp as initializeAdminApp } fr
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { SignJWT } from 'jose';
 import { createGroupsRouter } from './server/groupsRouter.ts';
+import { createMediaRouter } from './server/mediaRouter.ts';
+import { createShardsRouter } from './server/shardsRouter.ts';
 import { createShopRouter } from './server/shopRouter.ts';
+import { findCountryByCode } from './src/data/countries.ts';
 
 export interface VerifiedFirebaseUser {
   uid: string;
@@ -526,6 +529,42 @@ function isMissingDobColumnError(err: unknown): boolean {
   );
 }
 
+function isMissingCountryColumnError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const obj = err as { code?: unknown; message?: unknown };
+  const code = typeof obj.code === 'string' ? obj.code : '';
+  const msg = typeof obj.message === 'string' ? obj.message.toLowerCase() : '';
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    ((msg.includes('country_code') || msg.includes('country')) &&
+      (msg.includes('column') || msg.includes('schema cache')))
+  );
+}
+
+function sanitizeCountrySelection(
+  rawCode: unknown,
+  rawName?: unknown
+): { provided: boolean; valid: boolean; code: string | null; name: string | null; reason: string | null } {
+  const hasCode = rawCode !== undefined && rawCode !== null && String(rawCode).trim() !== '';
+  const hasName = rawName !== undefined && rawName !== null && String(rawName).trim() !== '';
+  if (!hasCode && !hasName) {
+    return { provided: false, valid: true, code: null, name: null, reason: null };
+  }
+  const codeStr = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
+  const match = findCountryByCode(codeStr);
+  if (!match) {
+    return {
+      provided: true,
+      valid: false,
+      code: null,
+      name: null,
+      reason: 'Please select a valid country from the list.',
+    };
+  }
+  return { provided: true, valid: true, code: match.code, name: match.name, reason: null };
+}
+
 export async function findTakenUsernamesCaseInsensitive(
   supabaseAdmin: SupabaseClient,
   candidates: string[]
@@ -684,10 +723,21 @@ function normalizeProfileRow<T extends Record<string, unknown>>(row: T): T {
       : typeof prefsShop?.shards === 'number' && Number.isFinite(prefsShop.shards)
       ? prefsShop.shards
       : 0;
+  const existingCountryCode =
+    typeof row.country_code === 'string' ? row.country_code.trim().toUpperCase() : '';
+  const prefsCountryCode =
+    typeof prefs?.country_code === 'string' ? prefs.country_code.trim().toUpperCase() : '';
+  const existingCountry = typeof row.country === 'string' ? row.country.trim() : '';
+  const prefsCountry = typeof prefs?.country === 'string' ? prefs.country.trim() : '';
+  const resolvedCountryCode = existingCountryCode || prefsCountryCode || null;
+  const resolvedCountryInfo = findCountryByCode(resolvedCountryCode);
+
   return {
     ...row,
     username: existingUsername || prefsUsername || null,
     date_of_birth: existingDob || prefsDob || null,
+    country_code: resolvedCountryInfo?.code ?? resolvedCountryCode,
+    country: existingCountry || prefsCountry || resolvedCountryInfo?.name || null,
     equipped_decoration_id: existingDecoration || prefsDecoration || null,
     equipped_profile_effect_id: existingProfileEffect || prefsProfileEffect || null,
     coins,
@@ -861,7 +911,7 @@ export function createApiRouter(
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, Accept, X-Requested-With'
+        'Content-Type, Authorization, Accept, X-Requested-With, X-Media-Kind, X-Media-Title, X-Media-Category, X-Media-Pack, X-Media-File-Name, X-Media-Public'
       );
       res.setHeader('Access-Control-Max-Age', '86400');
       if (req.method === 'OPTIONS') {
@@ -872,7 +922,14 @@ export function createApiRouter(
     next();
   });
 
-  router.use(express.json({ limit: '64kb' }));
+  router.use(
+    express.json({
+      limit: '64kb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
 
   const resolveSupabaseAdmin = (): SupabaseClient | null =>
     deps.supabaseAdminClient !== undefined ? deps.supabaseAdminClient : getSupabaseAdminClient();
@@ -1089,6 +1146,8 @@ export function createApiRouter(
       username?: unknown;
       gender?: unknown;
       dateOfBirth?: unknown;
+      country?: unknown;
+      countryCode?: unknown;
       avatarUrl?: unknown;
     };
 
@@ -1096,6 +1155,11 @@ export function createApiRouter(
       const dobCheck = sanitizeDateOfBirth(body.dateOfBirth);
       if (!dobCheck.valid) {
         res.status(400).json({ error: dobCheck.reason || 'Invalid date of birth.' });
+        return;
+      }
+      const countryCheck = sanitizeCountrySelection(body.countryCode, body.country);
+      if (!countryCheck.valid) {
+        res.status(400).json({ error: countryCheck.reason || 'Invalid country selection.' });
         return;
       }
 
@@ -1113,10 +1177,11 @@ export function createApiRouter(
 
       // 2. Non-destructive migration link: if an existing pre-migration profile shares a verified email, bind firebase_uid without altering id/chats/friends
       if (!profile && fbUser.email && fbUser.emailVerified) {
+        const escapedEmail = fbUser.email.trim().toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`);
         const { data: existingByEmail, error: emailErr } = await supabaseAdmin
           .from('profiles')
           .select('*')
-          .ilike('email', fbUser.email)
+          .ilike('email', escapedEmail)
           .is('firebase_uid', null)
           .maybeSingle();
 
@@ -1178,6 +1243,9 @@ export function createApiRouter(
           system: true,
           ...(requestedUsername ? { username: requestedUsername } : {}),
           ...(dobCheck.value ? { date_of_birth: dobCheck.value } : {}),
+          ...(countryCheck.code && countryCheck.name
+            ? { country_code: countryCheck.code, country: countryCheck.name }
+            : {}),
         };
 
         const insertPayload: Record<string, unknown> = {
@@ -1195,6 +1263,9 @@ export function createApiRouter(
           notification_prefs: defaultNotifPrefs,
           ...(requestedUsername && hasUsernameColumn ? { username: requestedUsername } : {}),
           ...(dobCheck.value ? { date_of_birth: dobCheck.value } : {}),
+          ...(countryCheck.code && countryCheck.name
+            ? { country_code: countryCheck.code, country: countryCheck.name }
+            : {}),
         };
 
         let insertRes = await supabaseAdmin
@@ -1203,7 +1274,7 @@ export function createApiRouter(
           .select('*')
           .single();
 
-        for (let retry = 0; retry < 2 && insertRes.error; retry++) {
+        for (let retry = 0; retry < 3 && insertRes.error; retry++) {
           let adjusted = false;
           if (isMissingUsernameColumnError(insertRes.error) && 'username' in insertPayload) {
             delete insertPayload.username;
@@ -1211,6 +1282,14 @@ export function createApiRouter(
           }
           if (isMissingDobColumnError(insertRes.error) && 'date_of_birth' in insertPayload) {
             delete insertPayload.date_of_birth;
+            adjusted = true;
+          }
+          if (
+            isMissingCountryColumnError(insertRes.error) &&
+            ('country' in insertPayload || 'country_code' in insertPayload)
+          ) {
+            delete insertPayload.country;
+            delete insertPayload.country_code;
             adjusted = true;
           }
           if (!adjusted) break;
@@ -1487,8 +1566,29 @@ export function createApiRouter(
       updatePayload.date_of_birth = dobCheck.value;
     }
 
+    let parsedCountry: { code: string | null; name: string | null } | undefined;
+    if ('country_code' in raw || 'countryCode' in raw || 'country' in raw) {
+      const countryCheck = sanitizeCountrySelection(
+        raw.country_code ?? raw.countryCode,
+        raw.country
+      );
+      if (!countryCheck.valid) {
+        res.status(400).json({ error: countryCheck.reason || 'Invalid country selection.' });
+        return;
+      }
+      if (countryCheck.provided) {
+        parsedCountry = { code: countryCheck.code, name: countryCheck.name };
+        updatePayload.country_code = countryCheck.code;
+        updatePayload.country = countryCheck.name;
+      }
+    }
+
     try {
-      if ((raw.notification_prefs && typeof raw.notification_prefs === 'object') || parsedDob !== undefined) {
+      if (
+        (raw.notification_prefs && typeof raw.notification_prefs === 'object') ||
+        parsedDob !== undefined ||
+        parsedCountry !== undefined
+      ) {
         const { data: currentRow } = await supabaseAdmin
           .from('profiles')
           .select('notification_prefs')
@@ -1515,6 +1615,15 @@ export function createApiRouter(
             delete mergedPrefs.date_of_birth;
           }
         }
+        if (parsedCountry !== undefined) {
+          if (parsedCountry.code && parsedCountry.name) {
+            mergedPrefs.country_code = parsedCountry.code;
+            mergedPrefs.country = parsedCountry.name;
+          } else {
+            delete mergedPrefs.country_code;
+            delete mergedPrefs.country;
+          }
+        }
         updatePayload.notification_prefs = mergedPrefs;
       }
 
@@ -1525,8 +1634,21 @@ export function createApiRouter(
         .select('*')
         .single();
 
-      if (updateRes.error && isMissingDobColumnError(updateRes.error) && 'date_of_birth' in updatePayload) {
-        delete updatePayload.date_of_birth;
+      for (let retry = 0; retry < 2 && updateRes.error; retry++) {
+        let adjusted = false;
+        if (isMissingDobColumnError(updateRes.error) && 'date_of_birth' in updatePayload) {
+          delete updatePayload.date_of_birth;
+          adjusted = true;
+        }
+        if (
+          isMissingCountryColumnError(updateRes.error) &&
+          ('country' in updatePayload || 'country_code' in updatePayload)
+        ) {
+          delete updatePayload.country;
+          delete updatePayload.country_code;
+          adjusted = true;
+        }
+        if (!adjusted) break;
         updateRes = await supabaseAdmin
           .from('profiles')
           .update(updatePayload)
@@ -2402,6 +2524,22 @@ export function createApiRouter(
       authMiddleware,
       resolveSupabaseAdmin,
       isVerifiedPlatformAdmin: isVerifiedPrimeFlickOwner,
+    })
+  );
+
+  router.use(
+    '/shards',
+    createShardsRouter({
+      authMiddleware,
+      resolveSupabaseAdmin,
+    })
+  );
+
+  router.use(
+    '/media',
+    createMediaRouter({
+      authMiddleware,
+      resolveSupabaseAdmin,
     })
   );
 

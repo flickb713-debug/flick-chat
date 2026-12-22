@@ -1,24 +1,34 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   BadgeCheck,
+  Bell,
+  CalendarDays,
   Camera,
   CheckCheck,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   FileText,
+  Film,
   Flag,
   Forward,
   Hash,
   Headphones,
   HeadphoneOff,
   Image as ImageIcon,
+  Link2,
+  ListTree,
   Lock,
   Megaphone,
   Mic,
   MicOff,
+  MoreVertical,
   Paperclip,
   Pencil,
   Phone,
@@ -26,6 +36,7 @@ import {
   Pin,
   Plus,
   Radio,
+  RefreshCw,
   Reply,
   Search,
   Send,
@@ -33,14 +44,18 @@ import {
   Shield,
   Smile,
   SmilePlus,
+  Sparkles,
   Square,
+  Sticker,
   Trash2,
   Users,
   Video,
   Volume2,
   X,
+  Zap,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
+import { ChatMediaPicker, type MediaPickerTab } from './ChatMediaPicker';
 import { VoiceMessageBubble } from './VoiceMessageBubble';
 import { isNativeAndroid, pickNativeImageAsFile } from '../lib/capacitorBridge';
 import { formatBytes, formatClockTime, formatDuration, isSafeMediaUrl } from '../lib/validation';
@@ -56,14 +71,27 @@ import { computeMessageSeenState } from '../lib/readReceipts';
 import type {
   Conversation,
   Friendship,
+  GroupCategory,
   GroupChannel,
   Message,
   Profile,
+  ShardsStatePayload,
   VoiceParticipant,
 } from '../types/flick';
 
 const QUICK_REACTIONS = ['🔥', '❤️', '⚡', '🎮', '👑', '😂'];
 const COMPOSER_EMOJIS = ['🔥', '🎮', '⚡', '🏆', '❤️', '😂', '💀', '👀', 'GG', '💯'];
+const SLASH_COMMANDS = [
+  { cmd: '/help', desc: 'Show all available community commands' },
+  { cmd: '/invite', desc: 'Get this community invite code' },
+  { cmd: '/profile', desc: 'Show community summary and your role' },
+  { cmd: '/rules', desc: 'Display community member rules' },
+  { cmd: '/poll Question | Option 1 | Option 2', desc: 'Post a community poll' },
+  { cmd: '/announce ', desc: 'Post an official announcement (staff)' },
+  { cmd: '/clear 10', desc: 'Clear recent messages (mod)' },
+  { cmd: '/slowmode 15', desc: 'Set slowmode in seconds (admin)' },
+  { cmd: '/memberinfo ', desc: 'Inspect a community member' },
+];
 
 interface ChatThreadProps {
   conversation: Conversation;
@@ -79,16 +107,41 @@ interface ChatThreadProps {
   isDeafened: boolean;
   isSpeaking: boolean;
   reducedMotion: boolean;
+  shardsState?: ShardsStatePayload | null;
+  onOpenShards?: () => void;
   channels?: GroupChannel[];
+  categories?: GroupCategory[];
   activeChannelId?: string | null;
+  hideMutedChannels?: boolean;
+  canManageSettings?: boolean;
+  onToggleCategoryCollapsed?: (categoryId: string, nextCollapsed: boolean) => void;
   onSelectChannel?: (channelId: string) => void;
+  onManageChannelPermissions?: (channel: GroupChannel) => void;
+  onManageCategoryPermissions?: (category: GroupCategory) => void;
+  onDuplicateChannel?: (channel: GroupChannel) => Promise<void> | void;
+  onDeleteChannel?: (channel: GroupChannel) => Promise<void> | void;
+  onSyncCategoryPermissions?: (category: GroupCategory) => Promise<void> | void;
+  onDeleteCategory?: (category: GroupCategory) => Promise<void> | void;
+  onMoveCategory?: (categoryId: string, direction: 'up' | 'down') => Promise<void> | void;
+  onMoveChannel?: (channelId: string, direction: 'up' | 'down') => Promise<void> | void;
+  onOpenCommunityOverview?: () => void;
+  onOpenCommunityEvents?: () => void;
+  onBoostCommunity?: () => Promise<void> | void;
+  onCopyInviteLink?: () => void;
+  onCreateChannel?: () => void;
+  onCreateCategory?: () => void;
+  onRefreshChannels?: () => Promise<void> | void;
+  onExecuteCommand?: (command: string, channelId?: string | null) => Promise<{ message: string; clearedIds?: string[] } | void>;
   onBack?: () => void;
   onLoadOlder: () => Promise<void>;
   onSendMessage: (params: {
     content: string;
-    messageType?: 'text' | 'announcement';
+    messageType?: 'text' | 'announcement' | 'gif' | 'sticker';
+    mediaUrl?: string | null;
+    mediaTitle?: string | null;
     replyToId?: string | null;
     attachmentFile?: File | null;
+    onUploadProgress?: (percent: number) => void;
     voiceBlob?: { file: File; durationSeconds: number; waveformPeaks?: number[] } | null;
     channelId?: string | null;
   }) => Promise<void>;
@@ -116,6 +169,8 @@ function channelIcon(ch: GroupChannel) {
       return <Megaphone className="w-3.5 h-3.5 shrink-0" />;
     case 'media':
       return <ImageIcon className="w-3.5 h-3.5 shrink-0" />;
+    case 'memes':
+      return <SmilePlus className="w-3.5 h-3.5 shrink-0" />;
     case 'staff':
       return <Lock className="w-3.5 h-3.5 shrink-0" />;
     case 'voice':
@@ -139,9 +194,31 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   isDeafened,
   isSpeaking,
   reducedMotion,
+  shardsState,
+  onOpenShards,
   channels = [],
+  categories = [],
   activeChannelId = null,
+  hideMutedChannels = false,
+  canManageSettings,
+  onToggleCategoryCollapsed,
   onSelectChannel,
+  onManageChannelPermissions,
+  onManageCategoryPermissions,
+  onDuplicateChannel,
+  onDeleteChannel,
+  onSyncCategoryPermissions,
+  onDeleteCategory,
+  onMoveCategory,
+  onMoveChannel,
+  onOpenCommunityOverview,
+  onOpenCommunityEvents,
+  onBoostCommunity,
+  onCopyInviteLink,
+  onCreateChannel,
+  onCreateCategory,
+  onRefreshChannels,
+  onExecuteCommand,
   onBack,
   onLoadOlder,
   onSendMessage,
@@ -169,12 +246,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [attachment, setAttachment] = useState<File | null>(null);
   const [attachmentPreview, setAttachmentPreview] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [pinsOpen, setPinsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [emojiOpen, setEmojiOpen] = useState(false);
+  const [mediaPickerTab, setMediaPickerTab] = useState<MediaPickerTab>('gif');
   const [isAnnouncement, setIsAnnouncement] = useState(false);
   const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
@@ -196,6 +275,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const recordedVoiceUrlRef = useRef<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const docInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -217,8 +297,64 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     myMember?.role === 'admin' ||
     myMember?.role === 'moderator';
   const canPostAnnouncements = isStaff || Boolean(myMember?.can_post_announcements);
+  const showSettingsButton =
+    isGroup &&
+    (typeof canManageSettings === 'boolean'
+      ? canManageSettings
+      : isStaff || conversation.created_by === currentUser.id);
 
-  const groupChannels = isGroup ? channels : [];
+  const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem('flick_collapsed_cats_v1');
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [commandNotice, setCommandNotice] = useState<string | null>(null);
+  const [communityBarOpen, setCommunityBarOpen] = useState(true);
+  const [channelsExpanded, setChannelsExpanded] = useState(true);
+  const [mobileChannelDrawerOpen, setMobileChannelDrawerOpen] = useState(false);
+  const [refreshingChannels, setRefreshingChannels] = useState(false);
+  const [contextMenuTarget, setContextMenuTarget] = useState<
+    { type: 'category'; cat: GroupCategory } | { type: 'channel'; ch: GroupChannel } | null
+  >(null);
+
+  useEffect(() => {
+    if (!contextMenuTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenuTarget(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [contextMenuTarget]);
+
+  const isCategoryCollapsed = (cat: GroupCategory): boolean => {
+    if (Object.prototype.hasOwnProperty.call(collapsedCategories, cat.id)) {
+      return Boolean(collapsedCategories[cat.id]);
+    }
+    return Boolean(cat.is_collapsed_default ?? cat.is_collapsed ?? false);
+  };
+
+  const toggleCategoryCollapsed = (cat: GroupCategory) => {
+    const next = !isCategoryCollapsed(cat);
+    setCollapsedCategories((prev) => {
+      const updated = { ...prev, [cat.id]: next };
+      try {
+        localStorage.setItem('flick_collapsed_cats_v1', JSON.stringify(updated));
+      } catch {
+        // ignore storage quota errors
+      }
+      return updated;
+    });
+    onToggleCategoryCollapsed?.(cat.id, next);
+  };
+
+  const groupChannels = useMemo(() => {
+    if (!isGroup) return [];
+    if (!hideMutedChannels) return channels;
+    return channels.filter((c) => c.slug === 'general' || !c.is_readonly);
+  }, [isGroup, channels, hideMutedChannels]);
   const activeChannel =
     groupChannels.find((c) => c.id === activeChannelId) ??
     groupChannels.find((c) => c.channel_type !== 'voice') ??
@@ -312,15 +448,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const title = isGroup
     ? conversation.name || 'Squad Group'
     : effectivePeer?.display_name || effectivePeer?.username || '';
+  const memberCount = conversation.members?.length ?? 1;
   const onlineCount = isGroup
     ? (conversation.members ?? []).filter(
-        (m) => m.profile?.status && m.profile.status !== 'offline'
+        (m) => (m.profile?.status && m.profile.status !== 'offline') || m.user_id === currentUser.id
       ).length
     : 0;
   const subtitle = isGroup
-    ? `${conversation.members?.length ?? 1} members · ${onlineCount} online${
-        activeChannel ? ` · #${activeChannel.name}` : ''
-      }`
+    ? `${memberCount} ${memberCount === 1 ? 'member' : 'members'} · ${onlineCount} online`
     : effectivePeer?.username
     ? `@${effectivePeer.username}`
     : '';
@@ -401,6 +536,19 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     );
   }, [messages, searchQuery]);
 
+  const pendingReadIdsRef = useRef<Set<string>>(new Set());
+  const flushReadTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (flushReadTimerRef.current !== null) {
+        window.clearTimeout(flushReadTimerRef.current);
+        flushReadTimerRef.current = null;
+      }
+      pendingReadIdsRef.current.clear();
+    };
+  }, [conversation.id, activeChannelId]);
+
   // Mark incoming messages as read only when the conversation is visible and
   // each message actually enters the user's viewport.
   useEffect(() => {
@@ -410,26 +558,23 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     const root = scrollContainerRef.current;
     if (!root) return;
 
-    const pendingIds = new Set<string>();
-    let flushTimer: number | null = null;
-
     const flush = () => {
-      flushTimer = null;
-      if (pendingIds.size === 0) return;
+      flushReadTimerRef.current = null;
+      if (pendingReadIdsRef.current.size === 0) return;
       if (document.visibilityState !== 'visible') {
-        pendingIds.clear();
+        pendingReadIdsRef.current.clear();
         return;
       }
-      const batch = Array.from(pendingIds);
-      pendingIds.clear();
+      const batch = Array.from(pendingReadIdsRef.current);
+      pendingReadIdsRef.current.clear();
       onMessagesViewedRef.current?.(batch);
     };
 
     const queueViewed = (msgId: string) => {
       if (document.visibilityState !== 'visible') return;
-      pendingIds.add(msgId);
-      if (flushTimer === null) {
-        flushTimer = window.setTimeout(flush, 100);
+      pendingReadIdsRef.current.add(msgId);
+      if (flushReadTimerRef.current === null) {
+        flushReadTimerRef.current = window.setTimeout(flush, 80);
       }
     };
 
@@ -446,7 +591,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           }
         }
       },
-      { root, threshold: 0.35 }
+      { root, threshold: 0.2 }
     );
 
     const observeUnreadMessages = () => {
@@ -490,30 +635,30 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     };
 
     observeUnreadMessages();
-    const initialScanTimer = window.setTimeout(checkVisibleUnread, 150);
+    checkVisibleUnread();
+    const initialScanTimer = window.setTimeout(checkVisibleUnread, 180);
 
     const handleScroll = () => {
       checkVisibleUnread();
     };
     root.addEventListener('scroll', handleScroll, { passive: true });
 
-    const handleVisibilityChange = () => {
+    const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
         observer.disconnect();
         observeUnreadMessages();
         checkVisibleUnread();
       }
     };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
 
     return () => {
       observer.disconnect();
       root.removeEventListener('scroll', handleScroll);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
       window.clearTimeout(initialScanTimer);
-      if (flushTimer !== null) {
-        window.clearTimeout(flushTimer);
-      }
     };
   }, [filteredMessages, currentUser.id, conversation.id, activeChannelId, isVisible]);
 
@@ -591,6 +736,25 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     ) {
       return;
     }
+    // Functional slash command interception in communities
+    if (isGroup && draft.trim().startsWith('/') && !attachment && !recordedVoice && onExecuteCommand) {
+      setSending(true);
+      setSendError(null);
+      setCommandNotice(null);
+      try {
+        const result = await onExecuteCommand(draft.trim(), activeChannel?.id ?? null);
+        if (result?.message) {
+          setCommandNotice(result.message);
+        }
+        setDraft('');
+      } catch (err) {
+        setSendError(extractApiErrorMessage(err, 'Command failed.'));
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
     setSending(true);
     setSendError(null);
     try {
@@ -604,6 +768,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             : 'text',
         replyToId: replyTo?.id ?? null,
         attachmentFile: attachment,
+        onUploadProgress: (pct) => setUploadProgress(pct),
         voiceBlob: recordedVoice
           ? {
               file: recordedVoice.file,
@@ -616,11 +781,13 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       setDraft('');
       setReplyTo(null);
       setAttachment(null);
+      setUploadProgress(null);
       discardRecordedVoice();
       setIsAnnouncement(false);
       setEmojiOpen(false);
     } catch (err) {
       setSendError(extractApiErrorMessage(err, 'Failed to send message.'));
+      setUploadProgress(null);
     } finally {
       setSending(false);
     }
@@ -662,246 +829,760 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       (attachment.type.startsWith('video/') || /\.(mp4|m4v|webm|mov)$/i.test(attachment.name))
   );
 
-  return (
-    <div className="flex flex-col h-full bg-[#050505] relative">
-      {isGroup && isSafeMediaUrl(conversation.banner_url) && (
-        <div className="relative h-20 w-full overflow-hidden border-b border-[#292929] shrink-0">
-          <img
-            src={conversation.banner_url!}
-            alt={`${title} banner`}
-            referrerPolicy="no-referrer"
-            className="w-full h-full object-cover opacity-55"
-          />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#050505] via-black/50 to-transparent" />
-        </div>
-      )}
+  const boostLevel = conversation.boost_level ?? 0;
+  const boostCount = conversation.boost_count ?? 0;
+  const boostTarget = boostLevel >= 2 ? 14 : boostLevel >= 1 ? 7 : 2;
+  const boostProgressPct = Math.min(100, Math.round((boostCount / boostTarget) * 100));
 
-      {/* Header */}
-      <header
-        className={`px-3 sm:px-5 py-3 border-b flex items-center justify-between gap-2 sm:gap-3 shrink-0 ${
-          isPrivateDm
-            ? 'border-white/[0.08] bg-[#0A0A0C]/95 backdrop-blur-md'
-            : 'border-[#292929] bg-[#0A0A0A]'
-        }`}
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          {onBack && (
-            <button
-              type="button"
-              onClick={onBack}
-              aria-label="Back to home"
-              className={`${
-                isPrivateDm ? 'flex' : 'lg:hidden flex'
-              } min-h-[44px] min-w-[44px] items-center justify-center rounded-2xl bg-[#121216] border border-white/[0.08] hover:border-[#DC2626]/50 text-white press-scale cursor-pointer shrink-0`}
-            >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
-          )}
-
+  const renderChannelRow = (ch: GroupChannel, closeDrawerOnSelect = false) => {
+    const isVoice = ch.channel_type === 'voice';
+    const isActive = isVoice ? voiceOpen || inVoiceRoom : activeChannel?.id === ch.id;
+    return (
+      <div key={ch.id} className="space-y-1">
+        <div
+          className={`min-h-[38px] rounded-[14px] border flex items-center transition-colors ${
+            isActive
+              ? 'bg-white border-white text-black'
+              : 'bg-[#101013] border-white/10 text-neutral-300 hover:text-white hover:border-white/25'
+          }`}
+        >
           <button
             type="button"
             onClick={() => {
-              if (!isGroup && effectivePeer) onOpenProfile(effectivePeer);
-              else if (isGroup) onOpenGroupSettings();
+              if (isVoice) setVoiceOpen((v) => !v);
+              else onSelectChannel?.(ch.id);
+              if (closeDrawerOnSelect) setMobileChannelDrawerOpen(false);
             }}
-            className="flex items-center gap-3 min-w-0 text-left cursor-pointer group"
+            className="flex-1 min-w-0 min-h-[38px] pl-3 pr-2 text-xs font-semibold flex items-center gap-2 text-left cursor-pointer press-scale"
           >
-            {loadingPeer && !effectivePeer ? (
-              <div className="w-11 h-11 rounded-full fc-skeleton border border-white/[0.08] shrink-0" />
-            ) : (
-              <Avatar
-                src={isGroup ? conversation.icon_url : effectivePeer?.avatar_url}
-                name={title || 'Player'}
-                size="md"
-                shape={isPrivateDm ? 'circle' : 'rounded'}
-                status={isGroup ? undefined : peerEffectiveStatus}
-                showStatus={!isGroup}
-                ring={isGroup && voiceParticipants.length > 0}
-                decorationId={isGroup ? null : effectivePeer?.equipped_decoration_id}
-              />
+            {channelIcon(ch)}
+            <span className="truncate">{ch.name}</span>
+            {ch.is_private && !isActive && <Lock className="w-3 h-3 text-neutral-500 shrink-0" />}
+            {isVoice && voiceParticipants.length > 0 && (
+              <span
+                className={`ml-auto text-[10px] font-mono-tabular ${
+                  isActive ? 'text-black/70' : 'text-neutral-400'
+                }`}
+              >
+                {voiceParticipants.length}
+              </span>
             )}
-            <div className="min-w-0">
-              {loadingPeer && !effectivePeer ? (
-                <div className="space-y-1.5 py-1">
-                  <div className="h-4 w-28 rounded-md fc-skeleton" />
-                  <div className="h-3 w-16 rounded-md fc-skeleton" />
-                </div>
-              ) : (
-                <>
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <h2 className="font-display text-base sm:text-lg font-bold text-white truncate group-hover:text-[#E51E2A] transition-colors">
-                      {title}
-                    </h2>
-                    {isGroup && conversation.is_verified && (
-                      <BadgeCheck
-                        aria-label="Verified community"
-                        className="w-4 h-4 text-[#FF3333] shrink-0"
-                      />
+          </button>
+          {showSettingsButton && (
+            <button
+              type="button"
+              onClick={() => setContextMenuTarget({ type: 'channel', ch })}
+              aria-label={`Channel options for ${ch.name}`}
+              className={`h-7 w-7 mr-1 rounded-lg flex items-center justify-center cursor-pointer shrink-0 ${
+                isActive
+                  ? 'text-black/70 hover:text-black hover:bg-black/10'
+                  : 'text-neutral-500 hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <MoreVertical className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+        {isVoice && voiceParticipants.length > 0 && (
+          <div className="pl-6 space-y-1">
+            {voiceParticipants.slice(0, 4).map((vp) => (
+              <div
+                key={vp.user_id}
+                className="flex items-center gap-2 py-0.5 text-[11px] text-neutral-400"
+              >
+                <Avatar
+                  src={vp.profile?.avatar_url}
+                  name={vp.profile?.display_name || 'Member'}
+                  size="xs"
+                />
+                <span className="truncate">{vp.profile?.display_name || 'Member'}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderChannelTree = (closeDrawerOnSelect = false) => (
+    <div className="space-y-3">
+      {groupChannels.length === 0 ? (
+        <div className="rounded-[18px] bg-[#0E0E11] border border-white/12 p-3.5 text-center space-y-2.5">
+          <p className="text-xs font-semibold text-white">No channels loaded yet</p>
+          <p className="text-[11px] text-neutral-400 leading-relaxed">
+            Sync channels or create your first channel in this community.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {onRefreshChannels && (
+              <button
+                type="button"
+                disabled={refreshingChannels}
+                onClick={() => {
+                  setRefreshingChannels(true);
+                  void Promise.resolve(onRefreshChannels()).finally(() =>
+                    setRefreshingChannels(false)
+                  );
+                }}
+                className="min-h-[36px] px-3 rounded-[12px] bg-white text-black text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingChannels ? 'animate-spin' : ''}`} />
+                Load Default Channels
+              </button>
+            )}
+            {showSettingsButton && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (closeDrawerOnSelect) setMobileChannelDrawerOpen(false);
+                  if (onCreateChannel) onCreateChannel();
+                  else onOpenGroupSettings();
+                }}
+                className="min-h-[36px] px-3 rounded-[12px] bg-[#16161B] border border-white/15 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Create Channel
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          {categories.map((cat) => {
+            const catChs = groupChannels.filter((c) => c.category_id === cat.id);
+            const collapsed = isCategoryCollapsed(cat);
+            return (
+              <div key={cat.id} className="space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <button
+                    type="button"
+                    onClick={() => toggleCategoryCollapsed(cat)}
+                    aria-expanded={!collapsed}
+                    className="flex-1 min-w-0 min-h-[28px] px-1 rounded-lg text-[10px] font-bold uppercase tracking-wider text-neutral-400 hover:text-white flex items-center gap-1.5 text-left cursor-pointer"
+                  >
+                    {collapsed ? (
+                      <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">{cat.name}</span>
+                    {cat.is_private && <Lock className="w-3 h-3 text-neutral-500 shrink-0" />}
+                  </button>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    {showSettingsButton && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (closeDrawerOnSelect) setMobileChannelDrawerOpen(false);
+                          if (onCreateChannel) onCreateChannel();
+                          else onOpenGroupSettings();
+                        }}
+                        aria-label={`Add channel to ${cat.name}`}
+                        className="h-6 w-6 rounded-md text-neutral-500 hover:text-white hover:bg-white/10 flex items-center justify-center cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {showSettingsButton && (
+                      <button
+                        type="button"
+                        onClick={() => setContextMenuTarget({ type: 'category', cat })}
+                        aria-label={`Category options for ${cat.name}`}
+                        className="h-6 w-6 rounded-md text-neutral-500 hover:text-white hover:bg-white/10 flex items-center justify-center cursor-pointer"
+                      >
+                        <MoreVertical className="w-3.5 h-3.5" />
+                      </button>
                     )}
                   </div>
-                  {isPrivateDm ? (
-                    <div className="text-xs font-mono-tabular truncate flex items-center gap-2 text-[#9E9EA8]">
-                      {effectivePeer?.username && (
-                        <span>@{effectivePeer.username}</span>
-                      )}
-                      {effectivePeer?.username && (
-                        <span className="text-white/20">·</span>
-                      )}
-                      <span className="flex items-center gap-1.5">
-                        <span
-                          aria-hidden="true"
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            peerEffectiveStatus === 'online'
-                              ? 'bg-[#10B981]'
-                              : peerEffectiveStatus === 'away'
-                              ? 'bg-amber-400'
-                              : peerEffectiveStatus === 'dnd'
-                              ? 'bg-[#DC2626]'
-                              : 'bg-[#71717A]'
-                          }`}
-                        />
-                        <span
-                          className={
-                            peerEffectiveStatus === 'online' ? 'text-[#10B981] font-medium' : 'text-[#9E9EA8]'
-                          }
-                        >
-                          {peerStatusLabel}
-                        </span>
-                      </span>
-                    </div>
-                  ) : (
-                    <p className="text-xs text-[#B3B3B3] font-mono-tabular truncate flex items-center gap-2">
-                      {subtitle && <span>{subtitle}</span>}
-                    </p>
-                  )}
-                </>
-              )}
-            </div>
+                </div>
+                {!collapsed && catChs.length > 0 && (
+                  <div className="space-y-1.5 pl-1">
+                    {catChs.map((ch) => renderChannelRow(ch, closeDrawerOnSelect))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {groupChannels
+            .filter((c) => !c.category_id || !categories.some((cat) => cat.id === c.category_id))
+            .map((ch) => renderChannelRow(ch, closeDrawerOnSelect))}
+        </>
+      )}
+
+      {showSettingsButton && groupChannels.length > 0 && (
+        <div className="grid grid-cols-2 gap-1.5 pt-1">
+          <button
+            type="button"
+            onClick={() => {
+              if (closeDrawerOnSelect) setMobileChannelDrawerOpen(false);
+              if (onCreateChannel) onCreateChannel();
+              else onOpenGroupSettings();
+            }}
+            className="min-h-[36px] px-2.5 rounded-[12px] bg-[#121216] border border-white/12 hover:border-white/30 text-[11px] font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Channel
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (closeDrawerOnSelect) setMobileChannelDrawerOpen(false);
+              if (onCreateCategory) onCreateCategory();
+              else onOpenGroupSettings();
+            }}
+            className="min-h-[36px] px-2.5 rounded-[12px] bg-[#121216] border border-white/12 hover:border-white/30 text-[11px] font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Category
           </button>
         </div>
+      )}
+    </div>
+  );
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {isPrivateDm && (
+  const renderQuickActionsGrid = (compact = false) => (
+    <div className="grid grid-cols-4 gap-1.5">
+      <button
+        type="button"
+        onClick={() => void onBoostCommunity?.()}
+        className={`${
+          compact ? 'py-2 px-1' : 'py-2.5 px-1.5'
+        } rounded-[14px] bg-white text-black hover:bg-neutral-200 flex flex-col items-center justify-center gap-1 cursor-pointer press-scale transition-colors`}
+      >
+        <Sparkles className="w-3.5 h-3.5" />
+        <span className="text-[10px] font-bold leading-none">Boost</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => onCopyInviteLink?.()}
+        className={`${
+          compact ? 'py-2 px-1' : 'py-2.5 px-1.5'
+        } rounded-[14px] bg-[#141418] border border-white/12 hover:border-white/30 text-white flex flex-col items-center justify-center gap-1 cursor-pointer press-scale transition-colors`}
+      >
+        <Link2 className="w-3.5 h-3.5" />
+        <span className="text-[10px] font-semibold leading-none">Invite</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          if (onOpenCommunityOverview) onOpenCommunityOverview();
+          else onOpenGroupSettings();
+        }}
+        className={`${
+          compact ? 'py-2 px-1' : 'py-2.5 px-1.5'
+        } rounded-[14px] bg-[#141418] border border-white/12 hover:border-white/30 text-white flex flex-col items-center justify-center gap-1 cursor-pointer press-scale transition-colors`}
+      >
+        <Bell className="w-3.5 h-3.5" />
+        <span className="text-[10px] font-semibold leading-none">Notify</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          if (showSettingsButton) onOpenGroupSettings();
+          else if (onOpenCommunityOverview) onOpenCommunityOverview();
+        }}
+        className={`${
+          compact ? 'py-2 px-1' : 'py-2.5 px-1.5'
+        } rounded-[14px] bg-[#141418] border border-white/12 hover:border-white/30 text-white flex flex-col items-center justify-center gap-1 cursor-pointer press-scale transition-colors`}
+      >
+        <Settings className="w-3.5 h-3.5" />
+        <span className="text-[10px] font-semibold leading-none">
+          {showSettingsButton ? 'Settings' : 'Info'}
+        </span>
+      </button>
+    </div>
+  );
+
+  return (
+    <div className="flex h-full bg-[#050505] relative overflow-hidden">
+      {/* Desktop Docked Discord-Style Community Sidebar */}
+      {isGroup && (
+        <aside
+          aria-label="Community sidebar"
+          className="hidden lg:flex w-[272px] shrink-0 flex-col bg-[#070709] border-r border-white/12 overflow-y-auto"
+        >
+          {isSafeMediaUrl(conversation.banner_url) && (
+            <div className="relative h-24 w-full overflow-hidden border-b border-white/10 shrink-0">
+              <img
+                src={conversation.banner_url!}
+                alt={`${title} banner`}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover opacity-70"
+              />
+              <div className="absolute inset-0 bg-gradient-to-t from-[#070709] via-black/45 to-transparent" />
+            </div>
+          )}
+
+          <div className="p-3.5 space-y-3">
             <button
               type="button"
               onClick={() => {
-                setAttachmentMenuOpen(false);
-                setCallMenuOpen((v) => !v);
+                if (onOpenCommunityOverview) onOpenCommunityOverview();
+                else onOpenGroupSettings();
               }}
-              aria-label="Open call options"
-              aria-expanded={callMenuOpen}
-              className={`relative min-h-[44px] min-w-[44px] px-3 flex items-center justify-center rounded-2xl border transition-colors cursor-pointer press-scale ${
-                callMenuOpen
-                  ? 'bg-[#DC2626] text-white border-[#DC2626]'
-                  : 'bg-[#121216] text-white border-white/[0.08] hover:border-[#DC2626]/60'
-              }`}
+              className="w-full rounded-[18px] bg-[#0E0E12] border border-white/12 hover:border-white/25 p-3 text-left flex items-center gap-3 cursor-pointer transition-colors"
             >
-              <Phone className="w-4 h-4" />
-              <Plus className="w-3 h-3 -ml-0.5 -mt-2 text-[#DC2626] bg-white rounded-full p-[1px]" />
+              <Avatar
+                src={conversation.icon_url}
+                name={title || 'Community'}
+                size="md"
+                shape="rounded"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <p className="font-display text-sm font-bold text-white truncate">{title}</p>
+                  {conversation.is_verified && <BadgeCheck className="w-3.5 h-3.5 text-white shrink-0" />}
+                </div>
+                <p className="text-[11px] text-neutral-400 font-mono-tabular truncate">{subtitle}</p>
+              </div>
+              <ChevronRight className="w-4 h-4 text-neutral-500 shrink-0" />
             </button>
-          )}
 
-          {isGroup && (
-            <button
-              type="button"
-              onClick={() => setSearchOpen((v) => !v)}
-              aria-label="Search messages"
-              className={`min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl border transition-colors cursor-pointer press-scale ${
-                searchOpen
-                  ? 'bg-[#DC2626] text-white border-[#DC2626]'
-                  : 'bg-[#111111] text-[#B3B3B3] border-[#292929] hover:text-white'
-              }`}
+            <div className="rounded-[18px] bg-[#0E0E12] border border-white/12 p-3 space-y-2.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-white flex items-center gap-1.5">
+                  <Zap className="w-3.5 h-3.5 text-white" />
+                  Level {boostLevel}
+                </span>
+                <span className="text-neutral-400 font-mono-tabular">
+                  {boostCount}/{boostTarget} boosts
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-white rounded-full transition-all"
+                  style={{ width: `${boostProgressPct}%` }}
+                />
+              </div>
+              {renderQuickActionsGrid(true)}
+            </div>
+
+            <div className="rounded-[18px] bg-[#0E0E12] border border-white/12 p-3">
+              {renderChannelTree(false)}
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {/* Mobile Slide-Over Discord Channel Sidebar Drawer */}
+      <AnimatePresence>
+        {isGroup && mobileChannelDrawerOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: reducedMotion ? 0 : 0.16 }}
+            onClick={() => setMobileChannelDrawerOpen(false)}
+            className="fixed inset-0 z-[95] lg:hidden bg-black/75 backdrop-blur-xs flex"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Community channels drawer"
+          >
+            <motion.aside
+              initial={reducedMotion ? false : { x: -280 }}
+              animate={{ x: 0 }}
+              exit={reducedMotion ? undefined : { x: -280 }}
+              transition={{ duration: reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-[84%] max-w-[320px] h-full bg-[#070709] border-r border-white/15 overflow-y-auto p-3.5 space-y-3"
             >
-              <Search className="w-4 h-4" />
-            </button>
-          )}
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileChannelDrawerOpen(false);
+                    if (onOpenCommunityOverview) onOpenCommunityOverview();
+                    else onOpenGroupSettings();
+                  }}
+                  className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                >
+                  <Avatar
+                    src={conversation.icon_url}
+                    name={title || 'Community'}
+                    size="sm"
+                    shape="rounded"
+                  />
+                  <div className="min-w-0">
+                    <p className="font-display text-sm font-bold text-white truncate">{title}</p>
+                    <p className="text-[11px] text-neutral-400 font-mono-tabular truncate">
+                      {subtitle}
+                    </p>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileChannelDrawerOpen(false)}
+                  aria-label="Close channels sidebar"
+                  className="w-8 h-8 rounded-full bg-[#151519] border border-white/12 flex items-center justify-center text-neutral-300 cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
 
-          {isGroup && (
-            <button
-              type="button"
-              onClick={() => setPinsOpen((v) => !v)}
-              aria-label="Pinned messages"
-              className={`min-h-[42px] px-2.5 flex items-center justify-center gap-1 rounded-xl border text-xs font-semibold transition-colors cursor-pointer press-scale ${
-                pinsOpen
-                  ? 'bg-[#DC2626] text-white border-[#DC2626]'
-                  : 'bg-[#111111] text-[#B3B3B3] border-[#292929] hover:text-white'
-              }`}
-            >
-              <Pin className="w-4 h-4" />
-              {pinnedMessages.length > 0 && (
-                <span className="font-mono-tabular">{pinnedMessages.length}</span>
-              )}
-            </button>
-          )}
+              <div className="rounded-[18px] bg-[#0E0E12] border border-white/12 p-3 space-y-2.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-white flex items-center gap-1.5">
+                    <Zap className="w-3.5 h-3.5 text-white" />
+                    Level {boostLevel}
+                  </span>
+                  <span className="text-neutral-400 font-mono-tabular">
+                    {boostCount} boosts
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-white rounded-full transition-all"
+                    style={{ width: `${boostProgressPct}%` }}
+                  />
+                </div>
+                {renderQuickActionsGrid(true)}
+              </div>
 
-          {isGroup && conversation.voice_room_enabled && (
-            <button
-              type="button"
-              onClick={() => setVoiceOpen((v) => !v)}
-              aria-label="Toggle voice room"
-              className={`min-h-[42px] px-3 rounded-xl border flex items-center gap-2 text-xs font-semibold transition-colors cursor-pointer press-scale whitespace-nowrap ${
-                inVoiceRoom || voiceOpen
-                  ? 'bg-[#DC2626] text-white border-[#DC2626]'
-                  : 'bg-[#111111] text-white border-[#292929] hover:border-[#DC2626]'
-              }`}
-            >
-              <Radio className="w-4 h-4" />
-              <span className="hidden sm:inline">Voice Room</span>
-              {voiceParticipants.length > 0 && (
-                <span className="font-mono-tabular">{voiceParticipants.length}</span>
-              )}
-            </button>
-          )}
+              <div className="rounded-[18px] bg-[#0E0E12] border border-white/12 p-3">
+                {renderChannelTree(true)}
+              </div>
+            </motion.aside>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-          {isGroup && (
-            <button
-              type="button"
-              onClick={onOpenGroupSettings}
-              aria-label="Group info and settings"
-              className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl bg-[#111111] border border-[#292929] text-[#B3B3B3] hover:text-white hover:border-[#DC2626]/60 cursor-pointer press-scale"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
-          )}
-        </div>
-      </header>
+      {/* Main Conversation Column */}
+      <div className="flex flex-col flex-1 min-w-0 h-full bg-[#050505] relative">
+        {isGroup && isSafeMediaUrl(conversation.banner_url) && (
+          <div className="lg:hidden relative h-16 w-full overflow-hidden border-b border-white/10 shrink-0">
+            <img
+              src={conversation.banner_url!}
+              alt={`${title} banner`}
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover opacity-55"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#050505] via-black/50 to-transparent" />
+          </div>
+        )}
 
-      {/* Discord-Style Channel Rail */}
-      {isGroup && groupChannels.length > 0 && (
-        <nav
-          aria-label="Group channels"
-          className="px-3 sm:px-5 py-2 bg-[#070708] border-b border-[#292929] flex items-center gap-1.5 smooth-scroll-x shrink-0"
+        {/* Header */}
+        <header
+          className={`px-3 sm:px-5 py-2.5 border-b flex items-center justify-between gap-2 sm:gap-3 shrink-0 ${
+            isPrivateDm
+              ? 'border-white/[0.08] bg-[#0A0A0C]/95 backdrop-blur-md'
+              : 'border-white/12 bg-[#08080A]'
+          }`}
         >
-          {groupChannels.map((ch) => {
-            const isVoice = ch.channel_type === 'voice';
-            const isActive = isVoice
-              ? voiceOpen || inVoiceRoom
-              : activeChannel?.id === ch.id;
-            return (
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            {onBack && (
               <button
-                key={ch.id}
+                type="button"
+                onClick={onBack}
+                aria-label="Back to home"
+                className={`${
+                  isPrivateDm ? 'flex' : 'lg:hidden flex'
+                } min-h-[42px] min-w-[42px] items-center justify-center rounded-2xl bg-[#121216] border border-white/[0.08] ${
+                  isPrivateDm ? 'hover:border-[#DC2626]/50' : 'hover:border-white/35'
+                } text-white press-scale cursor-pointer shrink-0`}
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              aria-label={isGroup ? 'Open community profile' : undefined}
+              onClick={() => {
+                if (!isGroup && effectivePeer) onOpenProfile(effectivePeer);
+                else if (isGroup) {
+                  if (onOpenCommunityOverview) onOpenCommunityOverview();
+                  else onOpenGroupSettings();
+                }
+              }}
+              className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer group"
+            >
+              {loadingPeer && !effectivePeer ? (
+                <div className="w-10 h-10 rounded-full fc-skeleton border border-white/[0.08] shrink-0" />
+              ) : (
+                <Avatar
+                  src={isGroup ? conversation.icon_url : effectivePeer?.avatar_url}
+                  name={title || 'Player'}
+                  size="md"
+                  shape={isPrivateDm ? 'circle' : 'rounded'}
+                  status={isGroup ? undefined : peerEffectiveStatus}
+                  showStatus={!isGroup}
+                  ring={isGroup && voiceParticipants.length > 0}
+                  decorationId={isGroup ? null : effectivePeer?.equipped_decoration_id}
+                />
+              )}
+              <div className="min-w-0 flex-1">
+                {loadingPeer && !effectivePeer ? (
+                  <div className="space-y-1.5 py-1">
+                    <div className="h-4 w-28 rounded-md fc-skeleton" />
+                    <div className="h-3 w-16 rounded-md fc-skeleton" />
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <h2 className="font-display text-base sm:text-lg font-bold text-white truncate group-hover:text-neutral-300 transition-colors">
+                        {title}
+                      </h2>
+                      {isGroup && conversation.is_verified && (
+                        <BadgeCheck
+                          aria-label="Verified community"
+                          className="w-4 h-4 text-white shrink-0"
+                        />
+                      )}
+                      {isGroup && conversation.server_tag && (
+                        <span className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-white/10 border border-white/15 text-[9px] font-bold tracking-wider text-white shrink-0">
+                          {conversation.server_tag}
+                        </span>
+                      )}
+                      {isGroup && (
+                        <ChevronRight
+                          aria-hidden="true"
+                          className="w-4 h-4 text-neutral-400 group-hover:text-white transition-colors shrink-0"
+                        />
+                      )}
+                    </div>
+                    {isPrivateDm ? (
+                      <div className="text-xs font-mono-tabular truncate flex items-center gap-2 text-[#9E9EA8]">
+                        {effectivePeer?.username && <span>@{effectivePeer.username}</span>}
+                        {effectivePeer?.username && <span className="text-white/20">·</span>}
+                        <span className="flex items-center gap-1.5">
+                          <span
+                            aria-hidden="true"
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              peerEffectiveStatus === 'online'
+                                ? 'bg-[#10B981]'
+                                : peerEffectiveStatus === 'away'
+                                ? 'bg-amber-400'
+                                : peerEffectiveStatus === 'dnd'
+                                ? 'bg-[#DC2626]'
+                                : 'bg-[#71717A]'
+                            }`}
+                          />
+                          <span
+                            className={
+                              peerEffectiveStatus === 'online'
+                                ? 'text-[#10B981] font-medium'
+                                : 'text-[#9E9EA8]'
+                            }
+                          >
+                            {peerStatusLabel}
+                          </span>
+                        </span>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] sm:text-xs text-neutral-400 font-mono-tabular truncate">
+                        {subtitle}
+                        {activeChannel ? (
+                          <span className="hidden sm:inline"> · #{activeChannel.name}</span>
+                        ) : null}
+                      </p>
+                    )}
+                  </>
+                )}
+              </div>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {isPrivateDm && (
+              <button
                 type="button"
                 onClick={() => {
-                  if (isVoice) {
-                    setVoiceOpen((v) => !v);
-                  } else {
-                    onSelectChannel?.(ch.id);
-                  }
+                  setAttachmentMenuOpen(false);
+                  setCallMenuOpen((v) => !v);
                 }}
-                className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors press-scale ${
-                  isActive
-                    ? 'bg-[#DC2626] border-[#DC2626] text-white'
-                    : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white hover:border-white/30'
+                aria-label="Open call options"
+                aria-expanded={callMenuOpen}
+                className={`relative min-h-[44px] min-w-[44px] px-3 flex items-center justify-center rounded-2xl border transition-colors cursor-pointer press-scale ${
+                  callMenuOpen
+                    ? 'bg-[#DC2626] text-white border-[#DC2626]'
+                    : 'bg-[#121216] text-white border-white/[0.08] hover:border-[#DC2626]/60'
                 }`}
               >
-                {channelIcon(ch)}
-                <span>{ch.name}</span>
-                {ch.is_private && !isActive && <Lock className="w-3 h-3 text-[#777777]" />}
+                <Phone className="w-4 h-4" />
+                <Plus className="w-3 h-3 -ml-0.5 -mt-2 text-[#DC2626] bg-white rounded-full p-[1px]" />
               </button>
-            );
-          })}
-        </nav>
-      )}
+            )}
+
+            {isGroup && (
+              <button
+                type="button"
+                onClick={() => setMobileChannelDrawerOpen(true)}
+                aria-label="Open channels sidebar"
+                className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-[#111114] border border-white/15 text-white hover:border-white/40 cursor-pointer press-scale"
+              >
+                <ListTree className="w-4 h-4" />
+              </button>
+            )}
+
+            {isGroup && (
+              <button
+                type="button"
+                onClick={() => setSearchOpen((v) => !v)}
+                aria-label="Search messages"
+                className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border transition-colors cursor-pointer press-scale ${
+                  searchOpen
+                    ? 'bg-white text-black border-white'
+                    : 'bg-[#111114] text-neutral-300 border-white/15 hover:text-white'
+                }`}
+              >
+                <Search className="w-4 h-4" />
+              </button>
+            )}
+
+            {isGroup && onOpenCommunityEvents && (
+              <button
+                type="button"
+                onClick={onOpenCommunityEvents}
+                aria-label="Community events"
+                className="hidden sm:flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl bg-[#111114] border border-white/15 text-neutral-300 hover:text-white cursor-pointer press-scale"
+              >
+                <CalendarDays className="w-4 h-4" />
+              </button>
+            )}
+
+            {isGroup && (
+              <button
+                type="button"
+                onClick={() => setPinsOpen((v) => !v)}
+                aria-label="Pinned messages"
+                className={`min-h-[40px] px-2.5 flex items-center justify-center gap-1 rounded-xl border text-xs font-semibold transition-colors cursor-pointer press-scale ${
+                  pinsOpen
+                    ? 'bg-white text-black border-white'
+                    : 'bg-[#111114] text-neutral-300 border-white/15 hover:text-white'
+                }`}
+              >
+                <Pin className="w-4 h-4" />
+                {pinnedMessages.length > 0 && (
+                  <span className="font-mono-tabular">{pinnedMessages.length}</span>
+                )}
+              </button>
+            )}
+
+            {isGroup && conversation.voice_room_enabled && (
+              <button
+                type="button"
+                onClick={() => setVoiceOpen((v) => !v)}
+                aria-label="Toggle voice room"
+                className={`min-h-[40px] px-2.5 rounded-xl border flex items-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer press-scale whitespace-nowrap ${
+                  inVoiceRoom || voiceOpen
+                    ? 'bg-white text-black border-white'
+                    : 'bg-[#111114] text-white border-white/15 hover:border-white/40'
+                }`}
+              >
+                <Radio className="w-4 h-4" />
+                <span className="hidden sm:inline">Voice Room</span>
+                {voiceParticipants.length > 0 && (
+                  <span className="font-mono-tabular">{voiceParticipants.length}</span>
+                )}
+              </button>
+            )}
+
+            {showSettingsButton && (
+              <button
+                type="button"
+                onClick={onOpenGroupSettings}
+                aria-label="Group info and settings"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-[#111114] border border-white/15 text-neutral-300 hover:text-white hover:border-white/40 cursor-pointer press-scale"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Active Channel Strip + Expandable Discord Community Hub (Mobile-First) */}
+        {isGroup && (
+          <nav
+            aria-label="Group channels"
+            className="bg-[#070709] border-b border-white/12 shrink-0 px-3 sm:px-5 py-2 space-y-2.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setChannelsExpanded((v) => !v)}
+                aria-expanded={channelsExpanded}
+                className="lg:hidden min-h-[34px] px-2.5 rounded-[12px] bg-[#121216] border border-white/12 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+              >
+                {activeChannel ? channelIcon(activeChannel) : <Hash className="w-3.5 h-3.5" />}
+                <span className="truncate max-w-[140px]">
+                  {activeChannel ? activeChannel.name : 'Channels'}
+                </span>
+                <span className="text-[10px] text-neutral-400 font-mono-tabular">
+                  ({groupChannels.length})
+                </span>
+                {channelsExpanded ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-neutral-400" />
+                )}
+              </button>
+
+              <div className="hidden lg:flex items-center gap-2 min-w-0">
+                {activeChannel ? channelIcon(activeChannel) : <Hash className="w-4 h-4 text-neutral-400" />}
+                <span className="text-xs font-bold text-white truncate">
+                  {activeChannel ? activeChannel.name : 'GENERAL'}
+                </span>
+                {activeChannel?.description && (
+                  <>
+                    <span className="text-white/20">·</span>
+                    <span className="text-xs text-neutral-400 truncate">
+                      {activeChannel.description}
+                    </span>
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setCommunityBarOpen((v) => !v)}
+                  className="lg:hidden min-h-[32px] px-2.5 rounded-[10px] bg-[#121216] border border-white/12 text-[11px] font-semibold text-neutral-200 flex items-center gap-1 cursor-pointer"
+                >
+                  <Zap className="w-3 h-3 text-white" />
+                  <span>Lvl {boostLevel}</span>
+                </button>
+                {onOpenCommunityEvents && (
+                  <button
+                    type="button"
+                    onClick={onOpenCommunityEvents}
+                    aria-label="Community events quick button"
+                    className="sm:hidden min-h-[32px] px-2.5 rounded-[10px] bg-[#121216] border border-white/12 text-[11px] font-semibold text-neutral-200 flex items-center gap-1 cursor-pointer"
+                  >
+                    <CalendarDays className="w-3 h-3" />
+                    <span>Events</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {communityBarOpen && (
+              <div className="lg:hidden rounded-[18px] bg-[#0D0D10] border border-white/12 p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-white flex items-center gap-1.5">
+                    <Zap className="w-3.5 h-3.5 text-white" />
+                    Server Boost · Level {boostLevel}
+                  </span>
+                  <span className="text-neutral-400 font-mono-tabular">
+                    {boostCount}/{boostTarget} boosts
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-white rounded-full transition-all"
+                    style={{ width: `${boostProgressPct}%` }}
+                  />
+                </div>
+                {renderQuickActionsGrid(true)}
+              </div>
+            )}
+
+            {channelsExpanded && (
+              <div className="lg:hidden rounded-[18px] bg-[#0D0D10] border border-white/12 p-3 max-h-60 overflow-y-auto">
+                {renderChannelTree(false)}
+              </div>
+            )}
+          </nav>
+        )}
 
       {/* Search Bar */}
       <AnimatePresence>
@@ -911,7 +1592,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}
             transition={{ duration: reducedMotion ? 0 : 0.16 }}
-            className="px-4 py-2.5 bg-[#0A0A0A] border-b border-[#292929] flex items-center gap-2 shrink-0"
+            className="px-4 py-2.5 bg-[#0A0A0A] border-b border-white/12 flex items-center gap-2 shrink-0"
           >
             <Search className="w-4 h-4 text-[#777777] shrink-0" />
             <input
@@ -943,11 +1624,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}
             transition={{ duration: reducedMotion ? 0 : 0.16 }}
-            className="px-4 py-3 bg-[#111111] border-b border-[#DC2626]/40 max-h-56 smooth-scroll-y space-y-2 shrink-0"
+            className="px-4 py-3 bg-[#101013] border-b border-white/20 max-h-56 smooth-scroll-y space-y-2 shrink-0"
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <Pin className="w-4 h-4 text-[#FF3333]" />
+                <Pin className="w-4 h-4 text-white" />
                 <span className="font-display text-xs font-bold text-white">
                   Pinned Messages ({pinnedMessages.length})
                 </span>
@@ -968,7 +1649,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               pinnedMessages.map((pm) => (
                 <div
                   key={pm.id}
-                  className="p-2.5 rounded-xl bg-black border border-[#292929] flex items-center justify-between gap-2"
+                  className="p-2.5 rounded-xl bg-black border border-white/12 flex items-center justify-between gap-2"
                 >
                   <button
                     type="button"
@@ -989,7 +1670,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     <button
                       type="button"
                       onClick={() => void onTogglePinMessage(pm.id)}
-                      className="px-2.5 py-1 rounded-lg bg-[#181818] border border-[#292929] text-[11px] text-[#B3B3B3] hover:text-white cursor-pointer shrink-0"
+                      className="px-2.5 py-1 rounded-lg bg-[#181818] border border-white/12 text-[11px] text-[#B3B3B3] hover:text-white cursor-pointer shrink-0"
                     >
                       Unpin
                     </button>
@@ -1010,15 +1691,15 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -10 }}
             transition={{ duration: reducedMotion ? 0 : 0.2 }}
-            className="px-4 py-3 bg-[#111111] border-b border-[#292929] shrink-0"
+            className="px-4 py-3 bg-[#101013] border-b border-white/12 shrink-0"
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <Users className="w-4 h-4 text-[#FF3333]" />
+                <Users className="w-4 h-4 text-white" />
                 <span className="font-display text-sm font-semibold text-white">
                   Group Voice Room
                 </span>
-                <span className="text-xs text-[#B3B3B3] font-mono-tabular">
+                <span className="text-xs text-neutral-400 font-mono-tabular">
                   {voiceParticipants.length} active
                 </span>
               </div>
@@ -1031,12 +1712,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                       onClick={onToggleMute}
                       className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 border cursor-pointer press-scale ${
                         isMuted
-                          ? 'bg-[#FF3333]/15 text-[#FF3333] border-[#FF3333]/50'
-                          : 'bg-[#181818] text-white border-[#292929]'
+                          ? 'bg-white text-black border-white'
+                          : 'bg-[#181818] text-white border-white/15'
                       }`}
                     >
                       {isMuted ? (
-                        <MicOff className="w-3.5 h-3.5 text-[#FF3333]" />
+                        <MicOff className="w-3.5 h-3.5" />
                       ) : (
                         <Mic className="w-3.5 h-3.5 text-white" />
                       )}
@@ -1047,8 +1728,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                       onClick={onToggleDeafen}
                       className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 border cursor-pointer press-scale ${
                         isDeafened
-                          ? 'bg-[#FF3333]/15 text-[#FF3333] border-[#FF3333]/50'
-                          : 'bg-[#181818] text-white border-[#292929]'
+                          ? 'bg-white text-black border-white'
+                          : 'bg-[#181818] text-white border-white/15'
                       }`}
                     >
                       {isDeafened ? (
@@ -1061,7 +1742,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     <button
                       type="button"
                       onClick={() => void onLeaveVoice()}
-                      className="min-h-[38px] px-3 rounded-xl bg-[#FF3333] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer press-scale"
+                      className="min-h-[38px] px-3 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer press-scale"
                     >
                       <PhoneOff className="w-3.5 h-3.5" />
                       Leave
@@ -1071,7 +1752,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   <button
                     type="button"
                     onClick={() => void onJoinVoice()}
-                    className="min-h-[38px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer press-scale"
+                    className="min-h-[38px] px-4 rounded-xl bg-white hover:bg-neutral-200 text-black text-xs font-bold flex items-center gap-1.5 cursor-pointer press-scale"
                   >
                     <Mic className="w-3.5 h-3.5" />
                     Join Voice
@@ -1090,8 +1771,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                       key={vp.user_id}
                       className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border shrink-0 transition-colors ${
                         speakingNow
-                          ? 'bg-[#181818] border-[#DC2626]'
-                          : 'bg-[#181818] border-[#292929]'
+                          ? 'bg-[#181818] border-white'
+                          : 'bg-[#181818] border-white/12'
                       }`}
                     >
                       <Avatar
@@ -1104,7 +1785,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                       <span className="text-xs font-medium text-white whitespace-nowrap">
                         {vp.profile?.display_name || 'Player'}
                       </span>
-                      {vp.is_muted && <MicOff className="w-3 h-3 text-[#FF3333]" />}
+                      {vp.is_muted && <MicOff className="w-3 h-3 text-neutral-400" />}
                     </div>
                   );
                 })}
@@ -1258,13 +1939,21 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                       </span>
                     )}
                     {isAnnouncementMsg && (
-                      <span className="text-[#FF3333] font-semibold inline-flex items-center gap-1">
+                      <span
+                        className={`${
+                          isGroup ? 'text-white' : 'text-[#FF3333]'
+                        } font-semibold inline-flex items-center gap-1`}
+                      >
                         <Megaphone className="w-3 h-3" />
                         Announcement
                       </span>
                     )}
                     {msg.pinned_at && !isDeleted && (
-                      <span className="text-[#FF3333] font-semibold inline-flex items-center gap-1">
+                      <span
+                        className={`${
+                          isGroup ? 'text-white' : 'text-[#FF3333]'
+                        } font-semibold inline-flex items-center gap-1`}
+                      >
                         <Pin className="w-3 h-3" />
                         Pinned
                       </span>
@@ -1275,7 +1964,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
                   {msg.forwarded_from_name && !isDeleted && (
                     <div className="mb-1 px-2 text-[11px] text-[#B3B3B3] flex items-center gap-1">
-                      <Forward className="w-3 h-3 text-[#FF3333]" />
+                      <Forward className={`w-3 h-3 ${isGroup ? 'text-white' : 'text-[#FF3333]'}`} />
                       <span>Forwarded from {msg.forwarded_from_name}</span>
                     </div>
                   )}
@@ -1308,7 +1997,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     }}
                     className={`rounded-[20px] px-3.5 py-2.5 text-sm leading-relaxed border cursor-pointer select-text ${
                       isAnnouncementMsg
-                        ? 'bg-[#181818] border-[#DC2626]/60 text-white'
+                        ? isGroup
+                          ? 'bg-[#151518] border-white/35 text-white'
+                          : 'bg-[#181818] border-[#DC2626]/60 text-white'
                         : isOwn
                         ? 'rounded-br-md bg-[#1B1B22] border-white/20 text-white shadow-[0_6px_18px_rgba(0,0,0,0.45)]'
                         : 'rounded-bl-md bg-[#111114] border-white/[0.08] text-white'
@@ -1372,11 +2063,19 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                                 download={msg.attachment_name || 'attachment'}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black border border-[#292929] hover:border-[#DC2626]/60 transition-colors min-w-[220px]"
+                                className={`flex items-center justify-between gap-3 p-3 rounded-xl bg-black border border-[#292929] transition-colors min-w-[220px] ${
+                                  isGroup ? 'hover:border-white/45' : 'hover:border-[#DC2626]/60'
+                                }`}
                               >
                                 <div className="flex items-center gap-2.5 min-w-0">
-                                  <div className="w-9 h-9 rounded-lg bg-[#DC2626]/15 border border-[#DC2626]/35 flex items-center justify-center shrink-0">
-                                    <FileText className="w-4 h-4 text-[#FF3333]" />
+                                  <div
+                                    className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border ${
+                                      isGroup
+                                        ? 'bg-white/10 border-white/20'
+                                        : 'bg-[#DC2626]/15 border-[#DC2626]/35'
+                                    }`}
+                                  >
+                                    <FileText className={`w-4 h-4 ${isGroup ? 'text-white' : 'text-[#FF3333]'}`} />
                                   </div>
                                   <div className="min-w-0">
                                     <p className="text-xs font-semibold text-white truncate">
@@ -1389,6 +2088,36 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                                 </div>
                                 <Download className="w-4 h-4 text-white shrink-0" />
                               </a>
+                            ) : msg.message_type === 'gif' || msg.message_type === 'sticker' ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onPreviewMedia(
+                                    msg.attachment_url!,
+                                    msg.attachment_name ||
+                                      (msg.message_type === 'sticker' ? 'Sticker' : 'GIF')
+                                  );
+                                }}
+                                className={`block cursor-pointer overflow-hidden rounded-2xl ${
+                                  msg.message_type === 'sticker' ? 'bg-transparent max-w-[160px]' : 'max-w-[260px]'
+                                }`}
+                              >
+                                <img
+                                  src={msg.attachment_url}
+                                  alt={
+                                    msg.attachment_name ||
+                                    (msg.message_type === 'sticker' ? 'Sticker' : 'GIF')
+                                  }
+                                  referrerPolicy="no-referrer"
+                                  loading="lazy"
+                                  className={`w-full h-auto ${
+                                    msg.message_type === 'sticker'
+                                      ? 'max-h-40 object-contain'
+                                      : 'max-h-60 object-cover rounded-2xl'
+                                  }`}
+                                />
+                              </button>
                             ) : (
                               <button
                                 type="button"
@@ -1446,7 +2175,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                           onClick={() => void onToggleReaction(msg.id, emoji)}
                           className={`px-2 py-0.5 rounded-lg text-xs border flex items-center gap-1 cursor-pointer press-scale ${
                             info.mine
-                              ? 'bg-[#DC2626] border-[#DC2626] text-white font-semibold'
+                              ? isGroup
+                                ? 'bg-white border-white text-black font-semibold'
+                                : 'bg-[#DC2626] border-[#DC2626] text-white font-semibold'
                               : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white'
                           }`}
                         >
@@ -1466,7 +2197,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
       {/* Inline Report Modal Sheet */}
       {reportingMsg && onReportMessage && (
-        <div className="px-4 py-3 bg-[#111111] border-t border-[#DC2626]/50 shrink-0">
+        <div
+          className={`px-4 py-3 bg-[#111111] border-t shrink-0 ${
+            isGroup ? 'border-white/25' : 'border-[#DC2626]/50'
+          }`}
+        >
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -1482,7 +2217,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             }}
             className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
           >
-            <span className="text-xs font-semibold text-[#FF3333] shrink-0">
+            <span className={`text-xs font-semibold shrink-0 ${isGroup ? 'text-white' : 'text-[#FF3333]'}`}>
               Report {reportingMsg.sender?.display_name || 'message'}:
             </span>
             <input
@@ -1492,13 +2227,17 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               value={reportReason}
               onChange={(e) => setReportReason(e.target.value)}
               placeholder="Explain the issue for group moderators..."
-              className="flex-1 min-h-[38px] px-3 rounded-xl bg-black border border-[#292929] text-xs text-white focus:outline-none focus:border-[#DC2626]"
+              className={`flex-1 min-h-[38px] px-3 rounded-xl bg-black border border-[#292929] text-xs text-white focus:outline-none ${
+                isGroup ? 'focus:border-white' : 'focus:border-[#DC2626]'
+              }`}
             />
             <div className="flex items-center gap-1.5">
               <button
                 type="submit"
                 disabled={submittingReport}
-                className="min-h-[38px] px-3.5 rounded-xl bg-[#DC2626] text-white text-xs font-semibold cursor-pointer"
+                className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold cursor-pointer ${
+                  isGroup ? 'bg-white text-black' : 'bg-[#DC2626] text-white'
+                }`}
               >
                 {submittingReport ? 'Sending...' : 'Submit Report'}
               </button>
@@ -1524,9 +2263,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             className="px-4 py-1.5 flex items-center gap-2 text-xs text-white bg-black shrink-0"
           >
             <div className="flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#FF3333] typing-dot" />
-              <span className="w-1.5 h-1.5 rounded-full bg-[#FF3333] typing-dot typing-dot-2" />
-              <span className="w-1.5 h-1.5 rounded-full bg-[#FF3333] typing-dot typing-dot-3" />
+              <span className={`w-1.5 h-1.5 rounded-full typing-dot ${isGroup ? 'bg-white' : 'bg-[#FF3333]'}`} />
+              <span className={`w-1.5 h-1.5 rounded-full typing-dot typing-dot-2 ${isGroup ? 'bg-white' : 'bg-[#FF3333]'}`} />
+              <span className={`w-1.5 h-1.5 rounded-full typing-dot typing-dot-3 ${isGroup ? 'bg-white' : 'bg-[#FF3333]'}`} />
             </div>
             <span className="text-[#B3B3B3]">
               {typingUsers.join(', ')} {typingUsers.length === 1 ? 'is' : 'are'} typing...
@@ -1701,7 +2440,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     }}
                     className="w-full min-h-[42px] px-3 rounded-xl hover:bg-[#1A1A20] text-xs font-semibold text-white flex items-center gap-2.5 cursor-pointer press-scale transition-colors"
                   >
-                    <Pin className="w-4 h-4 text-[#FF3333]" />
+                    <Pin className="w-4 h-4 text-white" />
                     <span>{activeActionMsg.pinned_at ? 'Unpin Message' : 'Pin Message'}</span>
                   </button>
                 )}
@@ -1729,9 +2468,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                       setReportReason('');
                       setActiveActionMsg(null);
                     }}
-                    className="w-full min-h-[42px] px-3 rounded-xl hover:bg-[#1A1A20] text-xs font-semibold text-[#FF3333] flex items-center gap-2.5 cursor-pointer press-scale transition-colors"
+                    className={`w-full min-h-[42px] px-3 rounded-xl hover:bg-[#1A1A20] text-xs font-semibold flex items-center gap-2.5 cursor-pointer press-scale transition-colors ${
+                      isGroup ? 'text-neutral-200' : 'text-[#FF3333]'
+                    }`}
                   >
-                    <Flag className="w-4 h-4 text-[#FF3333]" />
+                    <Flag className={`w-4 h-4 ${isGroup ? 'text-neutral-200' : 'text-[#FF3333]'}`} />
                     <span>Report Message</span>
                   </button>
                 )}
@@ -1743,9 +2484,13 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                       void onDeleteMessage(activeActionMsg.id);
                       setActiveActionMsg(null);
                     }}
-                    className="w-full min-h-[42px] px-3 rounded-xl hover:bg-[#FF3333]/15 text-xs font-semibold text-[#FF3333] flex items-center gap-2.5 cursor-pointer press-scale transition-colors"
+                    className={`w-full min-h-[42px] px-3 rounded-xl text-xs font-semibold flex items-center gap-2.5 cursor-pointer press-scale transition-colors ${
+                      isGroup
+                        ? 'hover:bg-white/10 text-neutral-300'
+                        : 'hover:bg-[#FF3333]/15 text-[#FF3333]'
+                    }`}
                   >
-                    <Trash2 className="w-4 h-4 text-[#FF3333]" />
+                    <Trash2 className={`w-4 h-4 ${isGroup ? 'text-neutral-300' : 'text-[#FF3333]'}`} />
                     <span>Delete Message</span>
                   </button>
                 )}
@@ -1760,15 +2505,38 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         className={`relative p-3 sm:p-4 border-t shrink-0 pb-[max(5.25rem,calc(4.75rem+env(safe-area-inset-bottom)))] lg:pb-4 ${
           isPrivateDm
             ? 'border-white/[0.08] bg-[#0A0A0C]/95 backdrop-blur-md'
-            : 'border-[#292929] bg-[#0A0A0A]'
+            : 'border-white/12 bg-[#08080A]'
         }`}
       >
         {sendError && (
-          <div className="mb-2 px-3 py-2 rounded-xl bg-[#FF3333]/15 border border-[#FF3333]/50 text-xs text-white flex items-center justify-between">
-            <span>{sendError}</span>
-            <button type="button" onClick={() => setSendError(null)} className="cursor-pointer">
-              <X className="w-3.5 h-3.5" />
-            </button>
+          <div
+            className={`mb-2 px-3 py-2 rounded-xl border text-xs text-white flex items-center justify-between gap-2 ${
+              isGroup ? 'bg-white/10 border-white/25' : 'bg-[#FF3333]/15 border-[#FF3333]/50'
+            }`}
+          >
+            <span className="min-w-0 flex-1">{sendError}</span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {(attachment || draft.trim() || recordedVoice) && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void handleSubmit(e as unknown as React.FormEvent);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-semibold text-white cursor-pointer"
+                >
+                  Retry
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSendError(null)}
+                aria-label="Dismiss error"
+                className="cursor-pointer p-0.5"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -1795,44 +2563,63 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
         {/* Attachment Preview Before Sending */}
         {attachment && (
-          <div className="mb-2.5 p-2.5 rounded-2xl bg-[#121216] border border-white/[0.08] flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              {attachmentPreview && isAttachmentImage ? (
-                <img
-                  src={attachmentPreview}
-                  alt={attachment.name}
-                  className="w-14 h-14 rounded-xl object-cover border border-white/10 shrink-0"
-                />
-              ) : attachmentPreview && isAttachmentVideo ? (
-                <video
-                  src={attachmentPreview}
-                  controls
-                  muted
-                  playsInline
-                  preload="metadata"
-                  className="w-24 h-14 rounded-xl object-cover bg-black border border-white/10 shrink-0"
-                />
-              ) : (
-                <div className="w-11 h-11 rounded-xl bg-[#DC2626]/15 border border-[#DC2626]/35 flex items-center justify-center shrink-0">
-                  <FileText className="w-4 h-4 text-[#FF3333]" />
+          <div className="mb-2.5 p-2.5 rounded-2xl bg-[#121216] border border-white/[0.08] space-y-2">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                {attachmentPreview && isAttachmentImage ? (
+                  <img
+                    src={attachmentPreview}
+                    alt={attachment.name}
+                    className="w-14 h-14 rounded-xl object-cover border border-white/10 shrink-0"
+                  />
+                ) : attachmentPreview && isAttachmentVideo ? (
+                  <video
+                    src={attachmentPreview}
+                    controls
+                    muted
+                    playsInline
+                    preload="metadata"
+                    className="w-24 h-14 rounded-xl object-cover bg-black border border-white/10 shrink-0"
+                  />
+                ) : (
+                  <div className="w-11 h-11 rounded-xl bg-sky-500/15 border border-sky-400/35 flex items-center justify-center shrink-0">
+                    <FileText className="w-4 h-4 text-sky-400" />
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-white truncate">{attachment.name}</p>
+                  <p className="text-[11px] text-[#B3B3B3] font-mono-tabular">
+                    {isAttachmentVideo ? 'Video · ' : isAttachmentImage ? 'Photo · ' : 'File · '}
+                    {formatBytes(attachment.size)} · Limit {shardsState?.uploadLimitLabel || '100 MB'}
+                  </p>
                 </div>
-              )}
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-white truncate">{attachment.name}</p>
-                <p className="text-[11px] text-[#B3B3B3] font-mono-tabular">
-                  {isAttachmentVideo ? 'Video · ' : isAttachmentImage ? 'Image · ' : ''}
-                  {formatBytes(attachment.size)}
+              </div>
+              <button
+                type="button"
+                disabled={sending}
+                onClick={() => {
+                  setAttachment(null);
+                  setUploadProgress(null);
+                }}
+                aria-label="Remove attachment"
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-[#B3B3B3] hover:text-white hover:bg-[#1C1C22] cursor-pointer disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {uploadProgress !== null && (
+              <div className="space-y-1">
+                <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-sky-400 transition-all duration-200"
+                    style={{ width: `${Math.min(100, Math.max(5, uploadProgress))}%` }}
+                  />
+                </div>
+                <p className="text-[10px] font-mono-tabular text-sky-300">
+                  Uploading... {uploadProgress}%
                 </p>
               </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setAttachment(null)}
-              aria-label="Remove attachment"
-              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-[#B3B3B3] hover:text-white hover:bg-[#1C1C22] cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            )}
           </div>
         )}
 
@@ -1851,81 +2638,178 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               onClick={discardRecordedVoice}
               aria-label="Discard voice recording"
               title="Discard voice note"
-              className="min-h-[44px] min-w-[44px] rounded-2xl bg-[#1A1214] border border-[#DC2626]/35 hover:border-[#DC2626] text-[#FF3333] flex items-center justify-center cursor-pointer press-scale shrink-0"
+              className={`min-h-[44px] min-w-[44px] rounded-2xl border flex items-center justify-center cursor-pointer press-scale shrink-0 ${
+                isGroup
+                  ? 'bg-[#141418] border-white/20 hover:border-white text-white'
+                  : 'bg-[#1A1214] border-[#DC2626]/35 hover:border-[#DC2626] text-[#FF3333]'
+              }`}
             >
               <Trash2 className="w-4 h-4" />
             </button>
           </div>
         )}
 
-        {/* Private DM Attachment Menu Popup (+ button) */}
+        {/* Unified + Attachment Menu for BOTH DMs & Groups */}
         <AnimatePresence>
-          {isPrivateDm && attachmentMenuOpen && (
+          {attachmentMenuOpen && (
             <motion.div
-              key="dm-attachment-menu"
+              key="unified-attachment-menu"
               role="dialog"
               aria-label="Attachment menu"
               initial={reducedMotion ? false : { opacity: 0, y: 10, scale: 0.96 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={reducedMotion ? undefined : { opacity: 0, y: 8, scale: 0.96 }}
               transition={{ duration: reducedMotion ? 0 : 0.16, ease: [0.16, 1, 0.3, 1] }}
-              className="mb-2.5 w-48 rounded-2xl bg-[#111114]/95 backdrop-blur-xl border border-white/[0.08] shadow-2xl p-1.5 space-y-1"
+              className="mb-2.5 rounded-2xl bg-[#111114]/95 backdrop-blur-xl border border-white/12 shadow-2xl p-2.5 space-y-2"
             >
-              <button
-                type="button"
-                onClick={() => {
-                  setAttachmentMenuOpen(false);
-                  imageInputRef.current?.click();
-                }}
-                className="w-full min-h-[42px] px-3 rounded-xl hover:bg-[#1A1A20] text-xs font-semibold text-white flex items-center gap-2.5 cursor-pointer press-scale transition-colors"
-              >
-                <span className="w-7 h-7 rounded-lg bg-[#DC2626]/15 border border-[#DC2626]/35 flex items-center justify-center text-[#DC2626]">
-                  <ImageIcon className="w-4 h-4" />
-                </span>
-                <span>Image</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setAttachmentMenuOpen(false);
-                  videoInputRef.current?.click();
-                }}
-                className="w-full min-h-[42px] px-3 rounded-xl hover:bg-[#1A1A20] text-xs font-semibold text-white flex items-center gap-2.5 cursor-pointer press-scale transition-colors"
-              >
-                <span className="w-7 h-7 rounded-lg bg-[#DC2626]/15 border border-[#DC2626]/35 flex items-center justify-center text-[#DC2626]">
-                  <Video className="w-4 h-4" />
-                </span>
-                <span>Video</span>
-              </button>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  {
+                    label: 'Photos',
+                    Icon: ImageIcon,
+                    onClick: () => {
+                      setAttachmentMenuOpen(false);
+                      imageInputRef.current?.click();
+                    },
+                  },
+                  {
+                    label: 'Videos',
+                    Icon: Video,
+                    onClick: () => {
+                      setAttachmentMenuOpen(false);
+                      videoInputRef.current?.click();
+                    },
+                  },
+                  {
+                    label: 'Files',
+                    Icon: Paperclip,
+                    onClick: () => {
+                      setAttachmentMenuOpen(false);
+                      fileInputRef.current?.click();
+                    },
+                  },
+                  {
+                    label: 'Documents',
+                    Icon: FileText,
+                    onClick: () => {
+                      setAttachmentMenuOpen(false);
+                      docInputRef.current?.click();
+                    },
+                  },
+                  {
+                    label: 'GIFs',
+                    Icon: Film,
+                    onClick: () => {
+                      setAttachmentMenuOpen(false);
+                      setMediaPickerTab('gif');
+                      setEmojiOpen(true);
+                    },
+                  },
+                  {
+                    label: 'Stickers',
+                    Icon: Sticker,
+                    onClick: () => {
+                      setAttachmentMenuOpen(false);
+                      setMediaPickerTab('sticker');
+                      setEmojiOpen(true);
+                    },
+                  },
+                ].map(({ label, Icon, onClick }) => (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={onClick}
+                    className={`min-h-[60px] px-2 rounded-xl border text-[11px] font-semibold text-white flex flex-col items-center justify-center gap-1.5 cursor-pointer press-scale transition-colors ${
+                      isGroup
+                        ? 'bg-white/[0.04] hover:bg-white/12 border-white/12 hover:border-white/35'
+                        : 'bg-white/[0.03] hover:bg-sky-500/15 border-white/[0.07] hover:border-sky-400/40'
+                    }`}
+                  >
+                    <Icon className={`w-4 h-4 ${isGroup ? 'text-white' : 'text-sky-400'}`} />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="px-1 flex items-center justify-between text-[10px] text-[#9EA6B8]">
+                <span>Max upload: {shardsState?.uploadLimitLabel || '100 MB'}</span>
+                {onOpenShards && (!shardsState || shardsState.effectiveTier === 'free') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAttachmentMenuOpen(false);
+                      onOpenShards();
+                    }}
+                    className="text-sky-400 font-semibold hover:text-sky-300 cursor-pointer"
+                  >
+                    Upgrade to 2 GB
+                  </button>
+                )}
+              </div>
             </motion.div>
           )}
         </AnimatePresence>
 
-        <AnimatePresence>
-          {emojiOpen && (
-            <motion.div
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 6 }}
-              className="mb-2 flex items-center gap-1.5 p-2 rounded-xl bg-[#181818] border border-[#292929] smooth-scroll-x"
+        <ChatMediaPicker
+          open={emojiOpen}
+          initialTab={mediaPickerTab}
+          userId={currentUser.id}
+          canUploadCustom={Boolean(shardsState?.entitlements?.customMediaUploads)}
+          onClose={() => setEmojiOpen(false)}
+          onOpenShards={onOpenShards}
+          onInsertEmoji={(em) => setDraft((prev) => `${prev}${em}`)}
+          onSendMedia={async ({ kind, url, title }) => {
+            await onSendMessage({
+              content: '',
+              messageType: kind,
+              mediaUrl: url,
+              mediaTitle: title,
+              replyToId: replyTo?.id ?? null,
+              channelId: activeChannel?.id ?? null,
+            });
+            setReplyTo(null);
+          }}
+        />
+
+        {commandNotice && (
+          <div className="mb-2 rounded-xl border border-white/20 bg-[#111111] px-3.5 py-2 text-xs text-white flex items-start justify-between gap-2">
+            <span className="whitespace-pre-wrap leading-relaxed">{commandNotice}</span>
+            <button
+              type="button"
+              onClick={() => setCommandNotice(null)}
+              aria-label="Dismiss command output"
+              className="text-neutral-400 hover:text-white cursor-pointer shrink-0"
             >
-              {COMPOSER_EMOJIS.map((em) => (
-                <button
-                  key={em}
-                  type="button"
-                  onClick={() => setDraft((prev) => `${prev}${em}`)}
-                  className="px-2.5 py-1.5 rounded-lg hover:bg-[#292929] text-sm cursor-pointer press-scale shrink-0"
-                >
-                  {em}
-                </button>
-              ))}
-            </motion.div>
-          )}
-        </AnimatePresence>
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {isGroup && draft.startsWith('/') && onExecuteCommand && (
+          <div className="mb-2 rounded-2xl border border-white/15 bg-[#0C0C0E] p-1.5 max-h-48 overflow-y-auto space-y-0.5">
+            {SLASH_COMMANDS.filter((sc) =>
+              sc.cmd.toLowerCase().startsWith(draft.trim().toLowerCase().split(' ')[0] || '/')
+            ).map((sc) => (
+              <button
+                key={sc.cmd}
+                type="button"
+                onClick={() => setDraft(sc.cmd)}
+                className="w-full px-3 py-2 rounded-xl hover:bg-white/10 text-left flex items-center justify-between gap-3 cursor-pointer"
+              >
+                <span className="text-xs font-mono font-semibold text-white truncate">{sc.cmd}</span>
+                <span className="text-[11px] text-neutral-400 truncate shrink-0">{sc.desc}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         {isMutedMember ? (
-          <div className="min-h-[44px] px-4 rounded-xl bg-[#FF3333]/10 border border-[#FF3333]/40 flex items-center justify-center gap-2 text-xs text-[#FF3333]">
+          <div
+            className={`min-h-[44px] px-4 rounded-xl border flex items-center justify-center gap-2 text-xs ${
+              isGroup
+                ? 'bg-white/10 border-white/25 text-white'
+                : 'bg-[#FF3333]/10 border-[#FF3333]/40 text-[#FF3333]'
+            }`}
+          >
             <Shield className="w-4 h-4 shrink-0" />
             <span>
               You are muted until {new Date(myMember!.muted_until!).toLocaleString()}
@@ -1938,13 +2822,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               ? `#${activeChannel.name} is read-only. Only group staff can post here.`
               : 'Announcements-only mode is active. Only staff can post.'}
           </div>
-        ) : isPrivateDm ? (
-          <form onSubmit={handleSubmit} className="flex items-center gap-2">
+        ) : (
+          <form onSubmit={handleSubmit} className="flex items-center gap-1.5 sm:gap-2">
+            {/* Hidden file inputs */}
             <input
               ref={imageInputRef}
               type="file"
               accept="image/jpeg,image/png,image/webp,image/gif"
-              aria-label="Choose image attachment"
+              aria-label="Choose photo attachment"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -1970,9 +2855,43 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 e.target.value = '';
               }}
             />
+            <input
+              ref={docInputRef}
+              type="file"
+              accept=".pdf,.txt,.csv,.md,.json,.doc,.docx,.xls,.xlsx,.pptx"
+              aria-label="Choose document attachment"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) {
+                  setSendError(null);
+                  setAttachment(f);
+                }
+                e.target.value = '';
+              }}
+            />
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,audio/*,.pdf,.txt,.csv,.md,.json,.zip,.doc,.docx,.xls,.xlsx,.pptx"
+              aria-label="Choose any file attachment"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) {
+                  setSendError(null);
+                  setAttachment(f);
+                }
+                e.target.value = '';
+              }}
+            />
 
             {recording ? (
-              <div className="flex-1 min-h-[44px] px-3 py-1.5 rounded-full bg-[#150E10] border border-[#DC2626]/65 flex items-center gap-2.5">
+              <div
+                className={`flex-1 min-h-[44px] px-3 py-1.5 rounded-full border flex items-center gap-2.5 ${
+                  isGroup ? 'bg-[#121216] border-white/35' : 'bg-[#150E10] border-[#DC2626]/65'
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() => void cancelVoiceRecording()}
@@ -1983,7 +2902,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 </button>
 
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <span className="w-2 h-2 rounded-full bg-[#DC2626] animate-pulse" />
+                  <span
+                    className={`w-2 h-2 rounded-full animate-pulse ${
+                      isGroup ? 'bg-white' : 'bg-[#DC2626]'
+                    }`}
+                  />
                   <span className="text-xs font-mono-tabular font-semibold text-white">
                     {formatDuration(recordSeconds)}
                   </span>
@@ -1994,7 +2917,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     <span
                       key={idx}
                       style={{ height: `${Math.round(Math.max(18, level * 100))}%` }}
-                      className="flex-1 rounded-full bg-[#DC2626] transition-[height] duration-75"
+                      className={`flex-1 rounded-full transition-[height] duration-75 ${
+                        isGroup ? 'bg-white' : 'bg-[#DC2626]'
+                      }`}
                     />
                   ))}
                 </div>
@@ -2011,197 +2936,324 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               </div>
             ) : (
               <>
+                {/* Main rounded composer pill: + | input | mic | send */}
+                <div className="flex-1 min-w-0 flex items-center gap-1.5 p-1 rounded-full bg-[#101014] border border-white/[0.12] focus-within:border-white/30 transition-colors">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCallMenuOpen(false);
+                      setEmojiOpen(false);
+                      setAttachmentMenuOpen((v) => !v);
+                    }}
+                    aria-label="Open attachment menu"
+                    aria-expanded={attachmentMenuOpen}
+                    className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full cursor-pointer press-scale shrink-0 transition-colors ${
+                      attachmentMenuOpen
+                        ? isGroup
+                          ? 'bg-white text-black'
+                          : 'bg-sky-500 text-[#031321]'
+                        : 'bg-[#191920] text-white hover:bg-[#23232C]'
+                    }`}
+                  >
+                    <Plus className="w-5 h-5" />
+                  </button>
+
+                  {isNativeAndroid() && (
+                    <button
+                      type="button"
+                      onClick={() => void handleNativeCamera()}
+                      aria-label="Camera or gallery"
+                      className="min-h-[40px] min-w-[36px] flex items-center justify-center rounded-full text-[#A1A1AA] hover:text-white cursor-pointer press-scale shrink-0"
+                    >
+                      <Camera className="w-4 h-4" />
+                    </button>
+                  )}
+
+                  {isGroup && canPostAnnouncements && (
+                    <button
+                      type="button"
+                      title="Toggle Announcement Message"
+                      onClick={() => setIsAnnouncement((v) => !v)}
+                      className={`min-h-[38px] min-w-[36px] flex items-center justify-center rounded-full cursor-pointer press-scale shrink-0 ${
+                        isAnnouncement
+                          ? 'bg-white text-black'
+                          : 'text-[#A1A1AA] hover:text-white'
+                      }`}
+                    >
+                      <Megaphone className="w-4 h-4" />
+                    </button>
+                  )}
+
+                  <input
+                    type="text"
+                    value={draft}
+                    onChange={(e) => {
+                      setDraft(e.target.value);
+                      onTypingSignal();
+                    }}
+                    placeholder={
+                      recordedVoice
+                        ? 'Add a caption...'
+                        : isAnnouncement
+                        ? `Announcement in ${activeChannel ? `#${activeChannel.name}` : title}...`
+                        : isPrivateDm
+                        ? 'Your message...'
+                        : `Message ${activeChannel ? `#${activeChannel.name}` : title}...`
+                    }
+                    className="flex-1 min-w-0 min-h-[40px] px-2 bg-transparent text-sm text-white placeholder:text-[#71717A] focus:outline-none"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => void startVoiceRecording()}
+                    aria-label="Record voice message"
+                    title="Record voice message"
+                    className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full text-[#B3B3B3] hover:text-white hover:bg-white/[0.08] cursor-pointer press-scale shrink-0 transition-colors"
+                  >
+                    <Mic className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="submit"
+                    disabled={sending || recording || (!draft.trim() && !attachment && !recordedVoice)}
+                    aria-label="Send message"
+                    className={`min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 press-scale transition-colors ${
+                      isGroup
+                        ? 'bg-white hover:bg-neutral-200 text-black'
+                        : 'bg-[#DC2626] hover:bg-[#EF4444] text-white'
+                    }`}
+                  >
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Separate Rounded Emoji / GIF / Sticker Launcher Button */}
                 <button
                   type="button"
                   onClick={() => {
-                    setCallMenuOpen(false);
-                    setAttachmentMenuOpen((v) => !v);
+                    setAttachmentMenuOpen(false);
+                    setEmojiOpen((v) => !v);
                   }}
-                  aria-label="Open attachment menu"
-                  aria-expanded={attachmentMenuOpen}
-                  className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full border cursor-pointer press-scale shrink-0 transition-colors ${
-                    attachmentMenuOpen
-                      ? 'bg-[#DC2626] border-[#DC2626] text-white'
-                      : 'bg-[#121216] border-white/[0.08] text-white hover:border-[#DC2626]/60'
-                  }`}
-                >
-                  <Plus className="w-5 h-5" />
-                </button>
-
-                <input
-                  type="text"
-                  value={draft}
-                  onChange={(e) => {
-                    setDraft(e.target.value);
-                    onTypingSignal();
-                  }}
-                  placeholder={recordedVoice ? 'Add a caption or send voice...' : 'Your message...'}
-                  className="flex-1 min-h-[44px] px-4 rounded-full bg-[#101014] border border-white/[0.12] text-sm text-white placeholder:text-[#71717A] focus:outline-none focus:border-white/40"
-                />
-
-                <button
-                  type="button"
-                  onClick={() => void startVoiceRecording()}
-                  aria-label="Record voice message"
-                  title="Record voice message"
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full bg-[#121216] border border-white/[0.08] text-white hover:border-[#DC2626]/60 hover:text-[#DC2626] cursor-pointer press-scale shrink-0 transition-colors"
-                >
-                  <Mic className="w-4 h-4" />
-                </button>
-
-                <button
-                  type="submit"
-                  disabled={sending || recording || (!draft.trim() && !attachment && !recordedVoice)}
-                  aria-label="Send message"
-                  className="min-h-[44px] min-w-[44px] rounded-full bg-[#DC2626] hover:bg-[#EF4444] text-white flex items-center justify-center disabled:opacity-45 cursor-pointer shrink-0 press-scale transition-colors"
-                >
-                  <ArrowRight className="w-5 h-5" />
-                </button>
-              </>
-            )}
-          </form>
-        ) : (
-          <form onSubmit={handleSubmit} className="flex items-center gap-1.5 sm:gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,.pdf,.txt,.csv,.md,.json,.zip,.doc,.docx,.xls,.xlsx,.pptx"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) setAttachment(f);
-                e.target.value = '';
-              }}
-            />
-
-            {recording ? (
-              <div className="flex-1 min-h-[44px] px-3 py-1.5 rounded-xl bg-[#150E10] border border-[#DC2626]/65 flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => void cancelVoiceRecording()}
-                  aria-label="Cancel voice recording"
-                  className="min-h-[36px] min-w-[36px] rounded-xl bg-black/60 border border-white/15 text-[#A1A1AA] hover:text-white flex items-center justify-center cursor-pointer press-scale shrink-0"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <span className="w-2 h-2 rounded-full bg-[#DC2626] animate-pulse" />
-                  <span className="text-xs font-mono-tabular font-semibold text-white">
-                    {formatDuration(recordSeconds)}
-                  </span>
-                </div>
-
-                <div className="flex-1 h-6 flex items-center gap-[3px] px-1 overflow-hidden">
-                  {recordingBars.map((level, idx) => (
-                    <span
-                      key={idx}
-                      style={{ height: `${Math.round(Math.max(18, level * 100))}%` }}
-                      className="flex-1 rounded-full bg-[#DC2626] transition-[height] duration-75"
-                    />
-                  ))}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => void stopVoiceRecording()}
-                  aria-label="Stop recording voice note"
-                  className="min-h-[36px] px-3 rounded-xl bg-white text-black text-xs font-bold flex items-center gap-1.5 cursor-pointer press-scale shrink-0"
-                >
-                  <Square className="w-3.5 h-3.5 fill-current" />
-                  <span>Done</span>
-                </button>
-              </div>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  aria-label="Attach media or file"
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#111111] border border-[#292929] text-[#B3B3B3] hover:text-white cursor-pointer press-scale shrink-0"
-                >
-                  <Paperclip className="w-4 h-4" />
-                </button>
-
-                {isNativeAndroid() && (
-                  <button
-                    type="button"
-                    onClick={() => void handleNativeCamera()}
-                    aria-label="Android Camera or Gallery"
-                    className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#111111] border border-[#292929] text-white cursor-pointer press-scale shrink-0"
-                  >
-                    <Camera className="w-4 h-4" />
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => setEmojiOpen((v) => !v)}
-                  aria-label="Insert emoji"
-                  className={`min-h-[44px] min-w-[44px] hidden sm:flex items-center justify-center rounded-xl border cursor-pointer press-scale shrink-0 ${
+                  aria-label="Open Emoji, GIF, and Sticker picker"
+                  title="Emoji, GIF & Stickers"
+                  className={`min-h-[48px] min-w-[48px] rounded-full border flex items-center justify-center cursor-pointer press-scale shrink-0 transition-colors ${
                     emojiOpen
-                      ? 'bg-[#DC2626] border-[#DC2626] text-white'
-                      : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white'
+                      ? isGroup
+                        ? 'bg-white border-white text-black'
+                        : 'bg-sky-500 border-sky-400 text-[#031321]'
+                      : isGroup
+                      ? 'bg-[#101014] border-white/[0.12] text-white hover:border-white/40'
+                      : 'bg-[#101014] border-white/[0.12] text-white hover:border-sky-400/50'
                   }`}
                 >
-                  <Smile className="w-4 h-4" />
-                </button>
-
-                {isGroup && canPostAnnouncements && (
-                  <button
-                    type="button"
-                    title="Toggle Announcement Message"
-                    onClick={() => setIsAnnouncement((v) => !v)}
-                    className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border cursor-pointer press-scale shrink-0 ${
-                      isAnnouncement
-                        ? 'bg-[#DC2626] border-[#DC2626] text-white'
-                        : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white'
-                    }`}
-                  >
-                    <Megaphone className="w-4 h-4" />
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => void startVoiceRecording()}
-                  aria-label="Record voice message"
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#111111] border border-[#292929] text-[#B3B3B3] hover:text-white hover:border-[#DC2626]/60 cursor-pointer press-scale shrink-0"
-                >
-                  <Mic className="w-4 h-4" />
-                </button>
-
-                <input
-                  type="text"
-                  value={draft}
-                  onChange={(e) => {
-                    setDraft(e.target.value);
-                    onTypingSignal();
-                  }}
-                  placeholder={
-                    recordedVoice
-                      ? 'Add a caption or send voice...'
-                      : isAnnouncement
-                      ? `Post announcement in ${activeChannel ? `#${activeChannel.name}` : title}...`
-                      : `Message ${activeChannel ? `#${activeChannel.name}` : title}...`
-                  }
-                  className="flex-1 min-h-[44px] px-4 rounded-xl bg-black border border-[#292929] text-sm text-white placeholder:text-[#777777] focus:outline-none focus:border-white/40"
-                />
-
-                <button
-                  type="submit"
-                  disabled={sending || recording || (!draft.trim() && !attachment && !recordedVoice)}
-                  aria-label="Send message"
-                  className="min-h-[44px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white font-semibold text-sm flex items-center gap-2 disabled:opacity-45 cursor-pointer shrink-0 press-scale"
-                >
-                  <Send className="w-4 h-4" />
-                  <span className="hidden sm:inline">{sending ? 'Sending' : 'Send'}</span>
+                  <Smile className="w-5 h-5" />
                 </button>
               </>
             )}
           </form>
         )}
       </footer>
+      </div>
+
+      {/* Contextual Three-Dot Category / Channel Action Sheet (Pure B&W) */}
+      <AnimatePresence>
+        {contextMenuTarget && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: reducedMotion ? 0 : 0.14 }}
+            className="fixed inset-0 z-[110] bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+            onClick={() => setContextMenuTarget(null)}
+            role="dialog"
+            aria-modal="true"
+            aria-label={
+              contextMenuTarget.type === 'category'
+                ? `${contextMenuTarget.cat.name} options`
+                : `${contextMenuTarget.ch.name} options`
+            }
+          >
+            <motion.div
+              initial={reducedMotion ? false : { y: 40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={reducedMotion ? undefined : { y: 30, opacity: 0 }}
+              transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-sm bg-[#0B0B0E] border border-white/15 rounded-t-[26px] sm:rounded-[22px] overflow-hidden text-white shadow-2xl"
+            >
+              <div className="sm:hidden flex justify-center pt-2.5 pb-1">
+                <div className="w-10 h-1 rounded-full bg-white/25" />
+              </div>
+              <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-neutral-400">
+                    {contextMenuTarget.type === 'category' ? 'Category Actions' : 'Channel Actions'}
+                  </p>
+                  <p className="text-sm font-bold text-white truncate">
+                    {contextMenuTarget.type === 'category'
+                      ? contextMenuTarget.cat.name
+                      : `${contextMenuTarget.ch.channel_type === 'voice' ? '' : '#'}${contextMenuTarget.ch.name}`}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setContextMenuTarget(null)}
+                  aria-label="Close options menu"
+                  className="w-8 h-8 rounded-full bg-[#151519] border border-white/12 flex items-center justify-center text-neutral-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-2.5 space-y-1">
+                {contextMenuTarget.type === 'category' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cat = contextMenuTarget.cat;
+                        setContextMenuTarget(null);
+                        onManageCategoryPermissions?.(cat);
+                      }}
+                      className="w-full min-h-[42px] px-3 rounded-[14px] hover:bg-[#151519] flex items-center gap-3 text-xs font-semibold text-white cursor-pointer"
+                    >
+                      <Shield className="w-4 h-4 text-neutral-300" />
+                      Edit Category & Permissions
+                    </button>
+                    {onSyncCategoryPermissions && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cat = contextMenuTarget.cat;
+                          setContextMenuTarget(null);
+                          void onSyncCategoryPermissions(cat);
+                        }}
+                        className="w-full min-h-[42px] px-3 rounded-[14px] hover:bg-[#151519] flex items-center gap-3 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        <RefreshCw className="w-4 h-4 text-neutral-300" />
+                        Sync Permissions with Channels
+                      </button>
+                    )}
+                    {onMoveCategory && (
+                      <div className="grid grid-cols-2 gap-1.5 px-1 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cat = contextMenuTarget.cat;
+                            setContextMenuTarget(null);
+                            void onMoveCategory(cat.id, 'up');
+                          }}
+                          className="min-h-[38px] px-3 rounded-[12px] bg-[#151519] border border-white/10 flex items-center justify-center gap-1.5 text-xs font-semibold text-neutral-200 cursor-pointer"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                          Move Up
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cat = contextMenuTarget.cat;
+                            setContextMenuTarget(null);
+                            void onMoveCategory(cat.id, 'down');
+                          }}
+                          className="min-h-[38px] px-3 rounded-[12px] bg-[#151519] border border-white/10 flex items-center justify-center gap-1.5 text-xs font-semibold text-neutral-200 cursor-pointer"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                          Move Down
+                        </button>
+                      </div>
+                    )}
+                    {onDeleteCategory && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cat = contextMenuTarget.cat;
+                          setContextMenuTarget(null);
+                          void onDeleteCategory(cat);
+                        }}
+                        className="w-full min-h-[42px] px-3 rounded-[14px] hover:bg-white/10 flex items-center gap-3 text-xs font-semibold text-neutral-300 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        Delete Category
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ch = contextMenuTarget.ch;
+                        setContextMenuTarget(null);
+                        onManageChannelPermissions?.(ch);
+                      }}
+                      className="w-full min-h-[42px] px-3 rounded-[14px] hover:bg-[#151519] flex items-center gap-3 text-xs font-semibold text-white cursor-pointer"
+                    >
+                      <Shield className="w-4 h-4 text-neutral-300" />
+                      Edit Channel & Permissions
+                    </button>
+                    {onDuplicateChannel && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const ch = contextMenuTarget.ch;
+                          setContextMenuTarget(null);
+                          void onDuplicateChannel(ch);
+                        }}
+                        className="w-full min-h-[42px] px-3 rounded-[14px] hover:bg-[#151519] flex items-center gap-3 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        <Copy className="w-4 h-4 text-neutral-300" />
+                        Duplicate Channel
+                      </button>
+                    )}
+                    {onMoveChannel && (
+                      <div className="grid grid-cols-2 gap-1.5 px-1 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const ch = contextMenuTarget.ch;
+                            setContextMenuTarget(null);
+                            void onMoveChannel(ch.id, 'up');
+                          }}
+                          className="min-h-[38px] px-3 rounded-[12px] bg-[#151519] border border-white/10 flex items-center justify-center gap-1.5 text-xs font-semibold text-neutral-200 cursor-pointer"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                          Move Up
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const ch = contextMenuTarget.ch;
+                            setContextMenuTarget(null);
+                            void onMoveChannel(ch.id, 'down');
+                          }}
+                          className="min-h-[38px] px-3 rounded-[12px] bg-[#151519] border border-white/10 flex items-center justify-center gap-1.5 text-xs font-semibold text-neutral-200 cursor-pointer"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                          Move Down
+                        </button>
+                      </div>
+                    )}
+                    {onDeleteChannel && contextMenuTarget.ch.slug !== 'general' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const ch = contextMenuTarget.ch;
+                          setContextMenuTarget(null);
+                          void onDeleteChannel(ch);
+                        }}
+                        className="w-full min-h-[42px] px-3 rounded-[14px] hover:bg-white/10 flex items-center gap-3 text-xs font-semibold text-neutral-300 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        Delete Channel
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

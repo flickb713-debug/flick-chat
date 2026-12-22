@@ -6,6 +6,7 @@ import {
   Check,
   Clock,
   Coins,
+  Gift,
   Lock,
   Orbit,
   Sparkles,
@@ -13,9 +14,11 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { DEFAULT_AVATAR_DECORATIONS, formatCoins, RARITY_LABEL } from '../data/shopCatalog';
+import { giftShopItem } from '../services/flickApi';
 import type { AvatarDecoration, Profile, ProfileEffect } from '../types/flick';
 import { AnimatedAvatarDecoration } from './AnimatedAvatarDecoration';
 import { BrandLogo } from './BrandLogo';
+import { GiftModal } from './GiftModal';
 
 export type ShopSubView =
   | 'home'
@@ -98,6 +101,11 @@ interface ShopViewProps {
   onEquip: (decorationId: string | null) => Promise<void>;
   onPurchaseProfileEffect?: (effectId: string) => Promise<void>;
   onEquipProfileEffect?: (effectId: string | null) => Promise<void>;
+  onGiftDecoration?: (params: {
+    decorationId: string;
+    recipientUserId: string;
+    message?: string;
+  }) => Promise<void>;
   onClaimCoins: () => Promise<{ awarded: number; coins: number; nextClaimAt: string }>;
 }
 
@@ -286,6 +294,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
   onClose,
   onPurchase,
   onEquip,
+  onGiftDecoration,
   onClaimCoins,
 }) => {
   const decorations = useMemo(() => {
@@ -317,6 +326,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
   >(null);
 
   const [confirmingPurchase, setConfirmingPurchase] = useState(false);
+  const [giftTargetDecoration, setGiftTargetDecoration] = useState<AvatarDecoration | null>(null);
   const [busyAction, setBusyAction] = useState<'buy' | 'equip' | 'claim' | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
@@ -1040,17 +1050,41 @@ export const ShopView: React.FC<ShopViewProps> = ({
                   }
 
                   return (
-                    <button
-                      type="button"
-                      disabled={busyAction !== null}
-                      onClick={() => setConfirmingPurchase(true)}
-                      className="w-full min-h-[52px] px-6 rounded-full bg-white hover:bg-[#E5E5E5] text-[#080808] font-bold text-sm inline-flex items-center justify-center gap-2.5 cursor-pointer press-scale shadow-[0_12px_30px_-12px_rgba(255,255,255,0.45)] disabled:opacity-50"
-                    >
-                      <Coins className="w-4 h-4 stroke-[2.3]" />
-                      <span>BUY NOW — {activeDecorationModal.price_coins} Coins</span>
-                    </button>
+                    <div className="flex items-center gap-2.5 w-full">
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => setConfirmingPurchase(true)}
+                        className="flex-1 min-h-[52px] px-5 rounded-full bg-white hover:bg-[#E5E5E5] text-[#080808] font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer press-scale shadow-[0_12px_30px_-12px_rgba(255,255,255,0.45)] disabled:opacity-50"
+                      >
+                        <Coins className="w-4 h-4 stroke-[2.3]" />
+                        <span>BUY NOW — {activeDecorationModal.price_coins} Coins</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => setGiftTargetDecoration(activeDecorationModal)}
+                        aria-label={`Gift ${activeDecorationModal.name}`}
+                        className="min-h-[52px] px-5 rounded-full bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/50 text-sky-200 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer press-scale shrink-0 disabled:opacity-50"
+                      >
+                        <Gift className="w-4 h-4 text-sky-300" />
+                        <span>Gift</span>
+                      </button>
+                    </div>
                   );
                 })()}
+
+                {isDecorationOwned(activeDecorationModal.id) && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => setGiftTargetDecoration(activeDecorationModal)}
+                    className="w-full min-h-[46px] px-6 rounded-full bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/45 text-sky-200 text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer press-scale"
+                  >
+                    <Gift className="w-4 h-4 text-sky-300" />
+                    <span>Gift to a Friend</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1137,6 +1171,39 @@ export const ShopView: React.FC<ShopViewProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
+
+      <GiftModal
+        open={Boolean(giftTargetDecoration)}
+        mode="coins"
+        currentUserId={profile.id}
+        itemName={giftTargetDecoration?.name || ''}
+        priceLabel={
+          giftTargetDecoration ? `${giftTargetDecoration.price_coins} Coins` : ''
+        }
+        priceCoins={giftTargetDecoration?.price_coins}
+        userCoins={coins}
+        reducedMotion={reducedMotion}
+        onClose={() => setGiftTargetDecoration(null)}
+        onConfirmGift={async ({ recipient, message }) => {
+          if (!giftTargetDecoration) return;
+          if (onGiftDecoration) {
+            await onGiftDecoration({
+              decorationId: giftTargetDecoration.id,
+              recipientUserId: recipient.id,
+              message,
+            });
+          } else {
+            await giftShopItem({
+              itemType: 'decoration',
+              itemId: giftTargetDecoration.id,
+              recipientUserId: recipient.id,
+              message,
+            });
+          }
+          setGiftTargetDecoration(null);
+          handleClosePopup();
+        }}
+      />
     </div>
   );
 };

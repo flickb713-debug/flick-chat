@@ -169,7 +169,7 @@ export function createShopRouter(deps: {
     const full = await supabaseAdmin
       .from('profiles')
       .select(
-        'id, coins, shards, equipped_decoration_id, equipped_profile_effect_id, last_coin_claim_at, notification_prefs'
+        'id, display_name, coins, shards, equipped_decoration_id, equipped_profile_effect_id, last_coin_claim_at, notification_prefs'
       )
       .eq('firebase_uid', firebaseUid)
       .maybeSingle();
@@ -1641,6 +1641,605 @@ export function createShopRouter(deps: {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to process admin coin adjustment.',
+      });
+    }
+  });
+
+  /**
+   * GET /api/shop/recipients?q=&limit=&offset=
+   * Returns valid registered FLICK CHAT users eligible to receive gifts.
+   * Excludes caller and blocked users; never exposes private emails.
+   * Resilient to pre-Migration-008/016 schemas where `username` or
+   * `equipped_decoration_id` columns may not exist yet.
+   */
+  router.get('/recipients', async (req: ShopAuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = deps.resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+
+    const rawQ = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 48) : '';
+    const cleanedQ = rawQ.replace(/^@+/, '').trim().toLowerCase();
+    const limitRaw = Number(req.query.limit ?? 30);
+    const offsetRaw = Number(req.query.offset ?? 0);
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(50, Math.floor(limitRaw))) : 30;
+    const offset = Number.isFinite(offsetRaw) ? Math.max(0, Math.floor(offsetRaw)) : 0;
+
+    try {
+      const callerLookup = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+
+      if (callerLookup.error) throw callerLookup.error;
+      const callerId =
+        callerLookup.data && typeof (callerLookup.data as { id?: unknown }).id === 'string'
+          ? (callerLookup.data as { id: string }).id
+          : null;
+
+      if (!callerId) {
+        res.status(404).json({ error: 'Player profile not found.' });
+        return;
+      }
+
+      // Exclude users with blocked friendships in either direction
+      const blockedIds = new Set<string>();
+      try {
+        const relRes = await supabaseAdmin
+          .from('friendships')
+          .select('requester_id, addressee_id, status')
+          .or(`requester_id.eq.${callerId},addressee_id.eq.${callerId}`);
+        if (!relRes.error && Array.isArray(relRes.data)) {
+          for (const rel of relRes.data as Array<{
+            requester_id: string;
+            addressee_id: string;
+            status: string;
+          }>) {
+            if (rel.status === 'blocked') {
+              blockedIds.add(rel.requester_id === callerId ? rel.addressee_id : rel.requester_id);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal if friendships table query fails on minimal setup
+      }
+
+      // Query profiles with progressive schema fallback (never selects email)
+      const selectAttempts = [
+        'id, display_name, username, avatar_url, status, equipped_decoration_id, notification_prefs',
+        'id, display_name, username, avatar_url, status, notification_prefs',
+        'id, display_name, avatar_url, status, notification_prefs',
+        'id, display_name, avatar_url',
+      ];
+
+      let rawRows: Array<Record<string, unknown>> | null = null;
+      let lastErr: unknown = null;
+
+      for (const cols of selectAttempts) {
+        const attempt = await supabaseAdmin
+          .from('profiles')
+          .select(cols)
+          .neq('id', callerId)
+          .order('display_name', { ascending: true })
+          .limit(300);
+
+        if (!attempt.error) {
+          rawRows = (Array.isArray(attempt.data) ? attempt.data : []) as unknown as Array<
+            Record<string, unknown>
+          >;
+          lastErr = null;
+          break;
+        }
+        lastErr = attempt.error;
+        if (!isMissingShopSchemaError(attempt.error)) {
+          const msg = String((attempt.error as { message?: unknown }).message || '').toLowerCase();
+          if (!msg.includes('username') && !msg.includes('status') && !msg.includes('column')) {
+            break;
+          }
+        }
+      }
+
+      if (rawRows === null) {
+        throw lastErr || new Error('Unable to load gift recipients.');
+      }
+
+      const normalized = rawRows
+        .filter((row) => {
+          const id = typeof row.id === 'string' ? row.id : '';
+          return Boolean(id && id !== callerId && !blockedIds.has(id));
+        })
+        .map((row) => {
+          const prefs =
+            row.notification_prefs && typeof row.notification_prefs === 'object'
+              ? (row.notification_prefs as Record<string, unknown>)
+              : null;
+          const colUsername = typeof row.username === 'string' ? row.username.trim() : '';
+          const prefsUsername =
+            typeof prefs?.username === 'string' ? prefs.username.trim() : '';
+          const displayName =
+            typeof row.display_name === 'string' && row.display_name.trim()
+              ? row.display_name.trim()
+              : colUsername || prefsUsername || 'Player';
+          const colDeco =
+            typeof row.equipped_decoration_id === 'string'
+              ? row.equipped_decoration_id.trim()
+              : '';
+          const prefsShop =
+            prefs?.shop && typeof prefs.shop === 'object'
+              ? (prefs.shop as Record<string, unknown>)
+              : null;
+          const prefsDeco =
+            typeof prefsShop?.equipped_decoration_id === 'string'
+              ? prefsShop.equipped_decoration_id.trim()
+              : '';
+
+          return {
+            id: String(row.id),
+            display_name: displayName,
+            username: colUsername || prefsUsername || null,
+            avatar_url: typeof row.avatar_url === 'string' ? row.avatar_url : null,
+            status:
+              row.status === 'online' ||
+              row.status === 'away' ||
+              row.status === 'dnd' ||
+              row.status === 'offline'
+                ? row.status
+                : 'offline',
+            equipped_decoration_id: colDeco || prefsDeco || null,
+          };
+        })
+        .filter((user) => {
+          if (!cleanedQ) return true;
+          const uname = (user.username || '').toLowerCase();
+          const dname = (user.display_name || '').toLowerCase();
+          return uname.includes(cleanedQ) || dname.includes(cleanedQ);
+        });
+
+      const total = normalized.length;
+      const page = normalized.slice(offset, offset + limit);
+
+      res.json({
+        recipients: page,
+        total,
+        hasMore: offset + page.length < total,
+        offset,
+        limit,
+      });
+    } catch (err) {
+      console.warn('[ShopRecipients] Error loading recipients:', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load gift recipients.',
+      });
+    }
+  });
+
+  /**
+   * POST /api/shop/gift
+   * Atomically purchases and gifts an avatar decoration or profile effect to another valid user.
+   */
+  router.post('/gift', async (req: ShopAuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = deps.resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      itemType?: unknown;
+      itemId?: unknown;
+      recipientUserId?: unknown;
+      message?: unknown;
+      idempotencyKey?: unknown;
+    };
+
+    const itemType =
+      body.itemType === 'decoration' || body.itemType === 'profile_effect'
+        ? body.itemType
+        : 'decoration';
+    const itemId = typeof body.itemId === 'string' ? body.itemId.trim() : '';
+    const recipientUserId =
+      typeof body.recipientUserId === 'string' ? body.recipientUserId.trim() : '';
+    const message =
+      typeof body.message === 'string' ? body.message.trim().slice(0, 200) : '';
+    const idempotencyKey =
+      typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim().length >= 8
+        ? body.idempotencyKey.trim().slice(0, 128)
+        : `gift_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+    if (!itemId || !recipientUserId) {
+      res.status(400).json({ error: 'itemId and recipientUserId are required.' });
+      return;
+    }
+
+    try {
+      const [
+        { row: senderRow, hasMigrationColumns },
+        { catalog, hasCatalogTable },
+        { profileEffectsCatalog, hasEffectsTable },
+      ] = await Promise.all([
+        resolveUserProfileRow(supabaseAdmin, fbUser.uid),
+        loadCatalog(supabaseAdmin),
+        loadProfileEffectsCatalog(supabaseAdmin),
+      ]);
+
+      if (!senderRow || typeof senderRow.id !== 'string') {
+        res.status(404).json({ error: 'Sender profile not found.' });
+        return;
+      }
+
+      const senderId = senderRow.id;
+      if (senderId === recipientUserId) {
+        res.status(400).json({
+          error: 'You cannot send a gift to yourself.',
+          code: 'SELF_GIFT_FORBIDDEN',
+        });
+        return;
+      }
+
+      const recipientRes = await supabaseAdmin
+        .from('profiles')
+        .select('id, display_name, username, avatar_url, notification_prefs')
+        .eq('id', recipientUserId)
+        .maybeSingle();
+
+      if (recipientRes.error) throw recipientRes.error;
+      if (!recipientRes.data) {
+        res.status(404).json({ error: 'Selected gift recipient does not exist.' });
+        return;
+      }
+      const recipient = recipientRes.data as {
+        id: string;
+        display_name: string;
+        username: string | null;
+        avatar_url: string | null;
+        notification_prefs?: unknown;
+      };
+
+      // Resolve item & authoritative DB/catalog price
+      let itemName = '';
+      let price = 0;
+      if (itemType === 'decoration') {
+        const item = catalog.find((d) => d.id === itemId);
+        if (!item) {
+          res.status(404).json({ error: 'Shop decoration not found.' });
+          return;
+        }
+        if (!item.is_available) {
+          res.status(400).json({ error: 'This decoration is not available for gifting.' });
+          return;
+        }
+        itemName = item.name;
+        price = Math.max(0, Math.floor(item.price_coins));
+      } else {
+        const effect = profileEffectsCatalog.find((e) => e.id === itemId);
+        if (!effect) {
+          res.status(404).json({ error: 'Profile effect not found.' });
+          return;
+        }
+        if (!effect.is_available) {
+          res.status(400).json({ error: 'This profile effect is not available for gifting.' });
+          return;
+        }
+        itemName = effect.name;
+        price = Math.max(0, Math.floor(effect.price_coins));
+      }
+
+      // Duplicate idempotency check
+      const dupCheck = await supabaseAdmin
+        .from('shop_gifts')
+        .select('*')
+        .eq('idempotency_key', idempotencyKey)
+        .maybeSingle();
+
+      const hasGiftsTable =
+        !dupCheck.error ||
+        !(
+          dupCheck.error.code === '42P01' ||
+          dupCheck.error.code === 'PGRST205' ||
+          String(dupCheck.error.message || '').toLowerCase().includes('shop_gifts')
+        );
+
+      if (hasGiftsTable && dupCheck.data) {
+        res.status(409).json({
+          error: 'This gift transaction has already been processed.',
+          code: 'DUPLICATE_GIFT',
+          gift: dupCheck.data,
+        });
+        return;
+      }
+
+      // Verify recipient doesn't already own the item
+      if (hasMigrationColumns) {
+        const invTable = itemType === 'decoration' ? 'user_decorations' : 'user_profile_effects';
+        const fkCol = itemType === 'decoration' ? 'decoration_id' : 'effect_id';
+        const hasInvTable = itemType === 'decoration' ? hasCatalogTable : hasEffectsTable;
+
+        if (hasInvTable) {
+          const ownRes = await supabaseAdmin
+            .from(invTable)
+            .select('id')
+            .eq('user_id', recipient.id)
+            .eq(fkCol, itemId)
+            .maybeSingle();
+          if (!ownRes.error && ownRes.data) {
+            res.status(409).json({
+              error: `${recipient.display_name} already owns ${itemName}.`,
+              code: 'RECIPIENT_ALREADY_OWNS',
+            });
+            return;
+          }
+        }
+      }
+
+      const senderBlob = readFallbackShopBlob(senderRow.notification_prefs);
+      const currentCoins =
+        hasMigrationColumns && typeof senderRow.coins === 'number' && Number.isFinite(senderRow.coins)
+          ? senderRow.coins
+          : senderBlob.coins;
+      const unlimitedCoins = Boolean(senderBlob.unlimited_coins) || currentCoins >= 999_000_000;
+
+      if (!unlimitedCoins && currentCoins < price) {
+        res.status(400).json({
+          error: `Insufficient coins to gift ${itemName}. You need ${price} Coins (${price - currentCoins} more).`,
+          code: 'INSUFFICIENT_COINS',
+          requiredCoins: price,
+          currentCoins,
+        });
+        return;
+      }
+
+      const nextCoins = unlimitedCoins ? currentCoins : currentCoins - price;
+      const nowIso = new Date().toISOString();
+
+      // Atomic coin deduction for sender (if not unlimited)
+      if (!unlimitedCoins) {
+        if (hasMigrationColumns) {
+          const deductRes = await supabaseAdmin
+            .from('profiles')
+            .update({ coins: nextCoins, updated_at: nowIso })
+            .eq('id', senderId)
+            .eq('coins', currentCoins)
+            .gte('coins', price)
+            .select('coins')
+            .single();
+
+          if (deductRes.error || !deductRes.data) {
+            res.status(409).json({
+              error: 'Your coin balance changed during gift checkout. Please retry.',
+              code: 'BALANCE_CONFLICT',
+            });
+            return;
+          }
+        } else {
+          const prefsRoot =
+            senderRow.notification_prefs && typeof senderRow.notification_prefs === 'object'
+              ? (senderRow.notification_prefs as Record<string, unknown>)
+              : {};
+          await supabaseAdmin
+            .from('profiles')
+            .update({
+              notification_prefs: {
+                ...prefsRoot,
+                shop: { ...senderBlob, coins: nextCoins },
+              },
+              updated_at: nowIso,
+            })
+            .eq('id', senderId);
+        }
+      }
+
+      // Grant item to recipient
+      const rollbackSenderCoins = async () => {
+        if (!unlimitedCoins && hasMigrationColumns) {
+          await supabaseAdmin
+            .from('profiles')
+            .update({ coins: currentCoins, updated_at: new Date().toISOString() })
+            .eq('id', senderId)
+            .eq('coins', nextCoins);
+        }
+      };
+
+      if (hasMigrationColumns && (itemType === 'decoration' ? hasCatalogTable : hasEffectsTable)) {
+        const grantRes =
+          itemType === 'decoration'
+            ? await supabaseAdmin.from('user_decorations').insert({
+                user_id: recipient.id,
+                decoration_id: itemId,
+                purchase_price: price,
+                purchased_at: nowIso,
+              })
+            : await supabaseAdmin.from('user_profile_effects').insert({
+                user_id: recipient.id,
+                effect_id: itemId,
+                purchase_price: price,
+                purchased_at: nowIso,
+              });
+        if (grantRes.error) {
+          await rollbackSenderCoins();
+          if (grantRes.error.code === '23505') {
+            res.status(409).json({
+              error: `${recipient.display_name} already owns ${itemName}.`,
+              code: 'RECIPIENT_ALREADY_OWNS',
+            });
+            return;
+          }
+          throw grantRes.error;
+        }
+      } else {
+        const recPrefsRoot =
+          recipient.notification_prefs && typeof recipient.notification_prefs === 'object'
+            ? (recipient.notification_prefs as Record<string, unknown>)
+            : {};
+        const recBlob = readFallbackShopBlob(recPrefsRoot);
+        const alreadyOwned =
+          itemType === 'decoration'
+            ? recBlob.owned_decorations.some((d) => d.decoration_id === itemId)
+            : recBlob.owned_profile_effects.some((e) => e.effect_id === itemId);
+        if (alreadyOwned) {
+          await rollbackSenderCoins();
+          res.status(409).json({
+            error: `${recipient.display_name} already owns ${itemName}.`,
+            code: 'RECIPIENT_ALREADY_OWNS',
+          });
+          return;
+        }
+        const updatedBlob =
+          itemType === 'decoration'
+            ? {
+                ...recBlob,
+                owned_decorations: [
+                  ...recBlob.owned_decorations,
+                  { decoration_id: itemId, purchase_price: price, purchased_at: nowIso },
+                ],
+              }
+            : {
+                ...recBlob,
+                owned_profile_effects: [
+                  ...recBlob.owned_profile_effects,
+                  { effect_id: itemId, purchase_price: price, purchased_at: nowIso },
+                ],
+              };
+        await supabaseAdmin
+          .from('profiles')
+          .update({
+            notification_prefs: { ...recPrefsRoot, shop: updatedBlob },
+            updated_at: nowIso,
+          })
+          .eq('id', recipient.id);
+      }
+
+      // Record gift transaction (payment_method='coins' strictly separated from Shards subscriptions)
+      let giftRecord: Record<string, unknown> = {
+        id: `gift_${Date.now()}`,
+        sender_id: senderId,
+        recipient_id: recipient.id,
+        gift_type: itemType,
+        item_id: itemId,
+        item_name: itemName,
+        price_coins: price,
+        payment_method: 'coins',
+        message,
+        idempotency_key: idempotencyKey,
+        status: 'completed',
+        created_at: nowIso,
+      };
+
+      if (hasGiftsTable) {
+        const baseInsert = {
+          sender_id: senderId,
+          recipient_id: recipient.id,
+          gift_type: itemType,
+          item_id: itemId,
+          item_name: itemName,
+          price_coins: price,
+          message,
+          idempotency_key: idempotencyKey,
+          status: 'completed',
+          created_at: nowIso,
+        };
+        let giftIns = await supabaseAdmin
+          .from('shop_gifts')
+          .insert({ ...baseInsert, payment_method: 'coins' })
+          .select('*')
+          .single();
+        if (
+          giftIns.error &&
+          String(giftIns.error.message || '').toLowerCase().includes('payment_method')
+        ) {
+          giftIns = await supabaseAdmin
+            .from('shop_gifts')
+            .insert(baseInsert)
+            .select('*')
+            .single();
+        }
+        if (!giftIns.error && giftIns.data) {
+          giftRecord = giftIns.data as Record<string, unknown>;
+        }
+      }
+
+      // Notify recipient
+      const senderDisplay =
+        typeof senderRow.display_name === 'string' && senderRow.display_name.trim()
+          ? senderRow.display_name.trim()
+          : fbUser.name || 'A friend';
+      await supabaseAdmin.from('notifications').insert({
+        user_id: recipient.id,
+        actor_id: senderId,
+        type: 'system',
+        title: `Gift received from ${senderDisplay}!`,
+        body: message
+          ? `${senderDisplay} gifted you ${itemName}: "${message}"`
+          : `${senderDisplay} gifted you ${itemName}. It is now in your inventory!`,
+        entity_id: itemId,
+        is_read: false,
+      });
+
+      res.json({
+        ok: true,
+        coins: nextCoins,
+        gift: {
+          ...giftRecord,
+          recipient: {
+            id: recipient.id,
+            display_name: recipient.display_name,
+            username: recipient.username,
+            avatar_url: recipient.avatar_url,
+          },
+        },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to send gift.',
+      });
+    }
+  });
+
+  /**
+   * GET /api/shop/gifts
+   * Returns gift history for the authenticated user.
+   */
+  router.get('/gifts', async (req: ShopAuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = deps.resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+
+    try {
+      const { row: profileRow } = await resolveUserProfileRow(supabaseAdmin, fbUser.uid);
+      if (!profileRow || typeof profileRow.id !== 'string') {
+        res.status(404).json({ error: 'Player profile not found.' });
+        return;
+      }
+
+      const giftRes = await supabaseAdmin
+        .from('shop_gifts')
+        .select('*')
+        .or(`sender_id.eq.${profileRow.id},recipient_id.eq.${profileRow.id}`)
+        .order('created_at', { ascending: false })
+        .limit(50);
+
+      if (giftRes.error) {
+        if (
+          giftRes.error.code === '42P01' ||
+          giftRes.error.code === 'PGRST205' ||
+          String(giftRes.error.message || '').toLowerCase().includes('shop_gifts')
+        ) {
+          res.json({ gifts: [] });
+          return;
+        }
+        throw giftRes.error;
+      }
+
+      res.json({ gifts: giftRes.data ?? [] });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load shop gifts.',
       });
     }
   });

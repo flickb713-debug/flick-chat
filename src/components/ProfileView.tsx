@@ -105,11 +105,15 @@ interface ProfileViewProps {
   ownedProfileEffectIds?: string[];
   ownedProfileEffectRecords?: UserProfileEffect[];
   equippedProfileEffectId?: string | null;
+  shardsState?: import('../types/flick').ShardsStatePayload | null;
   initialSubView?: ProfileSubView;
   requestedSettingsSection?: { section: SettingsSectionId; nonce: number } | null;
   requestedSubView?: { view: ProfileSubView; nonce: number } | null;
+  developerMode?: boolean;
+  onToggleDeveloperMode?: (next: boolean) => void;
   onUpdateMotionPrefs: (next: MotionPreferences) => void;
   onOpenShop?: (initialView?: ShopSubView, decorationId?: string | null) => void;
+  onOpenShards?: () => void;
   onSelectAvatarPreset?: (avatarUrl: string) => Promise<void>;
   onEquipDecoration?: (decorationId: string | null) => Promise<void>;
   onEquipProfileEffect?: (effectId: string | null) => Promise<void>;
@@ -210,11 +214,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   ownedProfileEffectIds = [],
   ownedProfileEffectRecords = [],
   equippedProfileEffectId,
+  shardsState,
   initialSubView = 'overview',
   requestedSettingsSection,
   requestedSubView,
+  developerMode = false,
+  onToggleDeveloperMode,
   onUpdateMotionPrefs,
   onOpenShop,
+  onOpenShards,
   onSelectAvatarPreset,
   onEquipDecoration,
   onEquipProfileEffect,
@@ -963,6 +971,33 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               className="w-5 h-5 accent-[#DC2626]"
             />
           </label>
+
+          <label className="flex items-center justify-between gap-4 py-2 border-t border-[#242429] cursor-pointer">
+            <div>
+              <p className="text-sm font-medium text-white">Developer Mode</p>
+              <p className="text-xs text-[#9E9EA8]">
+                Show Server IDs and quick copy controls inside community screens
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={developerMode}
+              aria-label="Toggle Developer Mode"
+              onClick={() => onToggleDeveloperMode?.(!developerMode)}
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                developerMode
+                  ? 'bg-white border-white'
+                  : 'bg-[#18181B] border-[#3F3F46]'
+              }`}
+            >
+              <span
+                className={`inline-block h-4 w-4 rounded-full transition-transform ${
+                  developerMode ? 'translate-x-6 bg-black' : 'translate-x-1 bg-[#A1A1AA]'
+                }`}
+              />
+            </button>
+          </label>
         </div>
       );
     }
@@ -1171,7 +1206,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     type="button"
                     onClick={() => openEditProfile('overview')}
                     aria-label="Edit banner and avatar"
-                    className="relative z-30 ml-auto m-3.5 min-h-[40px] px-3.5 rounded-xl bg-black/75 backdrop-blur-md border border-white/20 hover:border-white text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale float-right"
+                    title="Edit profile"
+                    className="absolute top-3.5 right-3.5 z-30 min-h-[42px] px-3.5 rounded-xl bg-black/80 backdrop-blur-md border border-white/25 hover:border-white text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale shadow-[0_8px_24px_rgba(0,0,0,0.65)]"
                   >
                     <Pencil className="w-3.5 h-3.5" />
                     <span>Edit</span>
@@ -1199,9 +1235,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <h1
                     className={`${
                       activeDecorationId ? 'mt-9 sm:mt-10' : 'mt-2.5'
-                    } font-display text-2xl sm:text-3xl font-bold tracking-tight text-white break-words max-w-full`}
+                    } font-display text-2xl sm:text-3xl font-bold tracking-tight text-white break-words max-w-full inline-flex items-center justify-center gap-2`}
                   >
-                    {profile.display_name}
+                    <span>{profile.display_name}</span>
+                    {shardsState && shardsState.effectiveTier !== 'free' && (
+                      <span
+                        title={
+                          shardsState.effectiveTier === 'shards'
+                            ? 'Shards Subscriber'
+                            : 'Shards Basic Subscriber'
+                        }
+                        className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-sky-500/20 border border-sky-400/50 text-sky-300 shrink-0"
+                      >
+                        <Gem className="w-3.5 h-3.5" />
+                      </span>
+                    )}
                   </h1>
 
                   {/* Smaller Subtle Username Directly Underneath Name */}
@@ -1464,6 +1512,80 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </div>
               </section>
 
+              {/* Shards Subscription & Gift History */}
+              <section
+                aria-label="Shards membership and gifts"
+                className="rounded-2xl bg-[#111113] border border-[#242429] p-4 sm:p-5 space-y-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-400/40 flex items-center justify-center text-sky-400 shrink-0">
+                      <Gem className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <h2 className="font-display text-sm font-bold text-white">
+                        {shardsState?.effectiveTier === 'shards'
+                          ? 'Shards Active'
+                          : shardsState?.effectiveTier === 'basic'
+                          ? 'Shards Basic Active'
+                          : 'Shards Membership'}
+                      </h2>
+                      <p className="text-xs text-[#9E9EA8]">
+                        {shardsState?.effectiveTier && shardsState.effectiveTier !== 'free'
+                          ? `Upload limit: ${shardsState.uploadLimitLabel}${
+                              shardsState.subscription.expires_at
+                                ? ` · Valid until ${new Date(
+                                    shardsState.subscription.expires_at
+                                  ).toLocaleDateString()}`
+                                : ''
+                            }`
+                          : 'Free plan · 100 MB upload limit'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onOpenShards?.()}
+                    className="min-h-[40px] px-4 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/45 text-sky-200 text-xs font-bold cursor-pointer press-scale"
+                  >
+                    {shardsState?.effectiveTier && shardsState.effectiveTier !== 'free'
+                      ? 'Manage Shards'
+                      : 'Explore Shards'}
+                  </button>
+                </div>
+
+                {shardsState?.gifts && shardsState.gifts.length > 0 && (
+                  <div className="pt-3 border-t border-white/[0.08] space-y-2">
+                    <p className="text-xs font-semibold text-[#A1A1AA]">Recent Gifts</p>
+                    <div className="space-y-2">
+                      {shardsState.gifts.slice(0, 4).map((gift) => {
+                        const received = gift.recipient_id === profile.id;
+                        return (
+                          <div
+                            key={gift.id}
+                            className="flex items-center justify-between gap-3 rounded-xl bg-white/[0.03] border border-white/[0.07] px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <p className="font-semibold text-white truncate">
+                                {gift.item_name}
+                              </p>
+                              <p className="text-[#9E9EA8] truncate">
+                                {received
+                                  ? `From ${gift.sender?.display_name || 'a friend'}`
+                                  : `Sent to ${gift.recipient?.display_name || 'a friend'}`}
+                              </p>
+                            </div>
+                            <span className="text-[11px] font-mono-tabular text-[#9E9EA8] shrink-0">
+                              {received ? 'Received' : 'Sent'}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </section>
+
               {feedback && (
                 <div className="p-3.5 rounded-2xl bg-[#18181C] border border-white/20 text-xs text-white text-center">
                   {feedback}
@@ -1531,14 +1653,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => setComingSoonFeature('Shards')}
-                    className={`min-h-[48px] rounded-full flex flex-col items-center justify-center gap-1 px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 press-scale cursor-pointer ${
-                      comingSoonFeature === 'Shards'
-                        ? 'bg-[#DC2626]/20 border border-[#DC2626]/60 text-white'
-                        : 'text-white/90 hover:text-white hover:bg-[#1B1B22]'
-                    }`}
+                    onClick={() => {
+                      if (onOpenShards) {
+                        onOpenShards();
+                      } else {
+                        setComingSoonFeature('Shards');
+                      }
+                    }}
+                    className="min-h-[48px] rounded-full flex flex-col items-center justify-center gap-1 px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 press-scale cursor-pointer text-white/90 hover:text-white hover:bg-sky-500/15"
                   >
-                    <Gem className="w-[18px] h-[18px] text-[#EF4444]" />
+                    <Gem className="w-[18px] h-[18px] text-sky-400" />
                     <span>Shards</span>
                   </button>
 

@@ -17,7 +17,9 @@ export interface MessageSeenState {
  *   so a message is never falsely marked as Seen when only a subset of members viewed it.
  */
 export function computeMessageSeenState(
-  msg: Pick<Message, 'sender_id' | 'deleted_at' | 'message_type' | 'reads'>,
+  msg: Pick<Message, 'sender_id' | 'deleted_at' | 'message_type' | 'reads'> & {
+    created_at?: string;
+  },
   currentUserId: string,
   conversation: Pick<Conversation, 'type' | 'members'>
 ): MessageSeenState {
@@ -75,15 +77,34 @@ export function computeMessageSeenState(
   // Direct message (1:1)
   if (otherMemberIds.length > 0) {
     const recipientId = otherMemberIds[0]!;
-    if (!readsByUser.has(recipientId)) {
-      return { seen: false, seenCount: 0, expectedCount: 1, seenAt: null };
+    if (readsByUser.has(recipientId)) {
+      return {
+        seen: true,
+        seenCount: 1,
+        expectedCount: 1,
+        seenAt: readsByUser.get(recipientId) || null,
+      };
     }
-    return {
-      seen: true,
-      seenCount: 1,
-      expectedCount: 1,
-      seenAt: readsByUser.get(recipientId) || null,
-    };
+
+    // Fallback to peer's conversation_members.last_read_at when per-message read rows
+    // were missed or blocked on an older client. Strictly requires last_read_at > created_at
+    // so unread or same-timestamp messages are never falsely marked Seen.
+    const recipientMember = (conversation.members ?? []).find((m) => m.user_id === recipientId);
+    const lastReadAt = recipientMember?.last_read_at;
+    if (lastReadAt && msg.created_at) {
+      const readMs = Date.parse(lastReadAt);
+      const createdMs = Date.parse(msg.created_at);
+      if (Number.isFinite(readMs) && Number.isFinite(createdMs) && readMs > createdMs) {
+        return {
+          seen: true,
+          seenCount: 1,
+          expectedCount: 1,
+          seenAt: lastReadAt,
+        };
+      }
+    }
+
+    return { seen: false, seenCount: 0, expectedCount: 1, seenAt: null };
   }
 
   // Fallback only if conversation.members was omitted in a lightweight caller

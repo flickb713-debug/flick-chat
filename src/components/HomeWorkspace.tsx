@@ -1,6 +1,17 @@
 import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowRight, Bell, MessageSquare, Search, UserPlus, X } from 'lucide-react';
+import {
+  ArrowRight,
+  Bell,
+  Link2,
+  MessageSquare,
+  Plus,
+  Search,
+  Settings,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
 import { Avatar } from './Avatar';
 import { BrandLogo } from './BrandLogo';
 import { ChatThread } from './ChatThread';
@@ -9,11 +20,16 @@ import type {
   Conversation,
   Friendship,
   GamingEvent,
+  GroupCategory,
+  GroupChannel,
   Message,
   Profile,
+  ShardsStatePayload,
   TeamRecruitment,
   VoiceParticipant,
 } from '../types/flick';
+
+type HomeListTab = 'friends' | 'chats' | 'groups';
 
 interface HomeWorkspaceProps {
   currentUser: Profile;
@@ -38,6 +54,8 @@ interface HomeWorkspaceProps {
   isSpeaking: boolean;
   reducedMotion: boolean;
   redGlowBorders: boolean;
+  shardsState?: ShardsStatePayload | null;
+  onOpenShards?: () => void;
   onSelectConversation: (convId: string | null) => void;
   onSelectChannel?: (convId: string, channelId: string) => void;
   onJumpToNotifications: () => void;
@@ -55,10 +73,13 @@ interface HomeWorkspaceProps {
     convId: string,
     params: {
       content: string;
-      messageType?: 'text' | 'announcement';
+      messageType?: 'text' | 'announcement' | 'gif' | 'sticker';
+      mediaUrl?: string | null;
+      mediaTitle?: string | null;
       replyToId?: string | null;
       attachmentFile?: File | null;
-      voiceBlob?: { file: File; durationSeconds: number } | null;
+      onUploadProgress?: (percent: number) => void;
+      voiceBlob?: { file: File; durationSeconds: number; waveformPeaks?: number[] } | null;
       channelId?: string | null;
     }
   ) => Promise<void>;
@@ -70,6 +91,30 @@ interface HomeWorkspaceProps {
   onReportMessage?: (convId: string, message: Message, reason: string) => Promise<void>;
   onTypingSignal: (convId: string) => void;
   onOpenGroupSettings: (group: Conversation) => void;
+  categoriesByConv?: Record<string, GroupCategory[]>;
+  hideMutedChannelsByConv?: Record<string, boolean>;
+  canManageSettingsByConv?: Record<string, boolean>;
+  onToggleCategoryCollapsed?: (convId: string, categoryId: string, nextCollapsed: boolean) => void;
+  onManageChannelPermissions?: (convId: string, channel: GroupChannel) => void;
+  onManageCategoryPermissions?: (convId: string, category: GroupCategory) => void;
+  onDuplicateChannel?: (convId: string, channel: GroupChannel) => Promise<void> | void;
+  onDeleteChannel?: (convId: string, channel: GroupChannel) => Promise<void> | void;
+  onSyncCategoryPermissions?: (convId: string, category: GroupCategory) => Promise<void> | void;
+  onDeleteCategory?: (convId: string, category: GroupCategory) => Promise<void> | void;
+  onMoveCategory?: (convId: string, categoryId: string, direction: 'up' | 'down') => Promise<void> | void;
+  onMoveChannel?: (convId: string, channelId: string, direction: 'up' | 'down') => Promise<void> | void;
+  onOpenCommunityOverview?: (group: Conversation) => void;
+  onOpenCommunityEvents?: (group: Conversation) => void;
+  onBoostCommunity?: (group: Conversation) => Promise<void> | void;
+  onCopyInviteLink?: (group: Conversation) => void;
+  onCreateChannel?: (group: Conversation) => void;
+  onCreateCategory?: (group: Conversation) => void;
+  onRefreshChannels?: (groupId: string) => Promise<void> | void;
+  onExecuteCommand?: (
+    convId: string,
+    command: string,
+    channelId?: string | null
+  ) => Promise<{ message: string; clearedIds?: string[] } | void>;
   onJoinVoice: (convId: string) => Promise<void>;
   onLeaveVoice: () => Promise<void>;
   onToggleMute: () => void;
@@ -86,6 +131,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   currentUser,
   friendships,
   conversations,
+  publicGroups,
   unreadNotifications,
   activeConversationId,
   activeChannelByConv,
@@ -99,12 +145,15 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   isDeafened,
   isSpeaking,
   reducedMotion,
-  redGlowBorders,
+  shardsState,
+  onOpenShards,
   onSelectConversation,
   onSelectChannel,
   onJumpToNotifications,
   onJumpToProfile,
   onOpenAddFriend,
+  onOpenCreateGroup,
+  onOpenJoinGroup,
   onOpenFriendProfile,
   onStartDm,
   onLoadOlderMessages,
@@ -117,16 +166,40 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   onReportMessage,
   onTypingSignal,
   onOpenGroupSettings,
+  categoriesByConv,
+  hideMutedChannelsByConv,
+  canManageSettingsByConv,
+  onToggleCategoryCollapsed,
+  onManageChannelPermissions,
+  onManageCategoryPermissions,
+  onDuplicateChannel,
+  onDeleteChannel,
+  onSyncCategoryPermissions,
+  onDeleteCategory,
+  onMoveCategory,
+  onMoveChannel,
+  onOpenCommunityOverview,
+  onOpenCommunityEvents,
+  onBoostCommunity,
+  onCopyInviteLink,
+  onCreateChannel,
+  onCreateCategory,
+  onRefreshChannels,
+  onExecuteCommand,
   onJoinVoice,
   onLeaveVoice,
   onToggleMute,
   onToggleDeafen,
   onPreviewMedia,
+  onJoinPublicGroup,
   isVisible = true,
   onMessagesViewed,
 }) => {
+  const [activeTab, setActiveTab] = useState<HomeListTab>('friends');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
+  const [joiningGroupId, setJoiningGroupId] = useState<string | null>(null);
+  const [groupFeedback, setGroupFeedback] = useState<string | null>(null);
 
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeConversationId) ?? null,
@@ -152,8 +225,18 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
       .map((f) => f.peer as Profile);
   }, [friendships]);
 
+  const dmConversations = useMemo(
+    () => conversations.filter((c) => c.type === 'dm'),
+    [conversations]
+  );
+  const myGroups = useMemo(
+    () => conversations.filter((c) => c.type === 'group'),
+    [conversations]
+  );
+
+  const q = searchQuery.trim().toLowerCase();
+
   const filteredFriends = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
     if (!q) return acceptedFriends;
     return acceptedFriends.filter((p) => {
       const name = (p.display_name || '').toLowerCase();
@@ -161,7 +244,57 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
       const flickId = (p.flick_id || '').toLowerCase();
       return name.includes(q) || username.includes(q) || flickId.includes(q);
     });
-  }, [acceptedFriends, searchQuery]);
+  }, [acceptedFriends, q]);
+
+  const filteredDms = useMemo(() => {
+    if (!q) return dmConversations;
+    return dmConversations.filter((conv) => {
+      const name = (conv.peer?.display_name || conv.name || '').toLowerCase();
+      const username = (conv.peer?.username || '').toLowerCase();
+      const last = (conv.last_message?.content || '').toLowerCase();
+      return name.includes(q) || username.includes(q) || last.includes(q);
+    });
+  }, [dmConversations, q]);
+
+  const filteredGroups = useMemo(() => {
+    if (!q) return myGroups;
+    return myGroups.filter((g) => {
+      return (
+        (g.name || '').toLowerCase().includes(q) ||
+        (g.description || '').toLowerCase().includes(q)
+      );
+    });
+  }, [myGroups, q]);
+
+  const filteredPublicGroups = useMemo(() => {
+    if (!q) return publicGroups;
+    return publicGroups.filter((g) => {
+      return (
+        (g.name || '').toLowerCase().includes(q) ||
+        (g.description || '').toLowerCase().includes(q)
+      );
+    });
+  }, [publicGroups, q]);
+
+  const unreadChatsCount = dmConversations.reduce((acc, c) => acc + (c.unread_count || 0), 0);
+  const unreadGroupsCount = myGroups.reduce((acc, c) => acc + (c.unread_count || 0), 0);
+
+  const handleJoinPublic = async (group: Conversation) => {
+    setJoiningGroupId(group.id);
+    setGroupFeedback(null);
+    try {
+      const res = await onJoinPublicGroup(group.invite_code || group.id);
+      if (res && res.pending) {
+        setGroupFeedback(res.message || 'Join request sent to group staff.');
+      } else {
+        setGroupFeedback(`Joined ${group.name}.`);
+      }
+    } catch (err) {
+      setGroupFeedback(err instanceof Error ? err.message : 'Unable to join group.');
+    } finally {
+      setJoiningGroupId(null);
+    }
+  };
 
   return (
     <div className="flex flex-col h-full w-full overflow-hidden bg-[#050505]">
@@ -189,11 +322,99 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               isDeafened={isDeafened}
               isSpeaking={isSpeaking}
               reducedMotion={reducedMotion}
+              shardsState={shardsState}
+              onOpenShards={onOpenShards}
               channels={activeConversation.channels ?? []}
+              categories={
+                categoriesByConv?.[activeConversation.id]?.length
+                  ? categoriesByConv[activeConversation.id]
+                  : activeConversation.categories ?? []
+              }
               activeChannelId={activeChannelId}
+              hideMutedChannels={Boolean(hideMutedChannelsByConv?.[activeConversation.id])}
+              canManageSettings={canManageSettingsByConv?.[activeConversation.id]}
+              onToggleCategoryCollapsed={
+                onToggleCategoryCollapsed
+                  ? (categoryId, nextCollapsed) =>
+                      onToggleCategoryCollapsed(activeConversation.id, categoryId, nextCollapsed)
+                  : undefined
+              }
               onSelectChannel={
                 onSelectChannel
                   ? (channelId) => onSelectChannel(activeConversation.id, channelId)
+                  : undefined
+              }
+              onManageChannelPermissions={
+                onManageChannelPermissions
+                  ? (channel) => onManageChannelPermissions(activeConversation.id, channel)
+                  : undefined
+              }
+              onManageCategoryPermissions={
+                onManageCategoryPermissions
+                  ? (category) => onManageCategoryPermissions(activeConversation.id, category)
+                  : undefined
+              }
+              onDuplicateChannel={
+                onDuplicateChannel
+                  ? (channel) => onDuplicateChannel(activeConversation.id, channel)
+                  : undefined
+              }
+              onDeleteChannel={
+                onDeleteChannel
+                  ? (channel) => onDeleteChannel(activeConversation.id, channel)
+                  : undefined
+              }
+              onSyncCategoryPermissions={
+                onSyncCategoryPermissions
+                  ? (category) => onSyncCategoryPermissions(activeConversation.id, category)
+                  : undefined
+              }
+              onDeleteCategory={
+                onDeleteCategory
+                  ? (category) => onDeleteCategory(activeConversation.id, category)
+                  : undefined
+              }
+              onMoveCategory={
+                onMoveCategory
+                  ? (categoryId, direction) =>
+                      onMoveCategory(activeConversation.id, categoryId, direction)
+                  : undefined
+              }
+              onMoveChannel={
+                onMoveChannel
+                  ? (channelId, direction) =>
+                      onMoveChannel(activeConversation.id, channelId, direction)
+                  : undefined
+              }
+              onOpenCommunityOverview={
+                onOpenCommunityOverview
+                  ? () => onOpenCommunityOverview(activeConversation)
+                  : undefined
+              }
+              onOpenCommunityEvents={
+                onOpenCommunityEvents
+                  ? () => onOpenCommunityEvents(activeConversation)
+                  : undefined
+              }
+              onBoostCommunity={
+                onBoostCommunity ? () => onBoostCommunity(activeConversation) : undefined
+              }
+              onCopyInviteLink={
+                onCopyInviteLink ? () => onCopyInviteLink(activeConversation) : undefined
+              }
+              onCreateChannel={
+                onCreateChannel ? () => onCreateChannel(activeConversation) : undefined
+              }
+              onCreateCategory={
+                onCreateCategory ? () => onCreateCategory(activeConversation) : undefined
+              }
+              onRefreshChannels={
+                onRefreshChannels ? () => onRefreshChannels(activeConversation.id) : undefined
+              }
+              onExecuteCommand={
+                onExecuteCommand
+                  ? (command, channelId) =>
+                      onExecuteCommand(activeConversation.id, command, channelId)
                   : undefined
               }
               onBack={() => onSelectConversation(null)}
@@ -290,16 +511,52 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                 className="pointer-events-none absolute inset-0 opacity-35"
                 style={{
                   background:
-                    'radial-gradient(circle at 50% 20%, rgba(229, 30, 42, 0.1), transparent 60%)',
+                    'radial-gradient(circle at 50% 20%, rgba(229, 30, 42, 0.08), transparent 60%)',
                 }}
               />
 
               <div className="max-w-3xl mx-auto space-y-5 relative z-10">
-                {/* Top Section: Search Icon + Add Friend Button */}
-                <section
-                  aria-label="Home actions"
-                  className="flex items-center justify-between gap-3"
+                {/* Segmented Navigation: Friends | Chats | Groups */}
+                <nav
+                  aria-label="Home sections"
+                  className="grid grid-cols-3 gap-1 p-1 rounded-[18px] bg-[#101014] border border-white/12"
                 >
+                  {(
+                    [
+                      { id: 'friends', label: 'Friends', count: 0 },
+                      { id: 'chats', label: 'Chats', count: unreadChatsCount },
+                      { id: 'groups', label: 'Groups', count: unreadGroupsCount },
+                    ] as const
+                  ).map((tab) => {
+                    const active = activeTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setActiveTab(tab.id)}
+                        className={`min-h-[42px] rounded-[14px] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer press-scale ${
+                          active
+                            ? 'bg-white text-[#080808] shadow-sm'
+                            : 'text-[#A1A1AA] hover:text-white'
+                        }`}
+                      >
+                        <span>{tab.label}</span>
+                        {tab.count > 0 && (
+                          <span
+                            className={`min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-mono-tabular font-bold inline-flex items-center justify-center ${
+                              active ? 'bg-[#080808] text-white' : 'bg-sky-500 text-[#031321]'
+                            }`}
+                          >
+                            {tab.count > 99 ? '99+' : tab.count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </nav>
+
+                {/* Contextual Action Row */}
+                <section aria-label="Home actions" className="flex items-center justify-between gap-2.5">
                   {searchOpen ? (
                     <div className="flex-1 flex items-center gap-2.5 bg-[#111111] border border-white/20 rounded-[18px] px-3.5 min-h-[46px]">
                       <Search className="w-4 h-4 text-white shrink-0" />
@@ -308,7 +565,13 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                         autoFocus
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="Search friends..."
+                        placeholder={
+                          activeTab === 'groups'
+                            ? 'Search groups...'
+                            : activeTab === 'chats'
+                            ? 'Search chats...'
+                            : 'Search friends...'
+                        }
                         className="w-full bg-transparent text-sm text-white placeholder:text-[#71717A] focus:outline-none"
                       />
                       <button
@@ -327,7 +590,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={() => setSearchOpen(true)}
-                      aria-label="Search friends"
+                      aria-label={`Search ${activeTab}`}
                       className="min-h-[46px] min-w-[46px] px-3.5 rounded-[18px] bg-[#111111] border border-white/15 hover:border-white/35 text-white flex items-center justify-center gap-2 cursor-pointer press-scale transition-colors"
                     >
                       <Search className="w-4 h-4 text-white" />
@@ -337,129 +600,385 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={onOpenAddFriend}
-                    className="min-h-[46px] px-4 sm:px-5 rounded-[18px] bg-[#E51E2A] hover:bg-[#DC2626] text-white text-xs sm:text-sm font-bold flex items-center gap-2 shadow-[0_8px_22px_-6px_rgba(229,30,42,0.55)] press-scale transition-colors cursor-pointer shrink-0"
-                  >
-                    <UserPlus className="w-4 h-4 text-white" />
-                    <span>Add Friend</span>
-                  </button>
+                  {activeTab === 'groups' ? (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={onOpenJoinGroup}
+                        className="min-h-[46px] px-3.5 rounded-[18px] bg-[#141418] hover:bg-[#1E1E24] border border-white/15 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer press-scale"
+                      >
+                        <Link2 className="w-4 h-4 text-sky-400" />
+                        <span>Join</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onOpenCreateGroup}
+                        className="min-h-[46px] px-4 rounded-[18px] bg-[#E51E2A] hover:bg-[#DC2626] text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-[0_8px_22px_-6px_rgba(229,30,42,0.55)] cursor-pointer press-scale"
+                      >
+                        <Plus className="w-4 h-4 text-white" />
+                        <span>Create Group</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onOpenAddFriend}
+                      className="min-h-[46px] px-4 sm:px-5 rounded-[18px] bg-[#E51E2A] hover:bg-[#DC2626] text-white text-xs sm:text-sm font-bold flex items-center gap-2 shadow-[0_8px_22px_-6px_rgba(229,30,42,0.55)] press-scale transition-colors cursor-pointer shrink-0"
+                    >
+                      <UserPlus className="w-4 h-4 text-white" />
+                      <span>Add Friend</span>
+                    </button>
+                  )}
                 </section>
 
-                {/* Friends List OR Centered Empty State */}
-                {acceptedFriends.length > 0 ? (
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between px-1">
-                      <h2 className="font-display text-sm font-bold uppercase tracking-wider text-white">
-                        Friends ({acceptedFriends.length})
-                      </h2>
-                      {searchQuery && (
-                        <span className="text-xs text-[#9E9EA8] font-mono-tabular">
-                          {filteredFriends.length} found
-                        </span>
-                      )}
-                    </div>
-
-                    {filteredFriends.length === 0 ? (
-                      <div className="rounded-[20px] bg-[#111111] border border-white/15 p-8 text-center space-y-1.5">
-                        <p className="font-display text-base font-semibold text-white">
-                          No users found
-                        </p>
-                        <p className="text-xs text-[#9E9EA8]">
-                          No friends match &ldquo;{searchQuery}&rdquo;.
-                        </p>
+                {/* FRIENDS TAB */}
+                {activeTab === 'friends' && (
+                  acceptedFriends.length > 0 ? (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between px-1">
+                        <h2 className="font-display text-sm font-bold uppercase tracking-wider text-white">
+                          Friends ({acceptedFriends.length})
+                        </h2>
+                        {searchQuery && (
+                          <span className="text-xs text-[#9E9EA8] font-mono-tabular">
+                            {filteredFriends.length} found
+                          </span>
+                        )}
                       </div>
-                    ) : (
-                      <div className="space-y-3">
-                        {filteredFriends.map((friend) => {
-                          const effectiveStatus = friend.show_online_status
-                            ? friend.status
-                            : 'offline';
-                          return (
-                            <div
-                              key={friend.id}
-                              className="p-4 rounded-[20px] bg-[#111111] border border-white/20 hover:border-white/40 flex items-center justify-between gap-3 shadow-[0_8px_24px_rgba(0,0,0,0.5)] transition-colors"
-                            >
-                              <div className="flex items-center gap-3.5 min-w-0">
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenFriendProfile(friend)}
-                                  aria-label={`View profile of ${friend.display_name}`}
-                                  className="cursor-pointer shrink-0"
-                                >
-                                  <Avatar
-                                    src={friend.avatar_url}
-                                    name={friend.display_name || friend.username || 'Friend'}
-                                    size="md"
-                                    shape="circle"
-                                    status={effectiveStatus}
-                                    showStatus
-                                    decorationId={friend.equipped_decoration_id}
-                                  />
-                                </button>
 
-                                <div className="min-w-0">
+                      {filteredFriends.length === 0 ? (
+                        <div className="rounded-[20px] bg-[#111111] border border-white/15 p-8 text-center space-y-1.5">
+                          <p className="font-display text-base font-semibold text-white">
+                            No users found
+                          </p>
+                          <p className="text-xs text-[#9E9EA8]">
+                            No friends match &ldquo;{searchQuery}&rdquo;.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {filteredFriends.map((friend) => {
+                            const effectiveStatus = friend.show_online_status
+                              ? friend.status
+                              : 'offline';
+                            return (
+                              <div
+                                key={friend.id}
+                                className="p-4 rounded-[20px] bg-[#111111] border border-white/20 hover:border-white/40 flex items-center justify-between gap-3 shadow-[0_8px_24px_rgba(0,0,0,0.5)] transition-colors"
+                              >
+                                <div className="flex items-center gap-3.5 min-w-0">
                                   <button
                                     type="button"
                                     onClick={() => onOpenFriendProfile(friend)}
-                                    className="font-display font-bold text-white text-base truncate hover:text-[#E51E2A] transition-colors text-left block cursor-pointer"
+                                    aria-label={`View profile of ${friend.display_name}`}
+                                    className="cursor-pointer shrink-0"
                                   >
-                                    {friend.display_name}
+                                    <Avatar
+                                      src={friend.avatar_url}
+                                      name={friend.display_name || friend.username || 'Friend'}
+                                      size="md"
+                                      shape="circle"
+                                      status={effectiveStatus}
+                                      showStatus
+                                      decorationId={friend.equipped_decoration_id}
+                                    />
                                   </button>
-                                  <p className="text-xs text-[#9E9EA8] font-mono-tabular truncate">
-                                    @{friend.username || friend.flick_id}
+
+                                  <div className="min-w-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenFriendProfile(friend)}
+                                      className="font-display font-bold text-white text-base truncate hover:text-[#E51E2A] transition-colors text-left block cursor-pointer"
+                                    >
+                                      {friend.display_name}
+                                    </button>
+                                    <p className="text-xs text-[#9E9EA8] font-mono-tabular truncate">
+                                      @{friend.username || friend.flick_id}
+                                    </p>
+                                  </div>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => void onStartDm(friend.id)}
+                                  className="min-h-[42px] px-4 rounded-[18px] bg-[#18181D] hover:bg-[#222229] border border-white/25 hover:border-white/50 text-white text-xs font-bold flex items-center gap-1.5 press-scale transition-colors cursor-pointer shrink-0"
+                                >
+                                  <MessageSquare className="w-3.5 h-3.5 text-white" />
+                                  <span>Message</span>
+                                  <ArrowRight className="w-3.5 h-3.5 text-white" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="min-h-[50vh] flex items-center justify-center">
+                      <motion.section
+                        aria-label="FLICK CHAT Home"
+                        initial={reducedMotion ? false : { opacity: 0, y: 10, scale: 0.98 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        transition={{ duration: reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
+                        className="w-full max-w-md p-8 sm:p-10 text-center rounded-[24px] bg-[#111111] border border-white/25 shadow-[0_24px_60px_rgba(0,0,0,0.85)]"
+                      >
+                        <div className="w-14 h-14 rounded-full bg-[#18181D] border border-white/30 flex items-center justify-center mx-auto mb-5 text-white">
+                          <UserPlus className="w-6 h-6 text-white" />
+                        </div>
+                        <h1 className="font-display text-2xl font-bold tracking-tight text-white">
+                          No friends yet
+                        </h1>
+                        <p className="mt-2 text-sm text-[#A1A1AA] leading-relaxed">
+                          Connect with real players by username, manage requests, and jump straight into private messaging.
+                        </p>
+                        <div className="mt-7">
+                          <button
+                            type="button"
+                            onClick={onOpenAddFriend}
+                            className="w-full min-h-[50px] px-6 rounded-[18px] bg-[#E51E2A] hover:bg-[#DC2626] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-[0_12px_28px_-8px_rgba(229,30,42,0.6)] cursor-pointer press-scale transition-colors"
+                          >
+                            <UserPlus className="w-4 h-4 text-white" />
+                            <span>Add Friend</span>
+                            <ArrowRight className="w-4 h-4 text-white" />
+                          </button>
+                        </div>
+                      </motion.section>
+                    </div>
+                  )
+                )}
+
+                {/* CHATS TAB (DMs) */}
+                {activeTab === 'chats' && (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between px-1">
+                      <h2 className="font-display text-sm font-bold uppercase tracking-wider text-white">
+                        Direct Messages ({dmConversations.length})
+                      </h2>
+                    </div>
+
+                    {filteredDms.length === 0 ? (
+                      <div className="rounded-[20px] bg-[#111111] border border-white/15 p-8 text-center space-y-2">
+                        <MessageSquare className="w-7 h-7 text-[#71717A] mx-auto" />
+                        <p className="font-display text-base font-semibold text-white">
+                          No direct messages yet
+                        </p>
+                        <p className="text-xs text-[#9E9EA8]">
+                          Tap Message on any friend to start a conversation.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {filteredDms.map((conv) => {
+                          const peerName = conv.peer?.display_name || conv.name || 'Player';
+                          const unread = conv.unread_count || 0;
+                          const lastPreview =
+                            conv.last_message?.content ||
+                            (conv.last_message?.message_type === 'gif'
+                              ? 'GIF'
+                              : conv.last_message?.message_type === 'sticker'
+                              ? 'Sticker'
+                              : conv.last_message?.attachment_name || 'No messages yet');
+                          return (
+                            <button
+                              key={conv.id}
+                              type="button"
+                              onClick={() => onSelectConversation(conv.id)}
+                              className="w-full text-left p-4 rounded-[20px] bg-[#111111] border border-white/15 hover:border-sky-400/50 flex items-center justify-between gap-3 cursor-pointer press-scale transition-colors"
+                            >
+                              <div className="flex items-center gap-3.5 min-w-0">
+                                <Avatar
+                                  src={conv.peer?.avatar_url ?? null}
+                                  name={peerName}
+                                  size="md"
+                                  shape="circle"
+                                  status={conv.peer?.show_online_status ? conv.peer?.status : 'offline'}
+                                  showStatus
+                                  decorationId={conv.peer?.equipped_decoration_id}
+                                />
+                                <div className="min-w-0">
+                                  <p className="font-display font-bold text-white text-base truncate">
+                                    {peerName}
                                   </p>
+                                  <p className="text-xs text-[#9E9EA8] truncate">{lastPreview}</p>
                                 </div>
                               </div>
-
-                              <button
-                                type="button"
-                                onClick={() => void onStartDm(friend.id)}
-                                className="min-h-[42px] px-4 rounded-[18px] bg-[#18181D] hover:bg-[#222229] border border-white/25 hover:border-white/50 text-white text-xs font-bold flex items-center gap-1.5 press-scale transition-colors cursor-pointer shrink-0"
-                              >
-                                <MessageSquare className="w-3.5 h-3.5 text-white" />
-                                <span>Message</span>
-                                <ArrowRight className="w-3.5 h-3.5 text-white" />
-                              </button>
-                            </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                {unread > 0 && (
+                                  <span className="min-w-[22px] h-[22px] px-1.5 rounded-full bg-sky-500 text-[#031321] text-[11px] font-mono-tabular font-bold flex items-center justify-center">
+                                    {unread > 99 ? '99+' : unread}
+                                  </span>
+                                )}
+                                <ArrowRight className="w-4 h-4 text-[#71717A]" />
+                              </div>
+                            </button>
                           );
                         })}
                       </div>
                     )}
                   </div>
-                ) : (
-                  <div className="min-h-[55vh] flex items-center justify-center">
-                    <motion.section
-                      aria-label="FLICK CHAT Home"
-                      initial={reducedMotion ? false : { opacity: 0, y: 10, scale: 0.98 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      transition={{ duration: reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
-                      className="w-full max-w-md p-8 sm:p-10 text-center rounded-[24px] bg-[#111111] border border-white/25 shadow-[0_24px_60px_rgba(0,0,0,0.85)]"
-                    >
-                      <div className="w-14 h-14 rounded-full bg-[#18181D] border border-white/30 flex items-center justify-center mx-auto mb-5 text-white">
-                        <UserPlus className="w-6 h-6 text-white" />
-                      </div>
+                )}
 
-                      <h1 className="font-display text-2xl font-bold tracking-tight text-white">
-                        No friends yet
-                      </h1>
-                      <p className="mt-2 text-sm text-[#A1A1AA] leading-relaxed">
-                        Connect with real players by username, manage requests, and jump straight into private messaging.
-                      </p>
-
-                      <div className="mt-7">
+                {/* GROUPS TAB */}
+                {activeTab === 'groups' && (
+                  <div className="space-y-6">
+                    {groupFeedback && (
+                      <div className="rounded-2xl bg-white/10 border border-white/25 px-4 py-2.5 text-xs text-white flex items-center justify-between gap-2">
+                        <span>{groupFeedback}</span>
                         <button
                           type="button"
-                          onClick={onOpenAddFriend}
-                          className="w-full min-h-[50px] px-6 rounded-[18px] bg-[#E51E2A] hover:bg-[#DC2626] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-[0_12px_28px_-8px_rgba(229,30,42,0.6)] cursor-pointer press-scale transition-colors"
+                          onClick={() => setGroupFeedback(null)}
+                          aria-label="Dismiss group notice"
+                          className="cursor-pointer"
                         >
-                          <UserPlus className="w-4 h-4 text-white" />
-                          <span>Add Friend</span>
-                          <ArrowRight className="w-4 h-4 text-white" />
+                          <X className="w-3.5 h-3.5" />
                         </button>
                       </div>
-                    </motion.section>
+                    )}
+
+                    {/* My Groups */}
+                    <section className="space-y-3">
+                      <div className="flex items-center justify-between px-1">
+                        <h2 className="font-display text-sm font-bold uppercase tracking-wider text-white">
+                          Your Groups ({myGroups.length})
+                        </h2>
+                      </div>
+
+                      {filteredGroups.length === 0 ? (
+                        <div className="rounded-[22px] bg-[#111111] border border-white/15 p-7 text-center space-y-3">
+                          <div className="w-12 h-12 rounded-2xl bg-white/[0.06] border border-white/12 flex items-center justify-center mx-auto text-white">
+                            <Users className="w-6 h-6" />
+                          </div>
+                          <div>
+                            <p className="font-display text-base font-bold text-white">
+                              No groups yet
+                            </p>
+                            <p className="mt-1 text-xs text-[#9E9EA8]">
+                              Create your own squad group or join with an invite code/link.
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={onOpenCreateGroup}
+                              className="min-h-[42px] px-4 rounded-xl bg-white text-[#080808] text-xs font-bold cursor-pointer press-scale"
+                            >
+                              Create Group
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onOpenJoinGroup}
+                              className="min-h-[42px] px-4 rounded-xl bg-[#18181D] border border-white/15 text-white text-xs font-bold cursor-pointer press-scale"
+                            >
+                              Join by Invite
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {filteredGroups.map((group) => {
+                            const memberCount = group.members?.length ?? 0;
+                            const unread = group.unread_count || 0;
+                            return (
+                              <div
+                                key={group.id}
+                                className="p-4 rounded-[20px] bg-[#111111] border border-white/15 hover:border-white/40 flex items-center justify-between gap-3 transition-colors"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectConversation(group.id)}
+                                  className="flex items-center gap-3.5 min-w-0 flex-1 text-left cursor-pointer"
+                                >
+                                  <Avatar
+                                    src={group.icon_url ?? null}
+                                    name={group.name || 'Group'}
+                                    size="md"
+                                    shape="rounded"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-2">
+                                      <p className="font-display font-bold text-white text-base truncate">
+                                        {group.name}
+                                      </p>
+                                      {unread > 0 && (
+                                        <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-white text-black text-[10px] font-mono-tabular font-bold inline-flex items-center justify-center shrink-0">
+                                          {unread > 99 ? '99+' : unread}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-xs text-[#9E9EA8] truncate">
+                                      {memberCount} member{memberCount === 1 ? '' : 's'}
+                                      {group.description ? ` · ${group.description}` : ''}
+                                    </p>
+                                  </div>
+                                </button>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenGroupSettings(group)}
+                                    aria-label={`Group settings for ${group.name}`}
+                                    className="min-h-[40px] min-w-[40px] rounded-xl bg-[#18181D] hover:bg-[#222229] border border-white/12 text-[#C7CDD9] hover:text-white flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Settings className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onSelectConversation(group.id)}
+                                    aria-label={`Open ${group.name}`}
+                                    className="min-h-[40px] px-3.5 rounded-xl bg-white text-[#080808] text-xs font-bold inline-flex items-center gap-1 cursor-pointer press-scale"
+                                  >
+                                    <span>Open</span>
+                                    <ArrowRight className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </section>
+
+                    {/* Discover Public Groups */}
+                    {filteredPublicGroups.length > 0 && (
+                      <section className="space-y-3">
+                        <h2 className="font-display text-sm font-bold uppercase tracking-wider text-white px-1">
+                          Discover Public Groups
+                        </h2>
+                        <div className="space-y-2.5">
+                          {filteredPublicGroups.map((group) => (
+                            <div
+                              key={group.id}
+                              className="p-4 rounded-[20px] bg-[#111111] border border-white/12 flex items-center justify-between gap-3"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <Avatar
+                                  src={group.icon_url ?? null}
+                                  name={group.name || 'Group'}
+                                  size="md"
+                                  shape="rounded"
+                                />
+                                <div className="min-w-0">
+                                  <p className="font-display font-bold text-white text-sm truncate">
+                                    {group.name}
+                                  </p>
+                                  <p className="text-xs text-[#9E9EA8] truncate">
+                                    {group.description || 'Public FLICK CHAT group'}
+                                  </p>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={joiningGroupId === group.id}
+                                onClick={() => void handleJoinPublic(group)}
+                                className="min-h-[38px] px-3.5 rounded-xl bg-white hover:bg-neutral-200 text-black text-xs font-bold cursor-pointer press-scale shrink-0 disabled:opacity-50"
+                              >
+                                {joiningGroupId === group.id ? 'Joining...' : 'Join'}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    )}
                   </div>
                 )}
               </div>

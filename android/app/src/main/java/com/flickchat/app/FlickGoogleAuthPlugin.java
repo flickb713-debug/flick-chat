@@ -180,7 +180,14 @@ public class FlickGoogleAuthPlugin extends Plugin {
                         String rawMsg = e.getMessage() != null ? e.getMessage() : "";
                         String lowerMsg = rawMsg.toLowerCase();
 
-                        if (lowerMsg.contains("developer_error") || lowerMsg.contains("10:") || lowerMsg.contains("12500")) {
+                        boolean isConfigError = lowerMsg.contains("developer_error") ||
+                                lowerMsg.contains("10:") ||
+                                lowerMsg.contains("12500") ||
+                                lowerMsg.contains("sha") ||
+                                lowerMsg.contains("package_name") ||
+                                lowerMsg.contains("client_id");
+
+                        if (isConfigError) {
                             call.reject(
                                     "Google Sign-In configuration error (Developer Error 10). Ensure your signing SHA-1 / SHA-256 fingerprint is registered in Firebase Console for package 'com.flickchat.app' and Web Client ID: " + clientId,
                                     "CONFIGURATION_ERROR"

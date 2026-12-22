@@ -6,6 +6,9 @@ release-apk/
 android/app/build/
 android/.gradle/
 *.apk
+*.jks
+*.keystore
+android/keystore.properties
 .DS_Store
 *.log
 .env*
