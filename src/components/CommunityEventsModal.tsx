@@ -18,6 +18,7 @@ import {
   rsvpCommunityEvent,
   updateCommunityEvent,
 } from '../services/flickApi';
+import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import type { CommunityEvent } from '../types/flick';
 
 export function CommunityEventsModal({
@@ -55,7 +56,7 @@ export function CommunityEventsModal({
     setError(null);
     try {
       const res = await fetchCommunityEvents(groupId);
-      setEvents(res.events ?? []);
+      setEvents(dedupeById(res.events ?? []));
       setMigrationReady(res.migration027Applied !== false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load events.');
@@ -105,7 +106,7 @@ export function CommunityEventsModal({
           location: location.trim() || undefined,
           starts_at: isoStart,
         });
-        setEvents((prev) => [created, ...prev]);
+        setEvents((prev) => dedupeById([created, ...prev]));
       }
       resetForm();
     } catch (err) {
@@ -343,7 +344,7 @@ export function CommunityEventsModal({
                     {Array.isArray(ev.attendees) && ev.attendees.length > 0 && (
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="text-[11px] text-neutral-500 mr-1">Going:</span>
-                        {ev.attendees.slice(0, 6).map((a) => (
+                        {dedupeByKey(ev.attendees, (a) => a.user_id).slice(0, 6).map((a) => (
                           <span
                             key={a.user_id}
                             className="px-2 py-0.5 rounded-lg bg-white/10 text-[11px] text-neutral-200"

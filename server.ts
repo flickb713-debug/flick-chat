@@ -295,13 +295,19 @@ export async function isVerifiedPrimeFlickOwner(
   fbUser: VerifiedFirebaseUser,
   supabaseAdmin: SupabaseClient | null
 ): Promise<boolean> {
-  const configuredOwnerUid = process.env.PRIME_FLICK_OWNER_UID?.trim();
+  const configuredOwnerUid = (
+    process.env.FLICK_CHAT_OWNER_UID ||
+    process.env.PRIME_FLICK_OWNER_UID ||
+    ''
+  ).trim();
   if (configuredOwnerUid && fbUser.uid === configuredOwnerUid) {
     return true;
   }
 
   const configuredOwnerEmail = (
-    process.env.PRIME_FLICK_OWNER_EMAIL?.trim() || DEFAULT_PRIME_FLICK_OWNER_EMAIL
+    process.env.FLICK_CHAT_OWNER_EMAIL?.trim() ||
+    process.env.PRIME_FLICK_OWNER_EMAIL?.trim() ||
+    DEFAULT_PRIME_FLICK_OWNER_EMAIL
   ).toLowerCase();
   if (
     fbUser.emailVerified &&

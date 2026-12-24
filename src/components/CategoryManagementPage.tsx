@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { createGroupChannel, extractApiErrorMessage, updateGroupCategory } from '../services/flickApi';
+import { dedupeById } from '../lib/dedupe';
 import type { ChannelPermissionOverrideRecord } from '../lib/channelPermissions';
 import type { GroupCategory, GroupChannel, GroupChannelType } from '../types/flick';
 
@@ -596,7 +597,7 @@ export const CategoryManagementPage: React.FC<CategoryManagementPageProps> = ({
               </div>
             ) : (
               <div className="px-2.5 pb-3 space-y-1.5">
-                {channels.map((ch) => (
+                {dedupeById(channels).map((ch) => (
                   <div
                     key={ch.id}
                     className="px-3 py-3 rounded-2xl flex items-center gap-3 hover:bg-[#1E1E22] transition-colors"
@@ -719,7 +720,7 @@ export const CategoryManagementPage: React.FC<CategoryManagementPageProps> = ({
               </div>
             ) : (
               <div className="space-y-2">
-                {catOverrides.map((ov) => {
+                {dedupeById(catOverrides).map((ov) => {
                   const entries = Object.entries(ov.overrides ?? {}).filter(
                     ([, v]) => v === 'allow' || v === 'deny'
                   );

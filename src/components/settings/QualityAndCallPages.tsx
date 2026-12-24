@@ -11,6 +11,7 @@ import {
   Trash2,
   Video,
 } from 'lucide-react';
+import { dedupeById } from '../../lib/dedupe';
 import {
   APP_EVENTS,
   STREAMING_QUALITY_OPTIONS,
@@ -384,7 +385,7 @@ export const CallHistoryPage: React.FC<{
         </SettingsCard>
       ) : (
         <div className="space-y-3">
-          {calls.map((c) => {
+          {dedupeById(calls).map((c) => {
             const Icon =
               c.status === 'missed'
                 ? PhoneMissed

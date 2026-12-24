@@ -4,6 +4,7 @@ import { Ban, Check, Loader2, ShoppingBag, X } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { AvatarDecoration } from './AvatarDecoration';
 import { getDecorationMeta } from '../data/shopCatalog';
+import { dedupeById } from '../lib/dedupe';
 import type { AvatarDecoration as AvatarDecorationType, Profile, UserDecoration } from '../types/flick';
 
 interface ChangeAvatarDecorationSheetProps {
@@ -107,7 +108,7 @@ export const ChangeAvatarDecorationSheet: React.FC<ChangeAvatarDecorationSheetPr
 
   const ownedItems = useMemo(() => {
     const ownedSet = new Set(ownedDecorationIds);
-    return catalog.filter((item) => ownedSet.has(item.id));
+    return dedupeById(catalog.filter((item) => ownedSet.has(item.id)));
   }, [catalog, ownedDecorationIds]);
 
   const selectedMeta = useMemo(() => {

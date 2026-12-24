@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Ban, Check, Loader2, ShoppingBag, Sparkles, X } from 'lucide-react';
 import { DEFAULT_PROFILE_EFFECTS, getProfileEffectMeta } from '../data/shopCatalog';
+import { dedupeById } from '../lib/dedupe';
 import { isSafeMediaUrl } from '../lib/validation';
 import type { Profile, ProfileEffect, UserProfileEffect } from '../types/flick';
 import { Avatar } from './Avatar';
@@ -69,7 +70,7 @@ export const ChangeProfileEffectSheet: React.FC<ChangeProfileEffectSheetProps> =
 
   const ownedItems = useMemo(() => {
     const ownedSet = new Set(ownedEffectIds);
-    return effectiveCatalog.filter((item) => ownedSet.has(item.id));
+    return dedupeById(effectiveCatalog.filter((item) => ownedSet.has(item.id)));
   }, [effectiveCatalog, ownedEffectIds]);
 
   const selectedMeta = useMemo(() => {

@@ -171,8 +171,13 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
     );
   }, [targetOverrides, selectedSubject]);
 
+  const uniqueMembers = useMemo(
+    () => dedupeByKey(members, (m) => m.user_id),
+    [members]
+  );
+
   const roleOptions = useMemo(() => {
-    if (roles.length > 0) return roles;
+    if (roles.length > 0) return dedupeById(roles);
     return [
       { id: 'admin', conversation_id: groupId, name: 'Administrator', slug: 'admin', color: '#FFFFFF', position: 1, is_system: true, permissions: {}, created_at: '' },
       { id: 'moderator', conversation_id: groupId, name: 'Moderator', slug: 'moderator', color: '#E5E5E5', position: 2, is_system: true, permissions: {}, created_at: '' },
@@ -499,7 +504,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
 
                 {addSubjectMode === 'member' && (
                   <div className="max-h-36 overflow-y-auto space-y-1 pt-1">
-                    {members.map((m) => (
+                    {uniqueMembers.map((m) => (
                       <button
                         key={m.user_id}
                         type="button"
@@ -762,7 +767,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                   onChange={(e) => setPreviewUserId(e.target.value)}
                   className="w-full min-h-[40px] px-3 rounded-xl bg-black border border-[#303030] text-xs text-white"
                 >
-                  {members.map((m) => (
+                  {uniqueMembers.map((m) => (
                     <option key={m.user_id} value={m.user_id}>
                       {m.profile?.display_name || m.profile?.username || m.user_id.slice(0, 8)} ({m.role})
                     </option>

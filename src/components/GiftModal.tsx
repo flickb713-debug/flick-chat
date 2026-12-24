@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
+import { dedupeById } from '../lib/dedupe';
 import { fetchGiftRecipientsPage } from '../services/flickApi';
 import type { Profile } from '../types/flick';
 
@@ -91,11 +92,10 @@ export const GiftModal: React.FC<GiftModalProps> = ({
           limit: PAGE_SIZE,
           offset,
         });
-        const filtered = page.recipients.filter((u) => u.id !== currentUserId);
+        const filtered = dedupeById(page.recipients.filter((u) => u.id !== currentUserId));
         setRecipients((prev) => {
           if (!append) return filtered;
-          const seen = new Set(prev.map((u) => u.id));
-          return [...prev, ...filtered.filter((u) => !seen.has(u.id))];
+          return dedupeById([...prev, ...filtered]);
         });
         setHasMore(page.hasMore);
         setLoadError(null);
@@ -126,7 +126,7 @@ export const GiftModal: React.FC<GiftModalProps> = ({
     }
 
     if (initialRecipients && initialRecipients.length > 0 && !searchQuery.trim() && reloadNonce === 0) {
-      setRecipients(initialRecipients.filter((u) => u.id !== currentUserId));
+      setRecipients(dedupeById(initialRecipients.filter((u) => u.id !== currentUserId)));
     }
 
     let cancelled = false;

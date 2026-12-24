@@ -630,7 +630,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                         {(dashboard?.recentSecurityEvents ?? []).length === 0 ? (
                           <p className="text-xs text-[#DADADA]">No security events recorded yet.</p>
                         ) : (
-                          (dashboard?.recentSecurityEvents ?? []).map((ev: any) => (
+                          dedupeById(dashboard?.recentSecurityEvents ?? []).map((ev: any) => (
                             <div key={ev.id} className={`${INNER_CARD} text-xs space-y-1`}>
                               <div className="flex items-center justify-between gap-2">
                                 <span className="font-bold text-white">{ev.action}</span>
@@ -653,7 +653,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                         <p className="text-xs text-[#DADADA]">No application logs recorded yet.</p>
                       ) : (
                         <div className="space-y-2">
-                          {(dashboard?.recentAppLogs ?? []).map((log: any) => (
+                          {dedupeById(dashboard?.recentAppLogs ?? []).map((log: any) => (
                             <div key={log.id} className={`${INNER_CARD} text-xs flex flex-wrap items-center justify-between gap-2`}>
                               <span className="font-mono text-white">
                                 [{String(log.severity).toUpperCase()}] {log.source_module}: {log.message}
@@ -806,7 +806,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                       {(selectedUserDetail.moderationHistory ?? []).length === 0 ? (
                         <p className="text-xs text-[#DADADA]">No moderation events recorded.</p>
                       ) : (
-                        selectedUserDetail.moderationHistory.map((m: any) => (
+                        dedupeById(selectedUserDetail.moderationHistory ?? []).map((m: any) => (
                           <div key={m.id} className={`${INNER_CARD} text-xs`}>
                             <span className="font-bold uppercase">{m.action}</span> — {m.reason} ({formatDate(m.created_at)})
                           </div>
@@ -875,7 +875,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                             </button>
                             {open && (
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-3">
-                                {perms.map((p) => {
+                                {Array.from(new Set(perms)).map((p) => {
                                   const checked = Boolean(editingRole.permissions[p]);
                                   return (
                                     <label
@@ -1013,7 +1013,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                             >
                               Assign
                             </button>
-                            {roleAssignments
+                            {dedupeById(roleAssignments)
                               .filter((a) => a.role_id === r.id)
                               .map((a) => (
                                 <span
@@ -1326,8 +1326,8 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                   <p className="text-xs text-[#DADADA]">No open reports or support tickets.</p>
                 ) : (
                   <div className="space-y-2.5">
-                    {reports.groupReports.map((rep) => (
-                      <div key={rep.id} className={`${INNER_CARD} flex items-center justify-between gap-3`}>
+                    {dedupeById(reports.groupReports).map((rep) => (
+                      <div key={`grp-${rep.id}`} className={`${INNER_CARD} flex items-center justify-between gap-3`}>
                         <div className="text-xs">
                           <p className="font-bold text-white">Group Report · {rep.reason}</p>
                           <p className="text-[#DADADA]">{rep.status} · {formatDate(rep.created_at)}</p>
@@ -1345,8 +1345,8 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                         </button>
                       </div>
                     ))}
-                    {reports.supportTickets.map((t) => (
-                      <div key={t.id} className={`${INNER_CARD} flex items-center justify-between gap-3`}>
+                    {dedupeById(reports.supportTickets).map((t) => (
+                      <div key={`tkt-${t.id}`} className={`${INNER_CARD} flex items-center justify-between gap-3`}>
                         <div className="text-xs">
                           <p className="font-bold text-white">Ticket · {t.subject}</p>
                           <p className="text-[#DADADA]">{t.category} · {t.status}</p>
@@ -1378,7 +1378,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                   Total owned decoration records: {shopData?.totalOwnedRecords ?? 0}
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                  {(shopData?.decorations ?? []).map((dec: any) => (
+                  {dedupeById(shopData?.decorations ?? []).map((dec: any) => (
                     <div key={dec.id} className={`${INNER_CARD} flex items-center justify-between gap-2 text-xs`}>
                       <span className="font-bold text-white truncate">{dec.name}</span>
                       <span className="font-mono text-[#DADADA]">{dec.price_coins} Coins</span>
@@ -1404,7 +1404,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                   </div>
                 </div>
                 <div className="space-y-2">
-                  {(economy?.recentTransactions ?? []).map((tx: any) => (
+                  {dedupeById(economy?.recentTransactions ?? []).map((tx: any) => (
                     <div key={tx.id} className={`${INNER_CARD} flex items-center justify-between text-xs`}>
                       <span>{tx.tx_type} ({tx.source_type})</span>
                       <span className="font-mono font-bold">{tx.amount > 0 ? `+${tx.amount}` : tx.amount}</span>

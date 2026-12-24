@@ -130,11 +130,19 @@ function isMissingTableOrColumnError(err: unknown): boolean {
 }
 
 function getConfiguredOwnerEmail(): string {
-  return (process.env.PRIME_FLICK_OWNER_EMAIL?.trim() || DEFAULT_OWNER_EMAIL).toLowerCase();
+  return (
+    process.env.FLICK_CHAT_OWNER_EMAIL?.trim() ||
+    process.env.PRIME_FLICK_OWNER_EMAIL?.trim() ||
+    DEFAULT_OWNER_EMAIL
+  ).toLowerCase();
 }
 
 function getConfiguredOwnerUid(): string {
-  return (process.env.PRIME_FLICK_OWNER_UID || '').trim();
+  return (
+    process.env.FLICK_CHAT_OWNER_UID ||
+    process.env.PRIME_FLICK_OWNER_UID ||
+    ''
+  ).trim();
 }
 
 export function sanitizeDiagnosticText(raw: unknown): string {

@@ -11,6 +11,7 @@ import {
   fetchActiveSessionsInfo,
   revokeAllOtherSessions,
 } from '../../services/flickApi';
+import { dedupeById } from '../../lib/dedupe';
 import type {
   Friendship,
   NotificationPrefs,
@@ -135,7 +136,7 @@ export const SecurityPrivacyPage: React.FC<{
           <p className="text-xs text-[#DADADA]">You have no blocked users.</p>
         ) : (
           <div className="space-y-2">
-            {blockedFriendships.map((f) => (
+            {dedupeById(blockedFriendships).map((f) => (
               <div
                 key={f.id}
                 className="rounded-[20px] border border-white/15 bg-[#111111] px-4 py-3 flex items-center justify-between gap-3"

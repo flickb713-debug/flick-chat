@@ -464,10 +464,10 @@ export default function App() {
     }
     if (shopRes) {
       if (Array.isArray(shopRes.catalog) && shopRes.catalog.length > 0) {
-        setShopCatalog(shopRes.catalog);
+        setShopCatalog(dedupeById(shopRes.catalog));
       }
       if (Array.isArray(shopRes.profileEffectsCatalog) && shopRes.profileEffectsCatalog.length > 0) {
-        setProfileEffectsCatalog(shopRes.profileEffectsCatalog);
+        setProfileEffectsCatalog(dedupeById(shopRes.profileEffectsCatalog));
       }
       setOwnedDecorationIds(Array.isArray(shopRes.ownedDecorationIds) ? shopRes.ownedDecorationIds : []);
       setOwnedDecorationRecords(Array.isArray(shopRes.ownedRecords) ? shopRes.ownedRecords : []);
@@ -1347,7 +1347,10 @@ export default function App() {
 
     activeChannelRef.current = channel;
     void api.fetchVoiceParticipants(convId).then((list) => {
-      setVoiceByConv((prev) => ({ ...prev, [convId]: list }));
+      setVoiceByConv((prev) => ({
+        ...prev,
+        [convId]: dedupeByKey(list, (vp) => vp.user_id),
+      }));
     });
 
     const handleResumeSync = () => {

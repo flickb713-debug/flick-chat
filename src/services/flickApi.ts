@@ -2975,7 +2975,7 @@ export async function fetchVoiceParticipants(conversationId: string): Promise<Vo
     .eq('conversation_id', conversationId);
   if (error) throw error;
 
-  const list = (data ?? []) as VoiceParticipant[];
+  const list = dedupeByKey((data ?? []) as VoiceParticipant[], (v) => v.user_id);
   if (list.length === 0) return [];
   const ids = list.map((v) => v.user_id);
   const map = await fetchPublicProfilesMap(client, ids).catch(() => new Map<string, Profile>());

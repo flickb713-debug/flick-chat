@@ -2,8 +2,6 @@ name: Build Signed Flick-chat.apk
 
 on:
   push:
-    branches:
-      - main
     tags:
       - 'v*'
   workflow_dispatch:

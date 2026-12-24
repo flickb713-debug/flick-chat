@@ -16,6 +16,7 @@ import perkEmojiImg from '../assets/images/perk_custom_emoji_1797700041572.jpg';
 import perkScreenShareImg from '../assets/images/perk_hd_screenshare_1797700041053.jpg';
 import perkReactionsImg from '../assets/images/perk_super_reactions_1797700040659.jpg';
 import { findCountryByCode } from '../data/countries';
+import { dedupeByKey } from '../lib/dedupe';
 import {
   DEFAULT_COUNTRY_SHARDS_PRICING,
   detectClientRegion,
@@ -365,7 +366,7 @@ export const ShardsView: React.FC<ShardsViewProps> = ({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {plans.map((plan) => {
+            {dedupeByKey(plans, (p) => p.planId).map((plan) => {
               const isSelected = plan.planId === selectedPlanId;
               const isShards = plan.tier === 'shards';
               const isCurrent =
@@ -416,7 +417,7 @@ export const ShardsView: React.FC<ShardsViewProps> = ({
                     </p>
 
                     <ul className="space-y-2">
-                      {plan.benefits.map((benefit) => (
+                      {Array.from(new Set(plan.benefits)).map((benefit) => (
                         <li
                           key={`${plan.planId}-${benefit}`}
                           className="text-xs text-[#C7CDD9] flex items-start gap-2.5 leading-relaxed"

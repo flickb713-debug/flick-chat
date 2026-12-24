@@ -1070,7 +1070,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     const isVoice = ch.channel_type === 'voice';
     const isActive = !selectedCategory && (isVoice ? voiceOpen || inVoiceRoom : activeChannel?.id === ch.id);
     return (
-      <div key={ch.id} className="space-y-1">
+      <div key={`ch-${ch.id}`} className="space-y-1">
         <div
           className={`min-h-[44px] rounded-2xl border flex items-center transition-colors ${
             isActive
@@ -1179,7 +1179,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             const isCatSelected = selectedCategory?.id === cat.id;
             const collapsed = isCategoryCollapsed(cat);
             return (
-              <section key={cat.id} className="space-y-2">
+              <section key={`cat-${cat.id}`} className="space-y-2">
                 <div
                   className={`flex items-center justify-between gap-1.5 rounded-2xl px-2.5 py-2 border transition-colors ${
                     isCatSelected
