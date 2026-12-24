@@ -22,6 +22,7 @@ import {
   type SettingsSectionId,
 } from './components/ProfileView';
 import { ChannelPermissionsModal } from './components/ChannelPermissionsModal';
+import { CoinCenterView } from './components/CoinCenterView';
 import { CommunityEventsModal } from './components/CommunityEventsModal';
 import { CommunityOverviewModal } from './components/CommunityOverviewModal';
 import type { GroupSettingsSectionId } from './components/GroupSettingsModal';
@@ -45,6 +46,7 @@ import {
 } from './lib/supabase';
 import { CallOverlay } from './components/CallOverlay';
 import { callManager, type CallSession } from './lib/callManager';
+import { dedupeById, dedupeByKey } from './lib/dedupe';
 import { mergeMessageReadReceipt } from './lib/readReceipts';
 import { joinGroupVoiceRoom, type VoiceRoomSession } from './lib/voiceRoom';
 import * as api from './services/flickApi';
@@ -189,6 +191,10 @@ export default function App() {
   const [lightboxMedia, setLightboxMedia] = useState<{ url: string; alt: string } | null>(null);
 
   const [globalNotice, setGlobalNotice] = useState<string | null>(null);
+  const [coinCenterOpen, setCoinCenterOpen] = useState(false);
+  const [streaksByConv, setStreaksByConv] = useState<
+    Record<string, import('./types/flick').ChatStreakState>
+  >({});
   const [shardsOpen, setShardsOpen] = useState(false);
   const [shardsState, setShardsState] = useState<import('./types/flick').ShardsStatePayload | null>(
     null
@@ -275,6 +281,7 @@ export default function App() {
   const navigateToTab = useCallback(
     (nextTab: MainTab) => {
       setShopOpen(false);
+      setCoinCenterOpen(false);
       if (nextTab === activeTab) return;
       setTabDirection(TAB_ORDER[nextTab] >= TAB_ORDER[activeTab] ? 1 : -1);
       setActiveTab(nextTab);
@@ -345,6 +352,10 @@ export default function App() {
         setJoinGroupOpen(false);
         return true;
       }
+      if (coinCenterOpen) {
+        setCoinCenterOpen(false);
+        return true;
+      }
       if (shardsOpen) {
         setShardsOpen(false);
         return true;
@@ -375,6 +386,7 @@ export default function App() {
     addFriendOpen,
     createGroupOpen,
     joinGroupOpen,
+    coinCenterOpen,
     shardsOpen,
     shopOpen,
     activeTab,
@@ -411,7 +423,7 @@ export default function App() {
   }, []);
 
   const loadWorkspaceData = useCallback(async (uid: string) => {
-    const [myProf, friends, convRes, notifs, discover, discoverGroups, shopRes, shardsRes] =
+    const [myProf, friends, convRes, notifs, discover, discoverGroups, shopRes, shardsRes, streaksRes] =
       await Promise.all([
         api.fetchMyProfile(uid),
         api.fetchFriendships(uid),
@@ -427,7 +439,26 @@ export default function App() {
         firebaseAuth?.currentUser
           ? api.fetchShardsState().catch(() => null)
           : Promise.resolve(null),
+        firebaseAuth?.currentUser
+          ? api.fetchAllChatStreaks().catch(() => null)
+          : Promise.resolve(null),
       ]);
+    if (streaksRes && Array.isArray(streaksRes.streaks)) {
+      setStreaksByConv((prev) => {
+        const next = { ...prev };
+        for (const s of streaksRes.streaks) {
+          const existing = next[s.conversationId];
+          next[s.conversationId] = {
+            ...s,
+            iSentToday: existing?.iSentToday ?? false,
+            peerSentToday: existing?.peerSentToday ?? false,
+            qualifiedToday: existing?.qualifiedToday ?? false,
+            historyDays: existing?.historyDays ?? [],
+          };
+        }
+        return next;
+      });
+    }
     if (shardsRes) {
       setShardsState(shardsRes);
     }
@@ -462,28 +493,32 @@ export default function App() {
           : {}),
       });
     }
-    setFriendships(friends);
-    setConversations(convRes.memberConversations);
-    conversationsRef.current = convRes.memberConversations;
-    setGroupCategoriesByConv((prev) => {
-      const next = { ...prev };
-      for (const c of convRes.memberConversations) {
-        if (c.type === 'group' && Array.isArray(c.categories) && c.categories.length > 0) {
-          next[c.id] = c.categories;
-        }
-      }
-      return next;
-    });
-    setPublicGroups(
+    const uniqueFriends = dedupeById(friends);
+    const uniqueConvs = dedupeById(convRes.memberConversations);
+    const uniqueNotifs = dedupeById(notifs);
+    const uniquePublicGroups = dedupeById(
       Array.isArray(discoverGroups)
         ? discoverGroups.filter((g) => !g.is_member)
         : convRes.discoverPublicGroups
     );
-    setNotifications(notifs);
-    setRecommendedPlayers(discover.recommendedPlayers);
-    setGamingEvents(discover.events);
-    setTeamRecruitments(discover.recruitments);
-    setCommunityAnnouncements(discover.announcements);
+    setFriendships(uniqueFriends);
+    setConversations(uniqueConvs);
+    conversationsRef.current = uniqueConvs;
+    setGroupCategoriesByConv((prev) => {
+      const next = { ...prev };
+      for (const c of uniqueConvs) {
+        if (c.type === 'group' && Array.isArray(c.categories) && c.categories.length > 0) {
+          next[c.id] = dedupeById(c.categories);
+        }
+      }
+      return next;
+    });
+    setPublicGroups(uniquePublicGroups);
+    setNotifications(uniqueNotifs);
+    setRecommendedPlayers(dedupeById(discover.recommendedPlayers));
+    setGamingEvents(dedupeById(discover.events));
+    setTeamRecruitments(dedupeById(discover.recruitments));
+    setCommunityAnnouncements(dedupeById(discover.announcements));
   }, []);
 
   // Bootstrap & Monitor Real Firebase Authentication State + Sync Verified Supabase Session
@@ -634,30 +669,41 @@ export default function App() {
 
       setLoadingMessages(true);
       try {
-        const msgs = await api.fetchMessages(convId, 40, undefined, channelId);
+        const msgs = dedupeById(await api.fetchMessages(convId, 40, undefined, channelId));
         setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
         setHasMoreByConv((prev) => ({ ...prev, [convId]: msgs.length === 40 }));
         if (channelId) {
           void api.markChannelRead(channelId, sessionUserId);
         }
         const targetConv = conversationsRef.current.find((c) => c.id === convId);
+        if (targetConv?.type === 'dm' && firebaseAuth?.currentUser) {
+          void api
+            .fetchChatStreak(convId)
+            .then((streakState) => {
+              setStreaksByConv((prev) => ({ ...prev, [convId]: streakState }));
+            })
+            .catch(() => {});
+        }
         if (opts?.isGroup || targetConv?.type === 'group') {
           void api
             .fetchGroupWorkspace(convId)
             .then((ws) => {
               if (Array.isArray(ws.categories)) {
-                setGroupCategoriesByConv((prev) => ({ ...prev, [convId]: ws.categories ?? [] }));
+                setGroupCategoriesByConv((prev) => ({
+                  ...prev,
+                  [convId]: dedupeById(ws.categories ?? []),
+                }));
               }
               if (ws.myPermissions) {
                 setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
               }
               if (Array.isArray(ws.roles)) {
-                setGroupRolesByConv((prev) => ({ ...prev, [convId]: ws.roles ?? [] }));
+                setGroupRolesByConv((prev) => ({ ...prev, [convId]: dedupeById(ws.roles ?? []) }));
               }
               if (Array.isArray(ws.permissionOverrides)) {
                 setGroupOverridesByConv((prev) => ({
                   ...prev,
-                  [convId]: ws.permissionOverrides ?? [],
+                  [convId]: dedupeById(ws.permissionOverrides ?? []),
                 }));
               }
               if (typeof ws.migration028Applied === 'boolean') {
@@ -668,16 +714,22 @@ export default function App() {
               }
               if (ws.group || Array.isArray(ws.channels) || Array.isArray(ws.categories)) {
                 setConversations((prev) => {
-                  const updated = prev.map((c) =>
-                    c.id === convId
-                      ? {
-                          ...c,
-                          ...(ws.group ? ws.group : {}),
-                          categories: Array.isArray(ws.categories) ? ws.categories : c.categories,
-                          channels: Array.isArray(ws.channels) ? ws.channels : c.channels,
-                          members: c.members,
-                        }
-                      : c
+                  const updated = dedupeById(
+                    prev.map((c) =>
+                      c.id === convId
+                        ? {
+                            ...c,
+                            ...(ws.group ? ws.group : {}),
+                            categories: Array.isArray(ws.categories)
+                              ? dedupeById(ws.categories)
+                              : c.categories,
+                            channels: Array.isArray(ws.channels)
+                              ? dedupeById(ws.channels)
+                              : c.channels,
+                            members: c.members,
+                          }
+                        : c
+                    )
                   );
                   conversationsRef.current = updated;
                   return updated;
@@ -815,7 +867,9 @@ export default function App() {
         await handleSelectConversation(convId);
 
         void api.fetchConversations(profile.id).then((res) => {
-          setConversations(res.memberConversations);
+          const unique = dedupeById(res.memberConversations);
+          conversationsRef.current = unique;
+          setConversations(unique);
         });
       } catch (err) {
         setGlobalNotice(api.extractApiErrorMessage(err, 'Failed to open conversation.'));
@@ -831,7 +885,7 @@ export default function App() {
       activeChannelByConvRef.current = { ...activeChannelByConvRef.current, [convId]: channelId };
       setLoadingMessages(true);
       try {
-        const msgs = await api.fetchMessages(convId, 40, undefined, channelId);
+        const msgs = dedupeById(await api.fetchMessages(convId, 40, undefined, channelId));
         setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
         setHasMoreByConv((prev) => ({ ...prev, [convId]: msgs.length === 40 }));
         void api.markChannelRead(channelId, sessionUserId);
@@ -854,8 +908,8 @@ export default function App() {
     const globalChannel = supabase
       .channel(`flick-user:${sessionUserId}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'friendships' }, () => {
-        void api.fetchFriendships(sessionUserId).then(setFriendships);
-        void api.fetchRecommendedPlayers(sessionUserId).then(setRecommendedPlayers);
+        void api.fetchFriendships(sessionUserId).then((list) => setFriendships(dedupeById(list)));
+        void api.fetchRecommendedPlayers(sessionUserId).then((list) => setRecommendedPlayers(dedupeById(list)));
       })
       .on(
         'postgres_changes',
@@ -866,18 +920,57 @@ export default function App() {
           filter: `user_id=eq.${sessionUserId}`,
         },
         () => {
-          void api.fetchNotifications(sessionUserId).then(setNotifications);
+          void api.fetchNotifications(sessionUserId).then((list) => setNotifications(dedupeById(list)));
         }
       )
       .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, () => {
         void api.fetchConversations(sessionUserId).then((res) => {
-          setConversations(res.memberConversations);
-          setPublicGroups(res.discoverPublicGroups);
+          setConversations(dedupeById(res.memberConversations));
+          setPublicGroups(dedupeById(res.discoverPublicGroups));
         });
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, () => {
-        void api.fetchFriendships(sessionUserId).then(setFriendships);
-        void api.fetchRecommendedPlayers(sessionUserId).then(setRecommendedPlayers);
+        void api.fetchFriendships(sessionUserId).then((list) => setFriendships(dedupeById(list)));
+        void api.fetchRecommendedPlayers(sessionUserId).then((list) => setRecommendedPlayers(dedupeById(list)));
+      })
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'user_coin_balances',
+          filter: `user_id=eq.${sessionUserId}`,
+        },
+        (payload) => {
+          const nextRow = payload.new as { balance?: number } | null;
+          if (typeof nextRow?.balance === 'number') {
+            setProfile((prev) => (prev ? { ...prev, coins: nextRow.balance } : prev));
+          }
+        }
+      )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_streaks' }, () => {
+        if (firebaseAuth?.currentUser) {
+          void api
+            .fetchAllChatStreaks()
+            .then((res) => {
+              if (!Array.isArray(res.streaks)) return;
+              setStreaksByConv((prev) => {
+                const next = { ...prev };
+                for (const s of res.streaks) {
+                  const existing = next[s.conversationId];
+                  next[s.conversationId] = {
+                    ...s,
+                    iSentToday: existing?.iSentToday ?? false,
+                    peerSentToday: existing?.peerSentToday ?? false,
+                    qualifiedToday: existing?.qualifiedToday ?? false,
+                    historyDays: existing?.historyDays ?? [],
+                  };
+                }
+                return next;
+              });
+            })
+            .catch(() => {});
+        }
       })
       .subscribe();
 
@@ -954,7 +1047,7 @@ export default function App() {
     const refetchCurrentChannelMessages = () => {
       const channelId = resolveActiveChannelId(convId);
       void api.fetchMessages(convId, 40, undefined, channelId).then((msgs) => {
-        setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
+        setMessagesByConv((prev) => ({ ...prev, [convId]: dedupeById(msgs) }));
       });
     };
 
@@ -968,7 +1061,56 @@ export default function App() {
           table: 'messages',
           filter: `conversation_id=eq.${convId}`,
         },
-        refetchCurrentChannelMessages
+        () => {
+          refetchCurrentChannelMessages();
+          const targetConv = conversationsRef.current.find((c) => c.id === convId);
+          if (targetConv?.type === 'dm' && firebaseAuth?.currentUser) {
+            void api
+              .fetchChatStreak(convId)
+              .then((streakState) => {
+                setStreaksByConv((prev) => ({ ...prev, [convId]: streakState }));
+              })
+              .catch(() => {});
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'chat_streaks',
+          filter: `conversation_id=eq.${convId}`,
+        },
+        () => {
+          if (firebaseAuth?.currentUser) {
+            void api
+              .fetchChatStreak(convId)
+              .then((streakState) => {
+                setStreaksByConv((prev) => ({ ...prev, [convId]: streakState }));
+              })
+              .catch(() => {});
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'chat_streak_daily_activity',
+          filter: `conversation_id=eq.${convId}`,
+        },
+        () => {
+          if (firebaseAuth?.currentUser) {
+            void api
+              .fetchChatStreak(convId)
+              .then((streakState) => {
+                setStreaksByConv((prev) => ({ ...prev, [convId]: streakState }));
+              })
+              .catch(() => {});
+          }
+        }
       )
       .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reactions' }, refetchCurrentChannelMessages)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reads' }, (payload) => {
@@ -1002,7 +1144,9 @@ export default function App() {
         },
         () => {
           void api.fetchConversations(sessionUserId).then((res) => {
-            setConversations(res.memberConversations);
+            const unique = dedupeById(res.memberConversations);
+            conversationsRef.current = unique;
+            setConversations(unique);
           });
         }
       )
@@ -1016,7 +1160,9 @@ export default function App() {
         },
         () => {
           void api.fetchConversations(sessionUserId).then((res) => {
-            setConversations(res.memberConversations);
+            const unique = dedupeById(res.memberConversations);
+            conversationsRef.current = unique;
+            setConversations(unique);
           });
         }
       )
@@ -1033,7 +1179,10 @@ export default function App() {
             .fetchGroupWorkspace(convId)
             .then((ws) => {
               if (Array.isArray(ws.categories)) {
-                setGroupCategoriesByConv((prev) => ({ ...prev, [convId]: ws.categories ?? [] }));
+                setGroupCategoriesByConv((prev) => ({
+                  ...prev,
+                  [convId]: dedupeById(ws.categories ?? []),
+                }));
               }
             })
             .catch(() => {});
@@ -1054,16 +1203,21 @@ export default function App() {
               if (Array.isArray(ws.permissionOverrides)) {
                 setGroupOverridesByConv((prev) => ({
                   ...prev,
-                  [convId]: ws.permissionOverrides ?? [],
+                  [convId]: dedupeById(ws.permissionOverrides ?? []),
                 }));
               }
               if (ws.myPermissions) {
                 setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
               }
               if (Array.isArray(ws.channels)) {
-                setConversations((prev) =>
-                  prev.map((c) => (c.id === convId ? { ...c, channels: ws.channels } : c))
-                );
+                setConversations((prev) => {
+                  const uniqueChannels = dedupeById(ws.channels ?? []);
+                  const updated = prev.map((c) =>
+                    c.id === convId ? { ...c, channels: uniqueChannels } : c
+                  );
+                  conversationsRef.current = updated;
+                  return updated;
+                });
               }
             })
             .catch(() => {});
@@ -1082,7 +1236,10 @@ export default function App() {
             .fetchGroupWorkspace(convId)
             .then((ws) => {
               if (Array.isArray(ws.roles)) {
-                setGroupRolesByConv((prev) => ({ ...prev, [convId]: ws.roles ?? [] }));
+                setGroupRolesByConv((prev) => ({
+                  ...prev,
+                  [convId]: dedupeById(ws.roles ?? []),
+                }));
               }
               if (ws.myPermissions) {
                 setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
@@ -1101,7 +1258,9 @@ export default function App() {
         },
         () => {
           void api.fetchConversations(sessionUserId).then((res) => {
-            setConversations(res.memberConversations);
+            const unique = dedupeById(res.memberConversations);
+            conversationsRef.current = unique;
+            setConversations(unique);
           });
         }
       )
@@ -1115,7 +1274,10 @@ export default function App() {
         },
         () => {
           void api.fetchVoiceParticipants(convId).then((list) => {
-            setVoiceByConv((prev) => ({ ...prev, [convId]: list }));
+            setVoiceByConv((prev) => ({
+              ...prev,
+              [convId]: dedupeByKey(list, (vp) => vp.user_id),
+            }));
           });
         }
       )
@@ -1192,7 +1354,9 @@ export default function App() {
       if (document.visibilityState !== 'visible') return;
       refetchCurrentChannelMessages();
       void api.fetchConversations(sessionUserId).then((res) => {
-        setConversations(res.memberConversations);
+        const unique = dedupeById(res.memberConversations);
+        conversationsRef.current = unique;
+        setConversations(unique);
       });
     };
     document.addEventListener('visibilitychange', handleResumeSync);
@@ -1332,6 +1496,17 @@ export default function App() {
         [convId]: [...list, { ...created, sender: profile, reactions: [], reads: [] }],
       };
     });
+
+    // Refresh DM streak immediately after sending a message
+    const sentConv = conversationsRef.current.find((c) => c.id === convId);
+    if (sentConv?.type === 'dm' && firebaseAuth?.currentUser) {
+      void api
+        .fetchChatStreak(convId)
+        .then((streakState) => {
+          setStreaksByConv((prev) => ({ ...prev, [convId]: streakState }));
+        })
+        .catch(() => {});
+    }
 
     // Replying in a conversation confirms the sender viewed incoming messages currently loaded.
     const unreadIncomingIds = (messagesByConv[convId] ?? [])
@@ -1647,7 +1822,9 @@ export default function App() {
                   reducedMotion={motionPrefs.reducedMotion}
                   redGlowBorders={motionPrefs.redGlowBorders}
                   shardsState={shardsState}
+                  streaksByConv={streaksByConv}
                   onOpenShards={() => setShardsOpen(true)}
+                  onOpenCoinCenter={() => setCoinCenterOpen(true)}
                   onSelectConversation={(id) => void handleSelectConversation(id)}
                   onSelectChannel={(convId, chId) => void handleSelectChannel(convId, chId)}
                   onJumpToNotifications={() => navigateToTab('notification')}
@@ -1674,7 +1851,7 @@ export default function App() {
                     const older = await api.fetchMessages(convId, 40, oldest, channelId);
                     setMessagesByConv((prev) => ({
                       ...prev,
-                      [convId]: [...older, ...(prev[convId] ?? [])],
+                      [convId]: dedupeById([...older, ...(prev[convId] ?? [])]),
                     }));
                     setHasMoreByConv((prev) => ({ ...prev, [convId]: older.length === 40 }));
                   }}
@@ -1683,13 +1860,13 @@ export default function App() {
                     await api.editMessage(msgId, newContent);
                     const channelId = resolveActiveChannelId(convId);
                     const refreshed = await api.fetchMessages(convId, 40, undefined, channelId);
-                    setMessagesByConv((prev) => ({ ...prev, [convId]: refreshed }));
+                    setMessagesByConv((prev) => ({ ...prev, [convId]: dedupeById(refreshed) }));
                   }}
                   onDeleteMessage={async (convId, msgId) => {
                     await api.deleteMessage(msgId);
                     const channelId = resolveActiveChannelId(convId);
                     const refreshed = await api.fetchMessages(convId, 40, undefined, channelId);
-                    setMessagesByConv((prev) => ({ ...prev, [convId]: refreshed }));
+                    setMessagesByConv((prev) => ({ ...prev, [convId]: dedupeById(refreshed) }));
                   }}
                   onToggleReaction={async (convId, msgId, emoji) => {
                     try {
@@ -1717,7 +1894,9 @@ export default function App() {
                         }
                       } else {
                         const channelId = resolveActiveChannelId(convId);
-                        const refreshed = await api.fetchMessages(convId, 40, undefined, channelId);
+                        const refreshed = dedupeById(
+                          await api.fetchMessages(convId, 40, undefined, channelId)
+                        );
                         setMessagesByConv((prev) => ({ ...prev, [convId]: refreshed }));
                       }
                     } catch (err) {
@@ -1729,7 +1908,9 @@ export default function App() {
                   onTogglePinMessage={async (convId, msgId) => {
                     await api.togglePinMessage(convId, msgId);
                     const channelId = resolveActiveChannelId(convId);
-                    const refreshed = await api.fetchMessages(convId, 40, undefined, channelId);
+                    const refreshed = dedupeById(
+                      await api.fetchMessages(convId, 40, undefined, channelId)
+                    );
                     setMessagesByConv((prev) => ({ ...prev, [convId]: refreshed }));
                   }}
                   onForwardMessage={(msg) => setForwardingMessage(msg)}
@@ -1744,11 +1925,13 @@ export default function App() {
                     setGlobalNotice('Message reported to community moderation queue.');
                   }}
                   onTypingSignal={handleTypingSignal}
-                  onOpenGroupSettings={(grp) => {
-                    setGroupSettingsInitialSection('menu');
+                  onOpenGroupSettings={(grp, section) => {
+                    setGroupSettingsInitialSection(section || 'menu');
                     setSettingsGroupId(grp.id);
                   }}
                   categoriesByConv={groupCategoriesByConv}
+                  groupRolesByConv={groupRolesByConv}
+                  groupOverridesByConv={groupOverridesByConv}
                   hideMutedChannelsByConv={hideMutedChannelsByConv}
                   canManageSettingsByConv={canManageSettingsByConv}
                   onToggleCategoryCollapsed={(convId, categoryId, nextCollapsed) => {
@@ -1876,23 +2059,31 @@ export default function App() {
                   onRefreshChannels={async (convId) => {
                     try {
                       const ws = await api.fetchGroupWorkspace(convId);
-                      setGroupCategoriesByConv((prev) => ({ ...prev, [convId]: ws.categories ?? [] }));
-                      setGroupRolesByConv((prev) => ({ ...prev, [convId]: ws.roles ?? [] }));
+                      setGroupCategoriesByConv((prev) => ({
+                        ...prev,
+                        [convId]: dedupeById(ws.categories ?? []),
+                      }));
+                      setGroupRolesByConv((prev) => ({
+                        ...prev,
+                        [convId]: dedupeById(ws.roles ?? []),
+                      }));
                       setGroupOverridesByConv((prev) => ({
                         ...prev,
-                        [convId]: ws.permissionOverrides ?? [],
+                        [convId]: dedupeById(ws.permissionOverrides ?? []),
                       }));
                       if (ws.myPermissions) {
                         setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
                       }
                       if (Array.isArray(ws.channels)) {
+                        const uniqueChannels = dedupeById(ws.channels);
+                        const uniqueCategories = ws.categories ? dedupeById(ws.categories) : undefined;
                         setConversations((prev) => {
                           const updated = prev.map((c) =>
                             c.id === convId
                               ? {
                                   ...c,
-                                  categories: ws.categories ?? c.categories,
-                                  channels: ws.channels ?? c.channels,
+                                  categories: uniqueCategories ?? c.categories,
+                                  channels: uniqueChannels,
                                 }
                               : c
                           );
@@ -2049,6 +2240,10 @@ export default function App() {
                     initialView={shopInitialView}
                     initialDecorationId={shopInitialDecorationId}
                     onClose={() => setShopOpen(false)}
+                    onOpenCoinCenter={() => {
+                      setShopOpen(false);
+                      setCoinCenterOpen(true);
+                    }}
                     onPurchase={async (decorationId) => {
                       const res = await api.purchaseDecoration(decorationId);
                       setOwnedDecorationIds(res.ownedDecorationIds);
@@ -2156,7 +2351,14 @@ export default function App() {
                       setShopInitialDecorationId(decorationId);
                       setShopOpen(true);
                     }}
+                    onOpenCoinCenter={() => setCoinCenterOpen(true)}
                     onOpenShards={() => setShardsOpen(true)}
+                    onProfileUpdated={(updated) => setProfile(updated)}
+                    onSaveCountry={async (country, country_code) => {
+                      const updated = await api.updateMyProfile(profile.id, { country, country_code });
+                      setProfile(updated);
+                    }}
+                    onOpenGroups={() => setActiveTab('home')}
                     onSelectAvatarPreset={async (avatarUrl) => {
                       const updated = await api.updateMyProfile(profile.id, { avatar_url: avatarUrl });
                       setProfile(updated);
@@ -2326,6 +2528,10 @@ export default function App() {
       <CreateGroupModal
         open={createGroupOpen}
         onClose={() => setCreateGroupOpen(false)}
+        onOpenJoinGroup={() => {
+          setCreateGroupOpen(false);
+          setJoinGroupOpen(true);
+        }}
         reducedMotion={motionPrefs.reducedMotion}
         friends={friendships}
         onInviteFriend={async (convId, friendUserId) => {
@@ -2490,11 +2696,17 @@ export default function App() {
             migration028Applied={groupMigration028ByConv[permConv.id] ?? true}
             onUpdated={async () => {
               const ws = await api.fetchGroupWorkspace(permConv.id);
-              setGroupCategoriesByConv((prev) => ({ ...prev, [permConv.id]: ws.categories ?? [] }));
-              setGroupRolesByConv((prev) => ({ ...prev, [permConv.id]: ws.roles ?? [] }));
+              setGroupCategoriesByConv((prev) => ({
+                ...prev,
+                [permConv.id]: dedupeById(ws.categories ?? []),
+              }));
+              setGroupRolesByConv((prev) => ({
+                ...prev,
+                [permConv.id]: dedupeById(ws.roles ?? []),
+              }));
               setGroupOverridesByConv((prev) => ({
                 ...prev,
-                [permConv.id]: ws.permissionOverrides ?? [],
+                [permConv.id]: dedupeById(ws.permissionOverrides ?? []),
               }));
               if (ws.myPermissions) {
                 setGroupPermissionsByConv((prev) => ({
@@ -2503,9 +2715,14 @@ export default function App() {
                 }));
               }
               if (Array.isArray(ws.channels)) {
-                setConversations((prev) =>
-                  prev.map((c) => (c.id === permConv.id ? { ...c, channels: ws.channels } : c))
-                );
+                const uniqueChannels = dedupeById(ws.channels);
+                setConversations((prev) => {
+                  const updated = prev.map((c) =>
+                    c.id === permConv.id ? { ...c, channels: uniqueChannels } : c
+                  );
+                  conversationsRef.current = updated;
+                  return updated;
+                });
               }
             }}
           />
@@ -2662,11 +2879,13 @@ export default function App() {
               };
             });
           } else {
-            const refreshed = await api.fetchMessages(
-              targetConvId,
-              40,
-              undefined,
-              targetChannelId ?? resolveActiveChannelId(targetConvId)
+            const refreshed = dedupeById(
+              await api.fetchMessages(
+                targetConvId,
+                40,
+                undefined,
+                targetChannelId ?? resolveActiveChannelId(targetConvId)
+              )
             );
             setMessagesByConv((prev) => ({ ...prev, [targetConvId]: refreshed }));
           }
@@ -2695,6 +2914,34 @@ export default function App() {
       <MediaLightboxModal media={lightboxMedia} onClose={() => setLightboxMedia(null)} />
 
       <CallOverlay session={callSession} currentUser={profile} />
+
+      <AnimatePresence>
+        {coinCenterOpen && (
+          <motion.div
+            key="coin-center-overlay"
+            initial={motionPrefs.reducedMotion ? false : { opacity: 0, y: 18 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={motionPrefs.reducedMotion ? undefined : { opacity: 0, y: 18 }}
+            transition={{ duration: motionPrefs.reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="fixed inset-0 z-[65] bg-[#000000]"
+          >
+            <CoinCenterView
+              currentBalance={profile.coins ?? 1000}
+              reducedMotion={motionPrefs.reducedMotion}
+              onBalanceUpdated={(nextBalance) => {
+                setProfile((prev) => (prev ? { ...prev, coins: nextBalance } : prev));
+              }}
+              onClose={() => setCoinCenterOpen(false)}
+              onOpenShop={() => {
+                setCoinCenterOpen(false);
+                setShopInitialView('home');
+                navigateToTab('profile');
+                setShopOpen(true);
+              }}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <AnimatePresence>
         {shardsOpen && (

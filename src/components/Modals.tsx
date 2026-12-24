@@ -30,6 +30,7 @@ import {
   sanitizeUsernameSearchQuery,
   validateUsernameSearchQuery,
 } from '../lib/validation';
+import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { extractApiErrorMessage } from '../services/flickApi';
 import type { CommunityTemplateType, Conversation, Friendship, Message, Profile } from '../types/flick';
 
@@ -168,7 +169,7 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({
     fetchRecommendedRef.current(currentUserId)
       .then((list) => {
         if (isMounted) {
-          setRecommended(shuffleProfiles(list.filter((p) => p.id !== currentUserId)));
+          setRecommended(shuffleProfiles(dedupeById(list.filter((p) => p.id !== currentUserId))));
         }
       })
       .catch(() => {
@@ -200,7 +201,7 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({
       onSearchUsername(cleaned)
         .then((found) => {
           if (cancelled) return;
-          const others = found.filter((p) => p.id !== currentUserId);
+          const others = dedupeById(found.filter((p) => p.id !== currentUserId));
           setResults(others);
           setFeedback(null);
         })
@@ -218,12 +219,13 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({
     };
   }, [open, query, currentUserId, onSearchUsername]);
 
-  const acceptedFriends = friendships.filter(
-    (f) => f.status === 'accepted' && f.peer
+  const acceptedFriends = dedupeByKey(
+    friendships.filter((f) => f.status === 'accepted' && f.peer),
+    (f) => f.peer!.id
   );
 
-  const incoming = friendships.filter(
-    (f) => f.status === 'pending' && f.addressee_id === currentUserId
+  const incoming = dedupeById(
+    friendships.filter((f) => f.status === 'pending' && f.addressee_id === currentUserId)
   );
 
   const onlineFriendsCount = acceptedFriends.filter(
@@ -248,7 +250,7 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({
     setJustSentName(null);
     try {
       const found = await onSearchUsername(cleaned);
-      const others = found.filter((p) => p.id !== currentUserId);
+      const others = dedupeById(found.filter((p) => p.id !== currentUserId));
       setResults(others);
       if (others.length === 0) {
         const matchedSelf = found.some((p) => p.id === currentUserId);
@@ -1081,6 +1083,7 @@ interface CreateGroupModalProps {
   }) => Promise<{ conversationId: string; inviteCode?: string | null; inviteLink?: string | null } | void>;
   onFinishCreated?: (conversationId: string) => Promise<void> | void;
   onInviteFriend?: (conversationId: string, friendUserId: string) => Promise<void>;
+  onOpenJoinGroup?: () => void;
   friends?: Friendship[];
 }
 
@@ -1090,6 +1093,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
   onCreateGroup,
   onFinishCreated,
   onInviteFriend,
+  onOpenJoinGroup,
   friends = [],
 }) => {
   if (!open) return null;
@@ -1099,6 +1103,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
       friends={friends}
       onInviteFriend={onInviteFriend}
       onFinish={onFinishCreated}
+      onOpenJoinServer={onOpenJoinGroup}
       onCreate={async (params) => {
         return onCreateGroup({
           name: params.name,
@@ -1177,46 +1182,48 @@ export const JoinGroupModal: React.FC<JoinGroupModalProps> = ({
             value={code}
             onChange={(e) => setCode(e.target.value.toUpperCase())}
             placeholder="Invite Code (e.g. FLK-XXXXXX)"
-            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm font-mono-tabular text-white placeholder:font-sans placeholder:text-[#777777] focus:outline-none focus:border-[#DC2626]"
+            className="flex-1 min-h-[46px] px-4 rounded-[18px] bg-[#000000] border border-[#303030] text-sm font-mono-tabular text-white placeholder:font-sans placeholder:text-[#A0A0A0] focus:outline-none focus:border-white/50"
           />
           <button
             type="submit"
             disabled={joining}
-            className="min-h-[44px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-semibold cursor-pointer press-scale disabled:opacity-50"
+            className="min-h-[46px] px-5 rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black text-xs font-bold cursor-pointer press-scale disabled:opacity-50 transition-colors"
           >
             {joining ? 'Joining...' : 'Join'}
           </button>
         </form>
 
         {error && (
-          <div className="p-3 rounded-xl bg-[#FF3333]/10 border border-[#FF3333]/40 text-xs text-[#FF3333]">
+          <div className="p-3.5 rounded-[18px] bg-[#1E1E1E] border border-white/30 text-xs text-white">
             {error}
           </div>
         )}
         {notice && (
-          <div className="p-3 rounded-xl bg-[#10B981]/10 border border-[#10B981]/40 text-xs text-[#6EE7B7]">
+          <div className="p-3.5 rounded-[18px] bg-[#151515] border border-[#303030] text-xs text-[#E5E5E5]">
             {notice}
           </div>
         )}
 
         {publicGroups.length > 0 && (
-          <div className="space-y-2.5 pt-2 border-t border-[#292929]">
-            <p className="text-xs font-semibold text-[#B3B3B3]">Public Gaming Communities</p>
-            {publicGroups.map((g) => (
+          <div className="space-y-2.5 pt-3 border-t border-[#303030]">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#A0A0A0]">
+              Public Gaming Communities
+            </p>
+            {dedupeById(publicGroups).map((g) => (
               <div
                 key={g.id}
-                className="p-3.5 rounded-[18px] bg-[#181818] border border-[#292929] flex items-center justify-between gap-3"
+                className="p-3.5 rounded-[20px] bg-[#151515] border border-[#303030] hover:border-white/30 flex items-center justify-between gap-3 transition-colors"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <Avatar src={g.icon_url} name={g.name || 'Group'} />
+                  <Avatar src={g.icon_url} name={g.name || 'Group'} shape="rounded" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <p className="text-sm font-semibold text-white truncate">{g.name}</p>
                       {g.is_verified && (
-                        <BadgeCheck className="w-3.5 h-3.5 text-[#DC2626] shrink-0" />
+                        <BadgeCheck className="w-3.5 h-3.5 text-white shrink-0" />
                       )}
                     </div>
-                    <p className="text-xs text-[#B3B3B3] truncate">
+                    <p className="text-xs text-[#A0A0A0] truncate">
                       {g.category ? `${g.category} · ` : ''}
                       {g.description || 'Public group'}
                     </p>
@@ -1226,7 +1233,7 @@ export const JoinGroupModal: React.FC<JoinGroupModalProps> = ({
                   type="button"
                   disabled={joining}
                   onClick={() => void attemptJoin(g.invite_code || g.id)}
-                  className="min-h-[36px] px-3 rounded-xl bg-white text-black hover:bg-[#E5E5E5] text-xs font-semibold cursor-pointer press-scale shrink-0"
+                  className="min-h-[38px] px-4 rounded-[14px] bg-white text-black hover:bg-[#E5E5E5] text-xs font-bold cursor-pointer press-scale shrink-0 transition-colors"
                 >
                   {g.require_approval ? 'Request' : 'Join'}
                 </button>
@@ -1471,7 +1478,7 @@ export const ForwardMessageModal: React.FC<ForwardMessageModalProps> = ({
   const [forwardingConvId, setForwardingConvId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const filteredConversations = conversations.filter((conv) => {
+  const filteredConversations = dedupeById(conversations).filter((conv) => {
     const q = search.trim().toLowerCase();
     if (!q) return true;
     const label =
@@ -1480,7 +1487,7 @@ export const ForwardMessageModal: React.FC<ForwardMessageModalProps> = ({
   });
 
   const selectedConv = conversations.find((c) => c.id === selectedConvId) ?? null;
-  const targetChannels = (selectedConv?.channels ?? []).filter(
+  const targetChannels = dedupeById(selectedConv?.channels ?? []).filter(
     (ch) => ch.channel_type !== 'voice' && !ch.is_readonly
   );
 

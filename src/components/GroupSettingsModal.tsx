@@ -44,9 +44,20 @@ import {
   Users,
   Volume2,
   X,
+  Zap,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
+import { CompactHexColorPicker } from './CompactHexColorPicker';
+import { PermissionsEditor } from './PermissionsEditor';
 import { RoleCreationWizard } from './RoleCreationWizard';
+import {
+  computeRealRoleMemberCounts,
+  formatRoleDisplayName,
+  isEveryoneRole,
+  isValidHexColor,
+  normalizeHexColor,
+} from '../lib/rolePermissions';
+import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { isSafeMediaUrl } from '../lib/validation';
 import * as api from '../services/flickApi';
 import type {
@@ -71,8 +82,10 @@ export type GroupSettingsSectionId =
   | 'emoji'
   | 'stickers'
   | 'roles'
+  | 'permissions'
   | 'members'
   | 'invites'
+  | 'boost'
   | 'channels'
   | 'moderation'
   | 'automod'
@@ -285,8 +298,16 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   const [newRoleName, setNewRoleName] = useState('');
   const [newRoleIcon, setNewRoleIcon] = useState('');
   const [newRoleColor, setNewRoleColor] = useState('#FFFFFF');
+  const [newRoleColorPickerOpen, setNewRoleColorPickerOpen] = useState(false);
+  const [editRoleName, setEditRoleName] = useState('');
+  const [editRoleColor, setEditRoleColor] = useState('#FFFFFF');
+  const [editRolePerms, setEditRolePerms] = useState<Partial<GroupPermissions>>({});
+  const [editRoleDirty, setEditRoleDirty] = useState(false);
+  const [editRoleColorPickerOpen, setEditRoleColorPickerOpen] = useState(false);
+  const [reorderingRoles, setReorderingRoles] = useState(false);
   const [roleWizardOpen, setRoleWizardOpen] = useState(false);
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
+  const [boostingServer, setBoostingServer] = useState(false);
 
   // Members
   const [memberSearch, setMemberSearch] = useState('');
@@ -415,7 +436,10 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   }, [open, targetGroupId, initialSection]);
 
   const effectiveGroup = workspace?.group ?? group;
-  const members = effectiveGroup?.members ?? [];
+  const members = useMemo(
+    () => dedupeByKey(effectiveGroup?.members ?? [], (m) => m.user_id),
+    [effectiveGroup?.members]
+  );
   const myMember = members.find((m) => m.user_id === currentUserId);
   const myRole =
     effectiveGroup?.created_by === currentUserId
@@ -449,25 +473,58 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
     manage_voice_rooms: isOwner || myRole === 'admin' || myRole === 'moderator',
     manage_automod: isOwner || myRole === 'admin' || myRole === 'moderator',
     manage_security: isOwner || myRole === 'admin',
+    view_channels: true,
+    change_nicknames: isOwner || myRole === 'admin' || myRole === 'moderator',
+    send_messages: true,
+    read_messages: true,
+    edit_messages: true,
+    attach_files: true,
+    embed_links: true,
+    add_reactions: true,
+    use_emojis: true,
+    connect_voice: true,
+    speak_voice: true,
+    voice_mute_members: isOwner || myRole === 'admin' || myRole === 'moderator',
+    voice_deafen_members: isOwner || myRole === 'admin' || myRole === 'moderator',
+    voice_move_members: isOwner || myRole === 'admin' || myRole === 'moderator',
+    administrator: isOwner,
+    manage_webhooks: isOwner || myRole === 'admin',
+    mention_everyone: isOwner || myRole === 'admin' || myRole === 'moderator' || myRole === 'staff',
   };
 
-  const rolesList = workspace?.roles ?? [];
+  const rolesList = useMemo(() => {
+    const raw = dedupeById(workspace?.roles ?? []);
+    return [...raw].sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+  }, [workspace?.roles]);
+  const roleMemberCounts = useMemo(
+    () => computeRealRoleMemberCounts(rolesList, members),
+    [rolesList, members]
+  );
   const selectedRole: GroupRoleDef | null =
     rolesList.find((r) => r.id === selectedRoleId) ?? rolesList[0] ?? null;
 
-  const categoriesList = workspace?.categories ?? effectiveGroup?.categories ?? [];
-  const channelsList = workspace?.channels ?? effectiveGroup?.channels ?? [];
-  const expressionsList = workspace?.expressions ?? [];
-  const invitesList = workspace?.invites ?? [];
-  const bansList = workspace?.bans ?? [];
-  const joinRequests = workspace?.joinRequests ?? [];
+  useEffect(() => {
+    if (!selectedRole) return;
+    setEditRoleName(formatRoleDisplayName(selectedRole));
+    setEditRoleColor(normalizeHexColor(selectedRole.color || '#FFFFFF', '#FFFFFF'));
+    setEditRolePerms({ ...(selectedRole.permissions ?? {}) });
+    setEditRoleDirty(false);
+  }, [selectedRole?.id, selectedRole?.name, selectedRole?.color, selectedRole?.updated_at]);
+
+  const categoriesList = dedupeById(workspace?.categories ?? effectiveGroup?.categories ?? []);
+  const channelsList = dedupeById(workspace?.channels ?? effectiveGroup?.channels ?? []);
+  const expressionsList = dedupeById(workspace?.expressions ?? []);
+  const invitesList = dedupeById(workspace?.invites ?? []);
+  const bansList = dedupeById(workspace?.bans ?? []);
+  const joinRequests = dedupeById(workspace?.joinRequests ?? []);
   const pendingJoinRequests = joinRequests.filter((jr) => jr.status === 'pending');
-  const reportsList = workspace?.reports ?? [];
-  const auditLogs = workspace?.auditLogs ?? [];
+  const reportsList = dedupeById(workspace?.reports ?? []);
+  const auditLogs = dedupeById(workspace?.auditLogs ?? []);
 
   const memberIds = new Set(members.map((m) => m.user_id));
-  const invitableFriends = friends.filter(
-    (f) => f.status === 'accepted' && f.peer && !memberIds.has(f.peer.id)
+  const invitableFriends = dedupeByKey(
+    friends.filter((f) => f.status === 'accepted' && f.peer && !memberIds.has(f.peer.id)),
+    (f) => f.peer!.id
   );
 
   const filteredMembers = useMemo(() => {
@@ -652,7 +709,14 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
           id: 'roles',
           label: 'Roles',
           icon: <Crown className="w-5 h-5" />,
+          badge: rolesList.length || undefined,
           visible: canManageRolesPerm,
+        },
+        {
+          id: 'permissions',
+          label: 'Permissions',
+          icon: <Shield className="w-5 h-5" />,
+          visible: canManageRolesPerm || isOwner,
         },
         {
           id: 'invites',
@@ -660,6 +724,13 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
           icon: <Link2 className="w-5 h-5" />,
           badge: pendingJoinRequests.length || undefined,
           visible: isOwner || perms.invite_members || perms.manage_invites || isModOrAbove,
+        },
+        {
+          id: 'boost',
+          label: 'Boost',
+          icon: <Zap className="w-5 h-5" />,
+          badge: effectiveGroup?.boost_level || undefined,
+          visible: true,
         },
       ],
     },
@@ -771,8 +842,10 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
     emoji: 'Emoji',
     stickers: 'Stickers',
     roles: 'Roles',
+    permissions: 'Permissions',
     members: 'Members',
     invites: 'Invites',
+    boost: 'Boost',
     channels: 'Channels',
     moderation: 'Moderation',
     automod: 'AutoMod',
@@ -811,10 +884,10 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
         if (visibleItems.length === 0) return null;
         return (
           <div key={grp.title} className="space-y-2">
-            <h3 className="px-2 text-[11px] font-bold uppercase tracking-[0.08em] text-neutral-400">
+            <h3 className="px-2 text-[11px] font-bold uppercase tracking-[0.08em] text-[#A0A0A0]">
               {grp.title}
             </h3>
-            <div className="rounded-[20px] bg-[#121215] divide-y divide-white/[0.07] overflow-hidden">
+            <div className="rounded-[20px] bg-[#151515] divide-y divide-[#303030] overflow-hidden">
               {visibleItems.map((item) => {
                 const active = !mobileMenuOpen && section === item.id;
                 return (
@@ -866,24 +939,24 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: reducedMotion ? 0 : 0.16 }}
-          className="fixed inset-0 z-50 bg-[#050506] flex flex-col overflow-hidden"
+          className="fixed inset-0 z-50 bg-[#000000] flex flex-col overflow-hidden"
         >
           <motion.div
             initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 18 }}
             animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
             exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 18 }}
             transition={{ duration: reducedMotion ? 0 : 0.22, ease: [0.16, 1, 0.3, 1] }}
-            className="w-full h-full flex flex-col bg-[#050506] overflow-hidden"
+            className="w-full h-full flex flex-col bg-[#000000] overflow-hidden"
           >
             {/* Dedicated Full-Screen Server Settings Header */}
-            <header className="px-4 sm:px-6 pt-3 pb-3.5 border-b border-white/[0.08] bg-[#08080A] shrink-0">
+            <header className="px-4 sm:px-6 pt-3 pb-3.5 border-b border-[#303030] bg-[#000000] shrink-0">
               <div className="relative flex items-center justify-center min-h-[42px]">
                 {mobileMenuOpen ? (
                   <button
                     type="button"
                     onClick={onClose}
                     aria-label="Close group settings"
-                    className="absolute left-0 min-h-[40px] min-w-[40px] rounded-full bg-[#151519] text-neutral-200 hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+                    className="absolute left-0 min-h-[40px] min-w-[40px] rounded-full bg-[#151515] text-neutral-200 hover:text-white flex items-center justify-center cursor-pointer transition-colors"
                   >
                     <X className="w-5 h-5" />
                   </button>
@@ -892,7 +965,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                     type="button"
                     onClick={() => setMobileMenuOpen(true)}
                     aria-label="Back to Server Settings"
-                    className="lg:hidden absolute left-0 min-h-[40px] min-w-[40px] rounded-full bg-[#151519] text-neutral-200 hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+                    className="lg:hidden absolute left-0 min-h-[40px] min-w-[40px] rounded-full bg-[#151515] text-neutral-200 hover:text-white flex items-center justify-center cursor-pointer transition-colors"
                   >
                     <ArrowLeft className="w-5 h-5" />
                   </button>
@@ -903,7 +976,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                     type="button"
                     onClick={onClose}
                     aria-label="Close group settings"
-                    className="hidden lg:flex absolute left-0 min-h-[40px] min-w-[40px] rounded-full bg-[#151519] text-neutral-200 hover:text-white items-center justify-center cursor-pointer transition-colors"
+                    className="hidden lg:flex absolute left-0 min-h-[40px] min-w-[40px] rounded-full bg-[#151515] text-neutral-200 hover:text-white items-center justify-center cursor-pointer transition-colors"
                   >
                     <X className="w-5 h-5" />
                   </button>
@@ -918,7 +991,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                     type="button"
                     onClick={onClose}
                     aria-label="Close settings"
-                    className="lg:hidden absolute right-0 min-h-[40px] min-w-[40px] rounded-full bg-[#151519] text-neutral-200 hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+                    className="lg:hidden absolute right-0 min-h-[40px] min-w-[40px] rounded-full bg-[#151515] text-neutral-200 hover:text-white flex items-center justify-center cursor-pointer transition-colors"
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -927,7 +1000,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
 
               {/* Community Logo & Name Underneath Centered Title */}
               <div className="mt-2.5 flex flex-col items-center justify-center gap-1.5">
-                <div className="w-12 h-12 rounded-[16px] bg-[#18181D] overflow-hidden flex items-center justify-center text-lg font-bold text-white">
+                <div className="w-12 h-12 rounded-[16px] bg-[#1E1E1E] overflow-hidden flex items-center justify-center text-lg font-bold text-white">
                   {iconUrl ? (
                     <img
                       src={iconUrl}
@@ -957,7 +1030,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                 aria-label="Group settings sections"
                 className={`${
                   mobileMenuOpen ? 'block w-full' : 'hidden lg:block'
-                } lg:w-80 xl:w-[340px] shrink-0 lg:border-r border-white/[0.08] bg-[#050506] overflow-y-auto px-4 py-5`}
+                } lg:w-80 xl:w-[340px] shrink-0 lg:border-r border-[#303030] bg-[#000000] overflow-y-auto px-4 py-5`}
               >
                 <div className="max-w-lg mx-auto">{renderGroupedMenu()}</div>
               </nav>
@@ -970,12 +1043,14 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
               >
                 <div className="max-w-2xl mx-auto space-y-5">
                 {workspace && !workspace.migration009Applied && (
-                  <div className="p-3.5 rounded-xl bg-white/10 border border-white/30 text-xs text-white space-y-1">
+                  <div className="p-4 rounded-[20px] bg-[#151515] border border-white/30 text-xs text-white space-y-1.5">
                     <p className="font-semibold text-white">
-                      Database Migration 009 Required for Full Community Tables
+                      Database Migration 029 Required to Unlock Community Features
                     </p>
-                    <p className="text-[#B3B3B3]">
-                      Apply <code className="text-white">supabase/migrations/009_discord_community_upgrade.sql</code> in Supabase SQL Editor to enable custom roles, multiple channels, expiring invites, bans, and join requests.
+                    <p className="text-[#A0A0A0] leading-relaxed">
+                      Run the single all-in-one file{' '}
+                      <code className="text-white">supabase/migrations/029_complete_community_rebuild.sql</code>{' '}
+                      in your Supabase SQL Editor to create all 14 community tables (channels, categories, roles, permissions, emoji, stickers, invites, moderation, events, and boosts).
                     </p>
                   </div>
                 )}
@@ -994,8 +1069,8 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
 
                 {loadingWorkspace && !workspace && (
                   <div className="space-y-3">
-                    <div className="h-20 rounded-2xl fc-skeleton border border-[#292929]" />
-                    <div className="h-32 rounded-2xl fc-skeleton border border-[#292929]" />
+                    <div className="h-20 rounded-2xl fc-skeleton border border-[#303030]" />
+                    <div className="h-32 rounded-2xl fc-skeleton border border-[#303030]" />
                   </div>
                 )}
 
@@ -1006,119 +1081,209 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       <h3 className="font-display text-base font-bold text-white">
                         Group Dashboard
                       </h3>
-                      <p className="text-xs text-[#B3B3B3] mt-0.5">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5">
                         Created {new Date(effectiveGroup.created_at).toLocaleDateString()} · Category: {effectiveGroup.category || 'Gaming'}
                       </p>
                     </div>
 
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                      <div className="p-3.5 rounded-xl bg-[#111111] border border-[#292929]">
-                        <p className="text-[11px] text-[#B3B3B3]">Members Online</p>
+                      <div className="p-3.5 rounded-xl bg-[#151515] border border-[#303030]">
+                        <p className="text-[11px] text-[#A0A0A0]">Members Online</p>
                         <p className="mt-1 font-display text-xl font-bold font-mono-tabular text-white">
                           {stats.onlineMembers}
                           <span className="text-xs text-[#777777] font-normal"> / {stats.totalMembers}</span>
                         </p>
                       </div>
-                      <div className="p-3.5 rounded-xl bg-[#111111] border border-[#292929]">
-                        <p className="text-[11px] text-[#B3B3B3]">Messages (24h)</p>
+                      <div className="p-3.5 rounded-xl bg-[#151515] border border-[#303030]">
+                        <p className="text-[11px] text-[#A0A0A0]">Messages (24h)</p>
                         <p className="mt-1 font-display text-xl font-bold font-mono-tabular text-white">
                           {stats.messagesLast24h}
                           <span className="text-xs text-[#777777] font-normal"> / {stats.totalMessages}</span>
                         </p>
                       </div>
-                      <div className="p-3.5 rounded-xl bg-[#111111] border border-[#292929]">
-                        <p className="text-[11px] text-[#B3B3B3]">Channels</p>
+                      <div className="p-3.5 rounded-xl bg-[#151515] border border-[#303030]">
+                        <p className="text-[11px] text-[#A0A0A0]">Channels</p>
                         <p className="mt-1 font-display text-xl font-bold font-mono-tabular text-white">
                           {stats.channelCount}
                         </p>
                       </div>
-                      <div className="p-3.5 rounded-xl bg-[#111111] border border-[#292929]">
-                        <p className="text-[11px] text-[#B3B3B3]">Pending Alerts</p>
+                      <div className="p-3.5 rounded-xl bg-[#151515] border border-[#303030]">
+                        <p className="text-[11px] text-[#A0A0A0]">Pending Alerts</p>
                         <p className="mt-1 font-display text-xl font-bold font-mono-tabular text-white">
                           {stats.pendingJoinRequests + stats.openReportsCount}
                         </p>
                       </div>
                     </div>
 
-                    <div className="space-y-3 pt-2 border-t border-[#292929]">
-                      <div>
-                        <label className="block text-xs text-[#B3B3B3] mb-1">Group Name</label>
+                    <div className="space-y-5 pt-2 border-t border-[#303030]">
+                      {/* Server Name */}
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-semibold text-[#A0A0A0] px-1">
+                          Server Name
+                        </label>
                         <input
                           type="text"
                           value={name}
                           disabled={!perms.edit_group_info}
                           onChange={(e) => setName(e.target.value)}
-                          className="w-full min-h-[42px] px-3.5 rounded-xl bg-black border border-[#292929] text-sm text-white focus:outline-none focus:border-white/30 disabled:opacity-60"
+                          placeholder="Server name"
+                          className="w-full min-h-[46px] px-4 rounded-[18px] bg-[#151515] border border-[#303030] text-sm font-medium text-white focus:outline-none focus:border-white/40 disabled:opacity-60"
                         />
                       </div>
 
-                      <div>
-                        <label className="block text-xs text-[#B3B3B3] mb-1">Description</label>
-                        <textarea
-                          rows={3}
-                          value={description}
-                          disabled={!perms.edit_group_info}
-                          onChange={(e) => setDescription(e.target.value)}
-                          className="w-full p-3 rounded-xl bg-black border border-[#292929] text-sm text-white focus:outline-none focus:border-white/30 disabled:opacity-60"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-xs text-[#B3B3B3] mb-1">Community Category</label>
-                        <select
-                          value={category}
-                          disabled={!perms.edit_group_info}
-                          onChange={(e) => setCategory(e.target.value)}
-                          className="w-full min-h-[42px] px-3 rounded-xl bg-black border border-[#292929] text-sm text-white focus:outline-none focus:border-white/30 disabled:opacity-60"
-                        >
-                          {GROUP_CATEGORIES.map((cat) => (
-                            <option key={cat} value={cat}>
-                              {cat}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      {isPlatformAdmin && (
-                        <div className="p-3.5 rounded-xl bg-[#111111] border border-white/30 space-y-2">
-                          <p className="text-xs font-semibold text-white flex items-center gap-1.5">
-                            <Sparkles className="w-3.5 h-3.5" /> Platform Admin Verification Controls
+                      {/* Inactive Settings */}
+                      <div className="space-y-2">
+                        <div className="px-1">
+                          <h4 className="text-xs font-semibold text-white">Inactive Settings</h4>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5 leading-relaxed">
+                            Automatically move members to this channel and mute them when they have been idle for longer than the inactive timeout.
                           </p>
-                          <div className="flex flex-wrap gap-3">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handlePatchSettings(
-                                  { is_verified: !effectiveGroup.is_verified },
-                                  'Verification badge updated.'
-                                )
-                              }
-                              className="min-h-[38px] px-3 rounded-xl bg-black border border-[#292929] text-xs font-semibold text-white cursor-pointer"
-                            >
-                              {effectiveGroup.is_verified ? 'Remove Verified Badge' : 'Grant Verified Badge'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handlePatchSettings(
-                                  { is_featured: !effectiveGroup.is_featured },
-                                  'Featured community flag updated.'
-                                )
-                              }
-                              className="min-h-[38px] px-3 rounded-xl bg-black border border-[#292929] text-xs font-semibold text-white cursor-pointer"
-                            >
-                              {effectiveGroup.is_featured ? 'Unfeature Community' : 'Mark Featured'}
-                            </button>
-                          </div>
                         </div>
-                      )}
+                        <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                          <label className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">
+                              Inactive Channel
+                            </span>
+                            <span className="flex items-center gap-1 min-w-0">
+                              <select
+                                aria-label="Inactive Channel"
+                                value={inactiveChannelId}
+                                disabled={!perms.manage_group_settings && !perms.edit_group_info}
+                                onChange={(e) => setInactiveChannelId(e.target.value)}
+                                className="appearance-none bg-transparent text-xs font-medium text-[#A0A0A0] text-right focus:outline-none cursor-pointer disabled:opacity-60 max-w-[170px] truncate"
+                              >
+                                <option value="" className="bg-[#151515] text-white">No Inactive Channel</option>
+                                {channelsList
+                                  .filter((c) => c.channel_type === 'voice')
+                                  .map((ch) => (
+                                    <option key={ch.id} value={ch.id} className="bg-[#151515] text-white">
+                                      {ch.name}
+                                    </option>
+                                  ))}
+                              </select>
+                              <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0 pointer-events-none" />
+                            </span>
+                          </label>
+                          <label className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">
+                              Inactive Timeout
+                            </span>
+                            <span className="flex items-center gap-1">
+                              <select
+                                aria-label="Inactive Timeout"
+                                value={inactiveTimeoutSeconds}
+                                disabled={!perms.manage_group_settings && !perms.edit_group_info}
+                                onChange={(e) => setInactiveTimeoutSeconds(Number(e.target.value))}
+                                className="appearance-none bg-transparent text-xs font-medium text-[#A0A0A0] text-right focus:outline-none cursor-pointer disabled:opacity-60"
+                              >
+                                <option value={60} className="bg-[#151515] text-white">1 minute</option>
+                                <option value={300} className="bg-[#151515] text-white">5 minutes</option>
+                                <option value={900} className="bg-[#151515] text-white">15 minutes</option>
+                                <option value={1800} className="bg-[#151515] text-white">30 minutes</option>
+                                <option value={3600} className="bg-[#151515] text-white">1 hour</option>
+                              </select>
+                              <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0 pointer-events-none" />
+                            </span>
+                          </label>
+                        </div>
+                      </div>
 
-                      {/* Default Notifications — selected radio card turns BLUE with white text */}
-                      <div className="rounded-[20px] bg-[#111111] border border-white/10 p-4 space-y-2.5">
-                        <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-                          Default Notification Settings
+                      {/* System Messages Settings */}
+                      <div className="space-y-2">
+                        <div className="px-1">
+                          <h4 className="text-xs font-semibold text-white">System Messages Settings</h4>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5 leading-relaxed">
+                            This is the channel we send system event messages to. These can be turned off at any time.
+                          </p>
                         </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                          <label className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">Channel</span>
+                            <span className="flex items-center gap-1 min-w-0">
+                              <select
+                                aria-label="System Message Channel"
+                                value={systemChannelId}
+                                disabled={!perms.manage_group_settings && !perms.edit_group_info}
+                                onChange={(e) => setSystemChannelId(e.target.value)}
+                                className="appearance-none bg-transparent text-xs font-medium text-[#A0A0A0] text-right focus:outline-none cursor-pointer disabled:opacity-60 max-w-[170px] truncate"
+                              >
+                                <option value="" className="bg-[#151515] text-white">No System Messages</option>
+                                {channelsList
+                                  .filter((c) => c.channel_type !== 'voice')
+                                  .map((ch) => (
+                                    <option key={ch.id} value={ch.id} className="bg-[#151515] text-white">
+                                      #{ch.name}
+                                    </option>
+                                  ))}
+                              </select>
+                              <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0 pointer-events-none" />
+                            </span>
+                          </label>
+                          {[
+                            {
+                              label: 'Welcome Messages',
+                              desc: 'Send a random welcome message when someone joins this server.',
+                              value: systemWelcomeMessages,
+                              set: setSystemWelcomeMessages,
+                            },
+                            {
+                              label: 'Welcome Sticker Prompts',
+                              desc: 'Prompt members to reply to welcome messages with a sticker.',
+                              value: systemWelcomeStickers,
+                              set: setSystemWelcomeStickers,
+                            },
+                            {
+                              label: 'Boost Messages',
+                              desc: 'Send a message when someone boosts this server.',
+                              value: systemBoostMessages,
+                              set: setSystemBoostMessages,
+                            },
+                            {
+                              label: 'Helpful Setup Tips',
+                              desc: 'Send helpful tips for server setup.',
+                              value: systemSetupTips,
+                              set: setSystemSetupTips,
+                            },
+                          ].map((row) => (
+                            <button
+                              key={row.label}
+                              type="button"
+                              role="switch"
+                              aria-label={row.label}
+                              aria-checked={row.value}
+                              disabled={!perms.manage_group_settings && !perms.edit_group_info}
+                              onClick={() => row.set((v) => !v)}
+                              className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[#1E1E1E] transition-colors cursor-pointer disabled:opacity-60"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-sm font-medium text-white leading-snug">{row.desc}</div>
+                                <div className="text-[11px] text-[#A0A0A0] mt-0.5">{row.label}</div>
+                              </div>
+                              <span
+                                className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition ${
+                                  row.value ? 'bg-white justify-end' : 'bg-[#1E1E1E] border border-[#303030] justify-start'
+                                }`}
+                              >
+                                <span
+                                  className={`w-5 h-5 rounded-full ${
+                                    row.value ? 'bg-black' : 'bg-[#A0A0A0]'
+                                  }`}
+                                />
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Default Notification Settings — single grouped rounded card, pure B&W */}
+                      <div className="space-y-2">
+                        <div className="px-1">
+                          <h4 className="text-xs font-semibold text-white">Default Notification Settings</h4>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5 leading-relaxed">
+                            This determines whether members who haven&apos;t set custom notifications receive alerts for every message. We recommend Only @mentions for a Community Server.
+                          </p>
+                        </div>
+                        <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
                           {[
                             {
                               id: 'all' as const,
@@ -1140,29 +1305,23 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                 aria-checked={selected}
                                 disabled={!perms.manage_group_settings && !perms.edit_group_info}
                                 onClick={() => setDefaultNotifications(opt.id)}
-                                className={`p-3.5 rounded-[18px] border text-left flex items-center justify-between gap-3 transition cursor-pointer disabled:opacity-60 ${
+                                className={`w-full px-4 py-3.5 text-left flex items-center justify-between gap-3 transition cursor-pointer disabled:opacity-60 border border-transparent ${
                                   selected
-                                    ? 'bg-[#2563EB] border-[#2563EB] text-white'
-                                    : 'bg-black border-white/12 text-neutral-200 hover:border-white/30'
+                                    ? 'bg-[#1E1E1E] border-white/50 text-white'
+                                    : 'bg-[#151515] text-[#E5E5E5] hover:bg-[#1E1E1E]'
                                 }`}
                               >
                                 <div className="min-w-0">
-                                  <div className="text-sm font-semibold">{opt.title}</div>
-                                  <div
-                                    className={`text-[11px] mt-0.5 ${
-                                      selected ? 'text-white/85' : 'text-neutral-500'
-                                    }`}
-                                  >
-                                    {opt.desc}
-                                  </div>
+                                  <div className="text-sm font-medium">{opt.title}</div>
+                                  <div className="text-[11px] text-[#A0A0A0] mt-0.5">{opt.desc}</div>
                                 </div>
                                 <span
                                   aria-hidden="true"
                                   className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 ${
-                                    selected ? 'border-white bg-white text-[#2563EB]' : 'border-white/30'
+                                    selected ? 'border-white bg-white text-black' : 'border-[#A0A0A0]'
                                   }`}
                                 >
-                                  {selected && <Check className="w-3 h-3 stroke-[3]" />}
+                                  {selected && <span className="w-2 h-2 rounded-full bg-black" />}
                                 </span>
                               </button>
                             );
@@ -1170,176 +1329,136 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         </div>
                       </div>
 
-                      {/* Inactive Settings */}
-                      <div className="rounded-[20px] bg-[#111111] border border-white/10 p-4 space-y-3">
-                        <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-                          Inactive Settings
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div>
-                            <label className="block text-[11px] text-neutral-400 mb-1">
-                              Inactive Channel
-                            </label>
-                            <select
-                              value={inactiveChannelId}
-                              disabled={!perms.manage_group_settings && !perms.edit_group_info}
-                              onChange={(e) => setInactiveChannelId(e.target.value)}
-                              className="w-full h-11 px-3 rounded-[14px] bg-black border border-white/15 text-xs text-white focus:outline-none disabled:opacity-60"
-                            >
-                              <option value="">No inactive channel</option>
-                              {channelsList
-                                .filter((c) => c.channel_type === 'voice')
-                                .map((ch) => (
-                                  <option key={ch.id} value={ch.id}>
-                                    {ch.name}
-                                  </option>
-                                ))}
-                            </select>
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-neutral-400 mb-1">
-                              Inactive Timeout
-                            </label>
-                            <select
-                              value={inactiveTimeoutSeconds}
-                              disabled={!perms.manage_group_settings && !perms.edit_group_info}
-                              onChange={(e) => setInactiveTimeoutSeconds(Number(e.target.value))}
-                              className="w-full h-11 px-3 rounded-[14px] bg-black border border-white/15 text-xs text-white focus:outline-none disabled:opacity-60"
-                            >
-                              <option value={60}>1 minute</option>
-                              <option value={300}>5 minutes</option>
-                              <option value={900}>15 minutes</option>
-                              <option value={1800}>30 minutes</option>
-                              <option value={3600}>1 hour</option>
-                            </select>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* System Messages */}
-                      <div className="rounded-[20px] bg-[#111111] border border-white/10 p-4 space-y-3">
-                        <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-                          System Messages
-                        </div>
-                        <div>
-                          <label className="block text-[11px] text-neutral-400 mb-1">
-                            System Message Channel
-                          </label>
-                          <select
-                            value={systemChannelId}
-                            disabled={!perms.manage_group_settings && !perms.edit_group_info}
-                            onChange={(e) => setSystemChannelId(e.target.value)}
-                            className="w-full h-11 px-3 rounded-[14px] bg-black border border-white/15 text-xs text-white focus:outline-none disabled:opacity-60"
-                          >
-                            <option value="">No system messages</option>
-                            {channelsList
-                              .filter((c) => c.channel_type !== 'voice')
-                              .map((ch) => (
-                                <option key={ch.id} value={ch.id}>
-                                  #{ch.name}
-                                </option>
-                              ))}
-                          </select>
-                        </div>
-                        <div className="divide-y divide-white/[0.06]">
-                          {[
-                            {
-                              label: 'Welcome Messages',
-                              value: systemWelcomeMessages,
-                              set: setSystemWelcomeMessages,
-                            },
-                            {
-                              label: 'Welcome Sticker Prompts',
-                              value: systemWelcomeStickers,
-                              set: setSystemWelcomeStickers,
-                            },
-                            {
-                              label: 'Boost Messages',
-                              value: systemBoostMessages,
-                              set: setSystemBoostMessages,
-                            },
-                            {
-                              label: 'Helpful Setup Tips',
-                              value: systemSetupTips,
-                              set: setSystemSetupTips,
-                            },
-                          ].map((row) => (
-                            <button
-                              key={row.label}
-                              type="button"
-                              role="switch"
-                              aria-checked={row.value}
-                              disabled={!perms.manage_group_settings && !perms.edit_group_info}
-                              onClick={() => row.set((v) => !v)}
-                              className="w-full py-2.5 flex items-center justify-between text-xs text-white cursor-pointer disabled:opacity-60"
-                            >
-                              <span>{row.label}</span>
-                              <span
-                                className={`w-10 h-6 rounded-full p-0.5 flex items-center transition ${
-                                  row.value ? 'bg-white justify-end' : 'bg-[#2C2C33] justify-start'
-                                }`}
-                              >
-                                <span
-                                  className={`w-5 h-5 rounded-full ${
-                                    row.value ? 'bg-black' : 'bg-neutral-400'
-                                  }`}
-                                />
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
                       {/* Boost Progress Bar Toggle */}
-                      <div className="rounded-[20px] bg-[#111111] border border-white/10 p-4 space-y-2.5">
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={showBoostProgressBar}
-                          disabled={!perms.manage_group_settings && !perms.edit_group_info}
-                          onClick={() => setShowBoostProgressBar((v) => !v)}
-                          className="w-full flex items-center justify-between gap-3 text-left cursor-pointer disabled:opacity-60"
-                        >
-                          <div>
-                            <div className="text-sm font-medium text-white">Show Boost Progress Bar</div>
-                            <div className="text-xs text-neutral-400">
-                              Display Level {effectiveGroup.boost_level ?? 0} progress inside the channel sidebar.
-                            </div>
-                          </div>
-                          <span
-                            className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition ${
-                              showBoostProgressBar
-                                ? 'bg-white justify-end'
-                                : 'bg-[#2C2C33] justify-start'
-                            }`}
+                      <div className="space-y-2">
+                        <div className="px-1">
+                          <h4 className="text-xs font-semibold text-white">Boost Progress Bar</h4>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5 leading-relaxed">
+                            This progress bar will display in your channel list, attached to your server name (or server banner if you have one set).
+                          </p>
+                        </div>
+                        <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-4 space-y-2.5">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={showBoostProgressBar}
+                            disabled={!perms.manage_group_settings && !perms.edit_group_info}
+                            onClick={() => setShowBoostProgressBar((v) => !v)}
+                            className="w-full flex items-center justify-between gap-3 text-left cursor-pointer disabled:opacity-60"
                           >
+                            <div className="text-sm font-medium text-white">Show Boost Progress Bar</div>
                             <span
-                              className={`w-5 h-5 rounded-full ${
-                                showBoostProgressBar ? 'bg-black' : 'bg-neutral-400'
+                              className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition ${
+                                showBoostProgressBar
+                                  ? 'bg-white justify-end'
+                                  : 'bg-[#1E1E1E] border border-[#303030] justify-start'
                               }`}
-                            />
-                          </span>
-                        </button>
-                        {showBoostProgressBar && (
-                          <div className="pt-1">
-                            <div className="flex justify-between text-[11px] text-neutral-400 mb-1 tabular-nums">
-                              <span>Level {effectiveGroup.boost_level ?? 0}</span>
-                              <span>{effectiveGroup.boost_count ?? 0} Boosts</span>
-                            </div>
-                            <div className="h-2 rounded-full bg-white/10 overflow-hidden">
-                              <div
-                                className="h-full rounded-full bg-white transition-all"
-                                style={{
-                                  width: `${Math.min(100, (((effectiveGroup.boost_count ?? 0) % 5) / 5) * 100)}%`,
-                                }}
+                            >
+                              <span
+                                className={`w-5 h-5 rounded-full ${
+                                  showBoostProgressBar ? 'bg-black' : 'bg-[#A0A0A0]'
+                                }`}
                               />
+                            </span>
+                          </button>
+                          {showBoostProgressBar && (
+                            <div className="pt-1">
+                              <div className="flex justify-between text-[11px] text-[#A0A0A0] mb-1 tabular-nums">
+                                <span>Level {effectiveGroup.boost_level ?? 0}</span>
+                                <span>{effectiveGroup.boost_count ?? 0} Boosts</span>
+                              </div>
+                              <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                                <div
+                                  className="h-full rounded-full bg-white transition-all"
+                                  style={{
+                                    width: `${Math.min(100, (((effectiveGroup.boost_count ?? 0) % 5) / 5) * 100)}%`,
+                                  }}
+                                />
+                              </div>
                             </div>
-                          </div>
-                        )}
+                          )}
+                        </div>
                       </div>
+
+                      {/* Server Description with 300-char counter */}
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-semibold text-white px-1">
+                          Server Description
+                        </label>
+                        <div className="relative rounded-[20px] bg-[#151515] border border-[#303030] focus-within:border-white/40 transition-colors">
+                          <textarea
+                            rows={3}
+                            maxLength={300}
+                            value={description}
+                            disabled={!perms.edit_group_info}
+                            onChange={(e) => setDescription(e.target.value.slice(0, 300))}
+                            placeholder="Tell the world a bit about this server."
+                            className="w-full p-4 pb-8 rounded-[20px] bg-transparent text-sm text-white placeholder:text-[#A0A0A0]/70 focus:outline-none disabled:opacity-60 resize-none"
+                          />
+                          <span className="absolute bottom-2.5 right-4 text-[11px] font-mono-tabular text-[#A0A0A0]">
+                            {Math.max(0, 300 - description.length)}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#A0A0A0] px-1">
+                          Describe your community. This description will be displayed in external embeds of this server&apos;s invite link.
+                        </p>
+                      </div>
+
+                      {/* Community Category */}
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-semibold text-[#A0A0A0] px-1">
+                          Community Category
+                        </label>
+                        <select
+                          value={category}
+                          disabled={!perms.edit_group_info}
+                          onChange={(e) => setCategory(e.target.value)}
+                          className="w-full min-h-[46px] px-4 rounded-[18px] bg-[#151515] border border-[#303030] text-sm text-white focus:outline-none focus:border-white/40 disabled:opacity-60"
+                        >
+                          {GROUP_CATEGORIES.map((cat) => (
+                            <option key={cat} value={cat} className="bg-[#151515] text-white">
+                              {cat}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {isPlatformAdmin && (
+                        <div className="p-3.5 rounded-[20px] bg-[#151515] border border-white/30 space-y-2">
+                          <p className="text-xs font-semibold text-white flex items-center gap-1.5">
+                            <Sparkles className="w-3.5 h-3.5" /> Platform Admin Verification Controls
+                          </p>
+                          <div className="flex flex-wrap gap-3">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handlePatchSettings(
+                                  { is_verified: !effectiveGroup.is_verified },
+                                  'Verification badge updated.'
+                                )
+                              }
+                              className="min-h-[38px] px-3 rounded-xl bg-black border border-[#303030] text-xs font-semibold text-white cursor-pointer"
+                            >
+                              {effectiveGroup.is_verified ? 'Remove Verified Badge' : 'Grant Verified Badge'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handlePatchSettings(
+                                  { is_featured: !effectiveGroup.is_featured },
+                                  'Featured community flag updated.'
+                                )
+                              }
+                              className="min-h-[38px] px-3 rounded-xl bg-black border border-[#303030] text-xs font-semibold text-white cursor-pointer"
+                            >
+                              {effectiveGroup.is_featured ? 'Unfeature Community' : 'Mark Featured'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       {!perms.edit_group_info && (
-                        <p className="text-[11px] text-[#B3B3B3] bg-[#111111] border border-[#292929] rounded-xl px-3 py-2">
+                        <p className="text-[11px] text-[#A0A0A0] bg-[#151515] border border-[#303030] rounded-[16px] px-3.5 py-2.5">
                           Read-only view: only group owners or authorized admins can edit group details.
                         </p>
                       )}
@@ -1386,9 +1505,20 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                               }
                             }
                           }}
-                          className="min-h-[44px] px-6 rounded-[16px] bg-white hover:bg-neutral-200 text-black text-xs font-semibold cursor-pointer disabled:opacity-50"
+                          className="w-full min-h-[46px] px-6 rounded-[18px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer disabled:opacity-50"
                         >
                           {saving ? 'Saving...' : 'Save Group Settings'}
+                        </button>
+                      )}
+
+                      {isOwner && onDeleteGroup && (
+                        <button
+                          type="button"
+                          onClick={() => setSection('danger')}
+                          className="w-full min-h-[48px] px-4 rounded-[20px] bg-[#151515] hover:bg-[#1E1E1E] border border-[#303030] hover:border-white/40 text-white text-sm font-semibold flex items-center justify-between cursor-pointer transition-colors"
+                        >
+                          <span>Delete Server</span>
+                          <Trash2 className="w-4 h-4 text-[#A0A0A0]" />
                         </button>
                       )}
                     </div>
@@ -1398,17 +1528,17 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                 {/* 2. PERSONALIZATION */}
                 {section === 'personalization' && (
                   <div className="space-y-5">
-                    <div>
-                      <h3 className="font-display text-base font-bold text-white">
+                    <div className="px-1">
+                      <h3 className="text-xs font-semibold text-white">
                         Personalization & Branding
                       </h3>
-                      <p className="text-xs text-[#B3B3B3]">
-                        Upload custom group logo, banner artwork, accent color, and icon badge.
+                      <p className="text-[11px] text-[#A0A0A0] mt-0.5">
+                        Upload custom group logo, banner artwork, accent shade, and icon badge.
                       </p>
                     </div>
 
                     {isSafeMediaUrl(bannerUrl) && (
-                      <div className="h-28 rounded-xl overflow-hidden border border-[#292929]">
+                      <div className="h-28 rounded-[20px] overflow-hidden border border-[#303030]">
                         <img
                           src={bannerUrl!}
                           alt="Group banner"
@@ -1418,19 +1548,22 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       </div>
                     )}
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
                       <label
-                        className={`p-3.5 rounded-xl bg-[#111111] border border-[#292929] flex items-center gap-3 ${
+                        className={`px-4 py-3.5 flex items-center justify-between gap-3 ${
                           perms.edit_group_info
-                            ? 'hover:border-white/30 cursor-pointer'
+                            ? 'hover:bg-[#1E1E1E]/60 cursor-pointer'
                             : 'opacity-50 cursor-not-allowed pointer-events-none'
                         }`}
                       >
-                        <Upload className="w-4 h-4 text-white shrink-0" />
-                        <div className="min-w-0">
-                          <p className="text-xs font-semibold text-white">Upload Group Logo</p>
-                          <p className="text-[11px] text-[#777777]">PNG, JPG, WEBP up to 10MB</p>
-                        </div>
+                        <span className="flex items-center gap-3 min-w-0">
+                          <Upload className="w-4 h-4 text-white shrink-0" />
+                          <span className="min-w-0">
+                            <span className="block text-sm font-medium text-white">Upload Group Logo</span>
+                            <span className="block text-xs text-[#A0A0A0]">PNG, JPG, WEBP up to 10MB</span>
+                          </span>
+                        </span>
+                        <span className="text-xs text-[#A0A0A0] shrink-0">Choose &rsaquo;</span>
                         <input
                           type="file"
                           accept="image/*"
@@ -1445,17 +1578,20 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       </label>
 
                       <label
-                        className={`p-3.5 rounded-xl bg-[#111111] border border-[#292929] flex items-center gap-3 ${
+                        className={`px-4 py-3.5 flex items-center justify-between gap-3 ${
                           perms.edit_group_info
-                            ? 'hover:border-white/30 cursor-pointer'
+                            ? 'hover:bg-[#1E1E1E]/60 cursor-pointer'
                             : 'opacity-50 cursor-not-allowed pointer-events-none'
                         }`}
                       >
-                        <ImageIcon className="w-4 h-4 text-white shrink-0" />
-                        <div className="min-w-0">
-                          <p className="text-xs font-semibold text-white">Upload Group Banner</p>
-                          <p className="text-[11px] text-[#777777]">16:9 recommended cover</p>
-                        </div>
+                        <span className="flex items-center gap-3 min-w-0">
+                          <ImageIcon className="w-4 h-4 text-white shrink-0" />
+                          <span className="min-w-0">
+                            <span className="block text-sm font-medium text-white">Upload Group Banner</span>
+                            <span className="block text-xs text-[#A0A0A0]">16:9 recommended cover</span>
+                          </span>
+                        </span>
+                        <span className="text-xs text-[#A0A0A0] shrink-0">Choose &rsaquo;</span>
                         <input
                           type="file"
                           accept="image/*"
@@ -1470,9 +1606,9 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       </label>
                     </div>
 
-                    <div>
-                      <p className="text-xs text-[#B3B3B3] mb-2">Accent Color</p>
-                      <div className="flex flex-wrap gap-2">
+                    <div className="space-y-2">
+                      <p className="px-1 text-xs font-semibold text-white">Accent Shade</p>
+                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-4 flex flex-wrap gap-2">
                         {ACCENT_SWATCHES.map((swatch) => (
                           <button
                             key={swatch}
@@ -1481,27 +1617,27 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             onClick={() => setAccentColor(swatch)}
                             aria-label={`Select accent color ${swatch}`}
                             style={{ backgroundColor: swatch }}
-                            className={`w-9 h-9 rounded-xl border-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                              accentColor === swatch ? 'border-white scale-105' : 'border-[#292929]'
+                            className={`w-9 h-9 rounded-[12px] border-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                              accentColor === swatch ? 'border-white scale-105' : 'border-[#303030]'
                             }`}
                           />
                         ))}
                       </div>
                     </div>
 
-                    <div>
-                      <p className="text-xs text-[#B3B3B3] mb-2">Group Icon Emblem</p>
-                      <div className="flex flex-wrap gap-2">
+                    <div className="space-y-2">
+                      <p className="px-1 text-xs font-semibold text-white">Group Icon Emblem</p>
+                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-4 flex flex-wrap gap-2">
                         {ICON_EMOJIS.map((em) => (
                           <button
                             key={em}
                             type="button"
                             disabled={!perms.edit_group_info}
                             onClick={() => setIconEmoji(em)}
-                            className={`w-10 h-10 rounded-xl border text-lg flex items-center justify-center cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                            className={`w-10 h-10 rounded-[12px] border text-lg flex items-center justify-center cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                               iconEmoji === em
                                 ? 'bg-white text-black border-white/30'
-                                : 'bg-[#111111] border-[#292929] hover:border-white/40'
+                                : 'bg-[#1E1E1E] border-[#303030] hover:border-white/40'
                             }`}
                           >
                             {em}
@@ -1520,7 +1656,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             'Personalization updated.'
                           )
                         }
-                        className="min-h-[42px] px-5 rounded-xl bg-white hover:bg-neutral-200 text-black text-xs font-semibold cursor-pointer"
+                        className="w-full min-h-[46px] px-5 rounded-[18px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer"
                       >
                         {saving ? 'Saving...' : 'Save Personalization'}
                       </button>
@@ -1530,268 +1666,624 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
 
                 {/* 3. ROLES & PERMISSIONS */}
                 {section === 'roles' && (
-                  <div className="space-y-4">
-                    <div>
-                      <h3 className="font-display text-base font-bold text-white">
-                        Roles & Permissions
-                      </h3>
-                      <p className="text-xs text-[#B3B3B3]">
-                        Configure Owner, Admin, Moderator, Staff, Member, and custom community roles.
-                      </p>
+                  <div className="space-y-5">
+                    <div className="flex items-start justify-between gap-3 px-1">
+                      <div>
+                        <h3 className="font-display text-base font-bold text-white">
+                          Roles & Hierarchy
+                        </h3>
+                        <p className="text-xs text-[#A0A0A0] mt-0.5 leading-relaxed">
+                          @everyone is the base role. Higher roles follow hierarchy, multiple roles combine, and Administrator bypasses channel restrictions.
+                        </p>
+                      </div>
                     </div>
 
                     {perms.manage_roles && (
-                      <div className="space-y-3">
+                      <div className="space-y-4">
                         <button
                           type="button"
                           onClick={() => setRoleWizardOpen(true)}
-                          className="w-full h-12 px-4 rounded-[18px] bg-white text-black text-xs font-bold flex items-center justify-center gap-2 hover:bg-neutral-200 transition cursor-pointer"
+                          className="w-full min-h-[46px] px-4 rounded-[18px] bg-white text-black text-sm font-bold flex items-center justify-center gap-2 hover:bg-neutral-200 transition cursor-pointer"
                         >
                           <Plus className="w-4 h-4" />
-                          New Role Wizard (3 Steps)
-                        </button>
-                      <form
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          if (newRoleName.trim().length < 2) return;
-                          setSaving(true);
-                          try {
-                            const created = await api.createCustomGroupRole(effectiveGroup.id, {
-                              name: newRoleName.trim(),
-                              color: newRoleColor,
-                              icon_emoji: newRoleIcon.trim() || null,
-                              permissions: {},
-                            });
-                            setNewRoleName('');
-                            setNewRoleIcon('');
-                            setSelectedRoleId(created.id);
-                            await notifySaved(`Created role "${created.name}".`);
-                          } catch (err) {
-                            setBannerError(api.extractApiErrorMessage(err));
-                          } finally {
-                            setSaving(false);
-                          }
-                        }}
-                        className="flex flex-wrap items-center gap-2 p-3 rounded-xl bg-[#111111] border border-[#292929]"
-                      >
-                        <input
-                          type="text"
-                          value={newRoleIcon}
-                          onChange={(e) => setNewRoleIcon(e.target.value)}
-                          placeholder="Icon"
-                          maxLength={4}
-                          aria-label="Custom role icon"
-                          className="w-14 min-h-[38px] px-2 text-center rounded-lg bg-black border border-[#292929] text-xs text-white focus:outline-none focus:border-white/30"
-                        />
-                        <input
-                          type="text"
-                          value={newRoleName}
-                          onChange={(e) => setNewRoleName(e.target.value)}
-                          placeholder="New custom role name (e.g. Squad Captain)"
-                          className="flex-1 min-w-[160px] min-h-[38px] px-3 rounded-lg bg-black border border-[#292929] text-xs text-white focus:outline-none focus:border-white/30"
-                        />
-                        <input
-                          type="color"
-                          value={newRoleColor}
-                          onChange={(e) => setNewRoleColor(e.target.value)}
-                          aria-label="Custom role color"
-                          className="w-10 h-9 rounded-lg bg-black border border-[#292929] cursor-pointer"
-                        />
-                        <button
-                          type="submit"
-                          disabled={saving || newRoleName.trim().length < 2}
-                          className="min-h-[38px] px-3.5 rounded-lg bg-white hover:bg-neutral-200 text-black text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
                           Create Role
                         </button>
-                      </form>
-                      </div>
-                    )}
 
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                      <div className="space-y-1.5">
-                        {rolesList.map((r) => (
-                          <button
-                            key={r.id}
-                            type="button"
-                            onClick={() => setSelectedRoleId(r.id)}
-                            className={`w-full min-h-[40px] px-3 rounded-xl border flex items-center justify-between text-xs font-semibold cursor-pointer ${
-                              selectedRole?.id === r.id
-                                ? 'bg-[#181818] border-white/30 text-white'
-                                : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white'
-                            }`}
-                          >
-                            <span className="flex items-center gap-2 truncate">
-                              <span
-                                className="w-2.5 h-2.5 rounded-full shrink-0"
-                                style={{ backgroundColor: r.color }}
-                              />
-                              {r.icon_emoji && <span className="shrink-0">{r.icon_emoji}</span>}
-                              <span className="truncate">{r.name}</span>
-                            </span>
-                            <span className="text-[10px] text-[#777777]">
-                              {r.is_system ? 'System' : `#${r.position ?? 0}`}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="md:col-span-2 p-3.5 rounded-xl bg-[#111111] border border-[#292929] space-y-3">
-                        {selectedRole ? (
-                          <>
-                            <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#292929]">
-                              <div className="flex items-center gap-2">
-                                <span
-                                  className="w-3 h-3 rounded-full"
-                                  style={{ backgroundColor: selectedRole.color }}
-                                />
-                                {selectedRole.icon_emoji && <span>{selectedRole.icon_emoji}</span>}
-                                <span className="font-display text-sm font-bold text-white">
-                                  {selectedRole.name} Permissions
-                                </span>
-                              </div>
-                              {!selectedRole.is_system && perms.manage_roles && (
-                                <button
-                                  type="button"
-                                  disabled={saving}
-                                  onClick={async () => {
-                                    setSaving(true);
-                                    setBannerError(null);
-                                    try {
-                                      await api.deleteGroupRoleDef(effectiveGroup.id, selectedRole.id);
-                                      setSelectedRoleId(null);
-                                      await notifySaved('Custom role deleted.');
-                                    } catch (err) {
-                                      setBannerError(api.extractApiErrorMessage(err));
-                                    } finally {
-                                      setSaving(false);
-                                    }
-                                  }}
-                                  className="px-2.5 py-1 rounded-lg bg-white/10 text-white text-xs cursor-pointer disabled:opacity-45"
-                                >
-                                  Delete Role
-                                </button>
-                              )}
-                            </div>
-
-                            <div className="space-y-2 max-h-72 smooth-scroll-y pr-1">
-                              {PERMISSION_LABELS.map((item) => {
-                                const enabled = Boolean(selectedRole.permissions?.[item.key]);
-                                const locked =
-                                  selectedRole.slug === 'owner' ||
-                                  (selectedRole.slug === 'admin' && !isOwner) ||
-                                  !perms.manage_roles;
-                                return (
-                                  <label
-                                    key={item.key}
-                                    className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-black border border-[#292929] cursor-pointer"
-                                  >
-                                    <div className="min-w-0">
-                                      <p className="text-xs font-semibold text-white">
-                                        {item.label}
-                                      </p>
-                                      <p className="text-[11px] text-[#777777]">{item.desc}</p>
-                                    </div>
-                                    <input
-                                      type="checkbox"
-                                      checked={enabled}
-                                      disabled={locked}
-                                      onChange={async (e) => {
-                                        const nextPerms = {
-                                          ...selectedRole.permissions,
-                                          [item.key]: e.target.checked,
-                                        };
-                                        try {
-                                          await api.updateGroupRoleDef(
-                                            effectiveGroup.id,
-                                            selectedRole.id,
-                                            { permissions: nextPerms }
-                                          );
-                                          await notifySaved(
-                                            `Updated ${item.label} for ${selectedRole.name}.`
-                                          );
-                                        } catch (err) {
-                                          setBannerError(api.extractApiErrorMessage(err));
-                                        }
-                                      }}
-                                      className="w-4 h-4 accent-white shrink-0"
-                                    />
-                                  </label>
-                                );
-                              })}
-                            </div>
-                          </>
-                        ) : (
-                          <p className="text-xs text-[#777777]">
-                            Apply Migration 009 to customize granular group role permissions.
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* 4. MEMBERS */}
-                {section === 'members' && (
-                  <div className="space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="font-display text-base font-bold text-white">
-                        Members ({members.length})
-                      </h3>
-                      <div className="relative w-full sm:w-56">
-                        <Search className="w-3.5 h-3.5 text-[#777777] absolute left-3 top-1/2 -translate-y-1/2" />
-                        <input
-                          type="text"
-                          value={memberSearch}
-                          onChange={(e) => setMemberSearch(e.target.value)}
-                          placeholder="Search members..."
-                          className="w-full min-h-[38px] pl-8 pr-3 rounded-xl bg-black border border-[#292929] text-xs text-white focus:outline-none focus:border-white/30"
-                        />
-                      </div>
-                    </div>
-
-                    {invitableFriends.length > 0 && perms.invite_members && (
-                      <div className="p-3 rounded-xl bg-[#111111] border border-[#292929] flex flex-wrap items-center gap-2">
-                        <UserPlus className="w-4 h-4 text-white shrink-0" />
-                        <select
-                          value={inviteFriendId}
-                          onChange={(e) => setInviteFriendId(e.target.value)}
-                          className="flex-1 min-w-[180px] min-h-[38px] px-3 rounded-lg bg-black border border-[#292929] text-xs text-white"
-                        >
-                          <option value="">Invite a friend directly...</option>
-                          {invitableFriends.map((f) => (
-                            <option key={f.peer!.id} value={f.peer!.id}>
-                              {f.peer!.display_name}
-                              {f.peer!.username ? ` (@${f.peer!.username})` : ''}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          disabled={!inviteFriendId || saving}
-                          onClick={async () => {
-                            if (!inviteFriendId) return;
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            if (newRoleName.trim().length < 2) return;
                             setSaving(true);
                             setBannerError(null);
                             try {
-                              await onInviteFriend(effectiveGroup.id, inviteFriendId);
-                              setInviteFriendId('');
-                              await notifySaved('Friend added to group.');
+                              const safeHex = normalizeHexColor(newRoleColor, '#FFFFFF');
+                              const created = await api.createCustomGroupRole(effectiveGroup.id, {
+                                name: newRoleName.trim(),
+                                color: safeHex,
+                                icon_emoji: newRoleIcon.trim() || null,
+                                permissions: {},
+                              });
+                              setNewRoleName('');
+                              setNewRoleIcon('');
+                              setNewRoleColor('#FFFFFF');
+                              setSelectedRoleId(created.id);
+                              await notifySaved(`Created role "${created.name}".`);
                             } catch (err) {
                               setBannerError(api.extractApiErrorMessage(err));
                             } finally {
                               setSaving(false);
                             }
                           }}
-                          className="min-h-[38px] px-4 rounded-lg bg-white hover:bg-neutral-200 text-black text-xs font-semibold disabled:opacity-45 cursor-pointer"
+                          className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden"
                         >
-                          Invite
-                        </button>
+                          <div className="px-4 py-3 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">Role Name</span>
+                            <input
+                              type="text"
+                              value={newRoleName}
+                              onChange={(e) => setNewRoleName(e.target.value)}
+                              placeholder="Enter role name"
+                              maxLength={32}
+                              className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
+                            />
+                          </div>
+                          <div className="px-4 py-3 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">HEX Color Code</span>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={newRoleColor}
+                                onChange={(e) => {
+                                  const raw = e.target.value.startsWith('#')
+                                    ? e.target.value
+                                    : `#${e.target.value}`;
+                                  setNewRoleColor(raw.slice(0, 7).toUpperCase());
+                                }}
+                                placeholder="#FF2829"
+                                maxLength={7}
+                                aria-label="HEX Color Code"
+                                className="w-24 bg-black border border-[#303030] rounded-[10px] px-2.5 h-8 font-mono text-xs text-white text-right focus:outline-none focus:border-white"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setNewRoleColorPickerOpen(true)}
+                                className="h-8 px-2.5 rounded-[10px] bg-[#1E1E1E] border border-[#303030] hover:border-white/50 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <span
+                                  className="w-3.5 h-3.5 rounded-full border border-white/25"
+                                  style={{ backgroundColor: isValidHexColor(newRoleColor) ? newRoleColor : '#FFFFFF' }}
+                                />
+                                Picker
+                              </button>
+                            </div>
+                          </div>
+                          <div className="p-3 flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNewRoleName('');
+                                setNewRoleIcon('');
+                                setNewRoleColor('#FFFFFF');
+                              }}
+                              className="h-10 px-4 rounded-[14px] bg-[#1E1E1E] border border-[#303030] text-xs font-semibold text-white cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={saving || newRoleName.trim().length < 2}
+                              className="flex-1 h-10 px-4 rounded-[14px] bg-white hover:bg-neutral-200 text-black text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              Create Role
+                            </button>
+                          </div>
+                        </form>
                       </div>
                     )}
 
+                    {/* Role Hierarchy Display (Role Name, Color, Real Member Count, Reorder) */}
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                      <div className="lg:col-span-5 rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden self-start">
+                        <div className="px-4 py-2.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0]">
+                          <span>Roles ({rolesList.length})</span>
+                          <span>Members</span>
+                        </div>
+                        {rolesList.length === 0 ? (
+                          <p className="px-4 py-6 text-xs text-[#A0A0A0] text-center">
+                            No roles loaded yet. Run Migration 029 to initialize @everyone and custom roles.
+                          </p>
+                        ) : (
+                          rolesList.map((r, idx) => {
+                            const displayName = formatRoleDisplayName(r);
+                            const count = typeof r.member_count === 'number' ? r.member_count : (roleMemberCounts[r.id] ?? 0);
+                            const isActive = selectedRole?.id === r.id;
+                            const canMoveUp = perms.manage_roles && !reorderingRoles && idx > 0 && r.slug !== 'owner';
+                            const canMoveDown = perms.manage_roles && !reorderingRoles && idx < rolesList.length - 1 && r.slug !== 'owner';
+
+                            const moveRole = async (delta: -1 | 1) => {
+                              const nextIdx = idx + delta;
+                              if (nextIdx < 0 || nextIdx >= rolesList.length) return;
+                              const nextList = [...rolesList];
+                              const [moved] = nextList.splice(idx, 1);
+                              nextList.splice(nextIdx, 0, moved);
+                              setReorderingRoles(true);
+                              setBannerError(null);
+                              try {
+                                await api.reorderGroupRoles(
+                                  effectiveGroup.id,
+                                  nextList.map((item) => item.id)
+                                );
+                                await notifySaved('Role hierarchy updated.');
+                              } catch (err) {
+                                setBannerError(api.extractApiErrorMessage(err));
+                              } finally {
+                                setReorderingRoles(false);
+                              }
+                            };
+
+                            return (
+                              <div
+                                key={r.id}
+                                className={`px-3 py-2.5 flex items-center justify-between gap-2 transition-colors ${
+                                  isActive ? 'bg-[#1E1E1E]' : 'bg-[#151515] hover:bg-[#1E1E1E]/60'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedRoleId(r.id)}
+                                  className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer"
+                                >
+                                  <span
+                                    className="w-3 h-3 rounded-full shrink-0 border border-white/15"
+                                    style={{ backgroundColor: r.color || '#FFFFFF' }}
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-semibold text-white truncate" style={{ color: r.color || '#FFFFFF' }}>
+                                      {displayName}
+                                    </div>
+                                    <div className="text-[10px] text-[#A0A0A0]">
+                                      {isEveryoneRole(r) ? 'Base role' : r.is_system ? 'System' : r.color}
+                                    </div>
+                                  </div>
+                                </button>
+
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <span className="text-xs font-mono-tabular text-[#A0A0A0] mr-1">
+                                    {count}
+                                  </span>
+                                  {perms.manage_roles && r.slug !== 'owner' && (
+                                    <div className="flex items-center gap-0.5">
+                                      <button
+                                        type="button"
+                                        disabled={!canMoveUp}
+                                        onClick={() => void moveRole(-1)}
+                                        aria-label={`Move ${displayName} up`}
+                                        className="w-7 h-7 rounded-[9px] bg-black border border-[#303030] flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-30 cursor-pointer"
+                                      >
+                                        <ArrowUp className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={!canMoveDown}
+                                        onClick={() => void moveRole(1)}
+                                        aria-label={`Move ${displayName} down`}
+                                        className="w-7 h-7 rounded-[9px] bg-black border border-[#303030] flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-30 cursor-pointer"
+                                      >
+                                        <ArrowDown className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      {/* Edit Role & Full 28-Permission Editor */}
+                      <div className="lg:col-span-7 space-y-3">
+                        {selectedRole ? (
+                          (() => {
+                            const locked =
+                              selectedRole.slug === 'owner' ||
+                              (selectedRole.slug === 'admin' && !isOwner) ||
+                              !perms.manage_roles;
+                            const roleCount =
+                              typeof selectedRole.member_count === 'number'
+                                ? selectedRole.member_count
+                                : (roleMemberCounts[selectedRole.id] ?? 0);
+
+                            return (
+                              <>
+                                <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-4 space-y-3.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <span
+                                        className="w-3.5 h-3.5 rounded-full shrink-0 border border-white/20"
+                                        style={{ backgroundColor: editRoleColor }}
+                                      />
+                                      <div className="min-w-0">
+                                        <div className="font-display text-sm font-bold text-white truncate">
+                                          Edit Role · {formatRoleDisplayName(selectedRole)}
+                                        </div>
+                                        <div className="text-[11px] text-[#A0A0A0] tabular-nums">
+                                          {roleCount} {roleCount === 1 ? 'member' : 'members'}
+                                          {selectedRole.slug === 'owner' ? ' · Full immutable control' : ''}
+                                        </div>
+                                      </div>
+                                    </div>
+                                    {!selectedRole.is_system && perms.manage_roles && (
+                                      <button
+                                        type="button"
+                                        disabled={saving}
+                                        onClick={async () => {
+                                          setSaving(true);
+                                          setBannerError(null);
+                                          try {
+                                            await api.deleteGroupRoleDef(effectiveGroup.id, selectedRole.id);
+                                            setSelectedRoleId(null);
+                                            await notifySaved('Custom role deleted.');
+                                          } catch (err) {
+                                            setBannerError(api.extractApiErrorMessage(err));
+                                          } finally {
+                                            setSaving(false);
+                                          }
+                                        }}
+                                        className="h-9 px-3 rounded-[12px] bg-[#1E1E1E] border border-[#303030] hover:border-white/40 text-white text-xs font-medium cursor-pointer disabled:opacity-45 shrink-0"
+                                      >
+                                        Delete Role
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {!locked && (
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                                      <div>
+                                        <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#A0A0A0] mb-1">
+                                          Role Name
+                                        </label>
+                                        <input
+                                          type="text"
+                                          value={editRoleName}
+                                          disabled={selectedRole.is_system}
+                                          onChange={(e) => {
+                                            setEditRoleName(e.target.value);
+                                            setEditRoleDirty(true);
+                                          }}
+                                          maxLength={32}
+                                          className="w-full h-10 rounded-[12px] bg-black border border-[#303030] px-3 text-sm text-white disabled:opacity-60 focus:outline-none focus:border-white"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#A0A0A0] mb-1">
+                                          HEX Color Code
+                                        </label>
+                                        <div className="flex items-center gap-2">
+                                          <input
+                                            type="text"
+                                            value={editRoleColor}
+                                            onChange={(e) => {
+                                              const raw = e.target.value.startsWith('#')
+                                                ? e.target.value
+                                                : `#${e.target.value}`;
+                                              setEditRoleColor(raw.slice(0, 7).toUpperCase());
+                                              setEditRoleDirty(true);
+                                            }}
+                                            placeholder="#FF2829"
+                                            maxLength={7}
+                                            className="flex-1 min-w-0 h-10 rounded-[12px] bg-black border border-[#303030] px-3 font-mono text-xs text-white focus:outline-none focus:border-white"
+                                          />
+                                          <button
+                                            type="button"
+                                            onClick={() => setEditRoleColorPickerOpen(true)}
+                                            className="h-10 px-3 rounded-[12px] bg-black border border-[#303030] hover:border-white/50 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer shrink-0"
+                                          >
+                                            <span
+                                              className="w-3.5 h-3.5 rounded-full border border-white/25"
+                                              style={{ backgroundColor: isValidHexColor(editRoleColor) ? editRoleColor : '#FFFFFF' }}
+                                            />
+                                            Picker
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {!locked && editRoleDirty && (
+                                    <div className="flex items-center justify-end gap-2 pt-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditRoleName(formatRoleDisplayName(selectedRole));
+                                          setEditRoleColor(normalizeHexColor(selectedRole.color || '#FFFFFF', '#FFFFFF'));
+                                          setEditRolePerms({ ...(selectedRole.permissions ?? {}) });
+                                          setEditRoleDirty(false);
+                                        }}
+                                        className="h-9 px-4 rounded-[12px] bg-[#1E1E1E] border border-[#303030] text-xs font-semibold text-white cursor-pointer"
+                                      >
+                                        Cancel
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={saving}
+                                        onClick={async () => {
+                                          setSaving(true);
+                                          setBannerError(null);
+                                          try {
+                                            await api.updateGroupRoleDef(effectiveGroup.id, selectedRole.id, {
+                                              ...(!selectedRole.is_system ? { name: editRoleName.trim() } : {}),
+                                              color: normalizeHexColor(editRoleColor, '#FFFFFF'),
+                                              permissions: editRolePerms,
+                                            });
+                                            setEditRoleDirty(false);
+                                            await notifySaved(`Saved ${formatRoleDisplayName(selectedRole)}.`);
+                                          } catch (err) {
+                                            setBannerError(api.extractApiErrorMessage(err));
+                                          } finally {
+                                            setSaving(false);
+                                          }
+                                        }}
+                                        className="h-9 px-5 rounded-[12px] bg-white text-black text-xs font-bold cursor-pointer disabled:opacity-45"
+                                      >
+                                        {saving ? 'Saving...' : 'Save'}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+
+                                <PermissionsEditor
+                                  permissions={editRolePerms}
+                                  disabled={locked}
+                                  compact
+                                  onChange={(next) => {
+                                    setEditRolePerms(next);
+                                    setEditRoleDirty(true);
+                                  }}
+                                />
+                              </>
+                            );
+                          })()
+                        ) : (
+                          <div className="rounded-[20px] bg-[#151515] border border-[#303030] px-4 py-8 text-xs text-[#A0A0A0] text-center">
+                            Select a role on the left or create a new role to edit its permissions.
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* 3b. PERMISSIONS OVERVIEW */}
+                {section === 'permissions' && (
+                  <div className="space-y-4">
+                    <div className="px-1">
+                      <h3 className="font-display text-base font-bold text-white">
+                        Permission Hierarchy
+                      </h3>
+                      <p className="text-xs text-[#A0A0A0] mt-0.5 leading-relaxed">
+                        Permissions are enforced by the backend server on every action, message, and channel.
+                      </p>
+                    </div>
+
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                      <div className="px-4 py-3.5">
+                        <div className="text-sm font-semibold text-white">1. @everyone Base Role</div>
+                        <div className="text-xs text-[#A0A0A0] mt-0.5">
+                          Applies to all members by default. Configure baseline messaging, media, and voice permissions.
+                        </div>
+                      </div>
+                      <div className="px-4 py-3.5">
+                        <div className="text-sm font-semibold text-white">2. Combined Multiple Roles</div>
+                        <div className="text-xs text-[#A0A0A0] mt-0.5">
+                          When a member holds multiple roles, allowed permissions combine together automatically.
+                        </div>
+                      </div>
+                      <div className="px-4 py-3.5">
+                        <div className="text-sm font-semibold text-white">3. Channel-Specific Overrides</div>
+                        <div className="text-xs text-[#A0A0A0] mt-0.5">
+                          Override Allow/Deny per channel or category for any role or individual member.
+                        </div>
+                      </div>
+                      <div className="px-4 py-3.5">
+                        <div className="text-sm font-semibold text-white">4. Administrator & Owner</div>
+                        <div className="text-xs text-[#A0A0A0] mt-0.5">
+                          Administrator bypasses channel restrictions. Owner retains full immutable control of the group.
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const base = rolesList.find((r) => isEveryoneRole(r));
+                          if (base) setSelectedRoleId(base.id);
+                          setSection('roles');
+                        }}
+                        className="min-h-[46px] px-4 rounded-[16px] bg-white text-black text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <Crown className="w-4 h-4" />
+                        Edit @everyone Permissions
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSection('channels')}
+                        className="min-h-[46px] px-4 rounded-[16px] bg-[#151515] border border-[#303030] hover:border-white/40 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <Hash className="w-4 h-4" />
+                        Manage Channel Overrides
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* 3c. BOOST SECTION */}
+                {section === 'boost' && (() => {
+                  const boostCount = effectiveGroup?.boost_count ?? 0;
+                  const boostLevel = effectiveGroup?.boost_level ?? (boostCount >= 14 ? 3 : boostCount >= 7 ? 2 : boostCount >= 2 ? 1 : 0);
+                  const nextTarget = boostLevel === 0 ? 2 : boostLevel === 1 ? 7 : 14;
+                  const progressPct = Math.min(100, Math.round((boostCount / nextTarget) * 100));
+                  return (
+                    <div className="space-y-4">
+                      <div className="px-1">
+                        <h3 className="font-display text-base font-bold text-white">
+                          Group Boost
+                        </h3>
+                        <p className="text-xs text-[#A0A0A0] mt-0.5">
+                          Real community boost level and progress toward the next tier.
+                        </p>
+                      </div>
+
+                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-5 space-y-4">
+                        <div className="flex items-center justify-between gap-3">
+                          <div>
+                            <div className="text-xs text-[#A0A0A0]">Current Level</div>
+                            <div className="font-display text-2xl font-bold text-white tabular-nums mt-0.5">
+                              Level {boostLevel}
+                            </div>
+                          </div>
+                          <div className="text-right">
+                            <div className="text-xs text-[#A0A0A0]">Total Boosts</div>
+                            <div className="font-display text-2xl font-bold text-white tabular-nums mt-0.5">
+                              {boostCount} / {nextTarget}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <div className="w-full h-2.5 rounded-full bg-black border border-[#303030] overflow-hidden">
+                            <div
+                              className="h-full bg-white rounded-full transition-all duration-300"
+                              style={{ width: `${progressPct}%` }}
+                            />
+                          </div>
+                          <div className="flex justify-between text-[11px] text-[#A0A0A0] tabular-nums">
+                            <span>{progressPct}% to next level</span>
+                            <span>{Math.max(0, nextTarget - boostCount)} boosts needed</span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={boostingServer}
+                          onClick={async () => {
+                            setBoostingServer(true);
+                            setBannerError(null);
+                            try {
+                              await api.boostCommunity(effectiveGroup.id);
+                              await notifySaved('Group boosted!');
+                            } catch (err) {
+                              setBannerError(api.extractApiErrorMessage(err));
+                            } finally {
+                              setBoostingServer(false);
+                            }
+                          }}
+                          className="w-full h-11 rounded-[16px] bg-white text-black text-sm font-bold flex items-center justify-center gap-2 hover:bg-neutral-200 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Zap className="w-4 h-4" />
+                          {boostingServer ? 'Boosting...' : 'Boost Group'}
+                        </button>
+                      </div>
+
+                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                        {[
+                          { lvl: 1, req: 2, perks: 'Expanded emoji slots & custom invite background' },
+                          { lvl: 2, req: 7, perks: 'HD voice quality & banner personalization' },
+                          { lvl: 3, req: 14, perks: 'Max upload limits & VIP community badge' },
+                        ].map((tier) => (
+                          <div key={tier.lvl} className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <div>
+                              <div className="text-sm font-semibold text-white">Level {tier.lvl}</div>
+                              <div className="text-xs text-[#A0A0A0] mt-0.5">{tier.perks}</div>
+                            </div>
+                            <span className="text-xs font-mono-tabular text-[#A0A0A0] shrink-0">
+                              {boostCount >= tier.req ? 'Unlocked' : `${tier.req} boosts`}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* 4. MEMBERS */}
+                {section === 'members' && (
+                  <div className="space-y-4">
                     <div className="space-y-2">
+                      <div className="px-1">
+                        <h3 className="text-xs font-semibold text-white">
+                          Members ({members.length})
+                        </h3>
+                        <p className="text-[11px] text-[#A0A0A0] mt-0.5">
+                          Search members, assign roles, mute, kick, or invite friends directly.
+                        </p>
+                      </div>
+                      <div className="relative rounded-[18px] bg-[#151515] border border-[#303030] overflow-hidden">
+                        <Search className="w-4 h-4 text-[#A0A0A0] absolute left-4 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={memberSearch}
+                          onChange={(e) => setMemberSearch(e.target.value)}
+                          placeholder="Search members..."
+                          className="w-full min-h-[46px] pl-10 pr-4 bg-transparent text-sm text-white placeholder:text-[#A0A0A0]/60 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    {invitableFriends.length > 0 && perms.invite_members && (
+                      <div className="space-y-2">
+                        <div className="px-1">
+                          <h4 className="text-xs font-semibold text-white">Invite a Friend</h4>
+                        </div>
+                        <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="flex items-center gap-2 text-sm font-medium text-white shrink-0">
+                              <UserPlus className="w-4 h-4 text-white" />
+                              Friend
+                            </span>
+                            <select
+                              value={inviteFriendId}
+                              onChange={(e) => setInviteFriendId(e.target.value)}
+                              className="flex-1 min-w-0 bg-transparent text-sm text-white text-right focus:outline-none cursor-pointer"
+                            >
+                              <option value="" className="bg-[#151515]">Select friend...</option>
+                              {invitableFriends.map((f) => (
+                                <option key={f.peer!.id} value={f.peer!.id} className="bg-[#151515]">
+                                  {f.peer!.display_name}
+                                  {f.peer!.username ? ` (@${f.peer!.username})` : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="p-3.5">
+                            <button
+                              type="button"
+                              disabled={!inviteFriendId || saving}
+                              onClick={async () => {
+                                if (!inviteFriendId) return;
+                                setSaving(true);
+                                setBannerError(null);
+                                try {
+                                  await onInviteFriend(effectiveGroup.id, inviteFriendId);
+                                  setInviteFriendId('');
+                                  await notifySaved('Friend added to group.');
+                                } catch (err) {
+                                  setBannerError(api.extractApiErrorMessage(err));
+                                } finally {
+                                  setSaving(false);
+                                }
+                              }}
+                              className="w-full min-h-[44px] px-4 rounded-[16px] bg-white hover:bg-neutral-200 text-black text-sm font-bold disabled:opacity-45 cursor-pointer"
+                            >
+                              Invite Friend
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
                       {filteredMembers.map((member) => {
                         const isSelf = member.user_id === currentUserId;
                         const isMemberOwner =
@@ -1805,7 +2297,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         return (
                           <div
                             key={member.user_id}
-                            className="p-3 rounded-xl bg-[#111111] border border-[#292929] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                            className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
                           >
                             <div className="flex items-center gap-2.5 min-w-0">
                               <Avatar
@@ -1820,7 +2312,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                 <p className="text-sm font-semibold text-white truncate">
                                   {member.profile?.display_name || 'Player'}
                                 </p>
-                                <div className="text-[11px] text-[#B3B3B3] flex flex-wrap items-center gap-1.5 capitalize">
+                                <div className="text-[11px] text-[#A0A0A0] flex flex-wrap items-center gap-1.5 capitalize">
                                   {displayRole === 'owner' && (
                                     <Crown className="w-3 h-3 text-white" />
                                   )}
@@ -1882,7 +2374,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                           setSaving(false);
                                         }
                                       }}
-                                      className="h-8 px-2 rounded-lg bg-black border border-[#292929] text-xs text-white"
+                                      className="h-8 px-2 rounded-lg bg-black border border-[#303030] text-xs text-white"
                                     >
                                       <option value="member">Member</option>
                                       <option value="staff">Staff</option>
@@ -1910,7 +2402,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                             setSaving(false);
                                           }
                                         }}
-                                        className="h-8 px-2 rounded-lg bg-black border border-[#292929] text-xs text-white"
+                                        className="h-8 px-2 rounded-lg bg-black border border-[#303030] text-xs text-white"
                                       >
                                         <option value="">No Custom Role</option>
                                         {customRoles.map((cr) => (
@@ -1945,7 +2437,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                         setSaving(false);
                                       }
                                     }}
-                                    className="h-8 px-2.5 rounded-lg bg-black border border-[#292929] text-[11px] text-[#B3B3B3] hover:text-white cursor-pointer"
+                                    className="h-8 px-2.5 rounded-lg bg-black border border-[#303030] text-[11px] text-[#A0A0A0] hover:text-white cursor-pointer"
                                   >
                                     {isMutedNow ? 'Unmute' : 'Mute 1h'}
                                   </button>
@@ -2016,170 +2508,194 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                 {section === 'invites' && (
                   <div className="space-y-5">
                     {effectiveGroup.invite_code && (
-                      <div className="p-3.5 rounded-xl bg-[#111111] border border-[#292929] flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                          <p className="text-[11px] text-[#777777]">Primary Group Invite Code</p>
-                          <p className="font-mono-tabular text-sm font-bold text-white">
-                            {effectiveGroup.invite_code}
+                      <div className="space-y-2">
+                        <div className="px-1">
+                          <h3 className="text-xs font-semibold text-white">Primary Invite Link</h3>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">
+                            Share this code or link so others can join this server.
                           </p>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => copyText(effectiveGroup.invite_code!, 'code')}
-                            className="min-h-[36px] px-3 rounded-xl bg-black border border-[#292929] text-xs text-white flex items-center gap-1.5 cursor-pointer"
-                          >
-                            {copiedCode === 'code' ? (
-                              <Check className="w-3.5 h-3.5" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
-                            )}
-                            {copiedCode === 'code' ? 'Copied' : 'Copy Code'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              copyText(
-                                `${typeof window !== 'undefined' ? window.location.origin : ''}/?invite=${effectiveGroup.invite_code}`,
-                                'link'
-                              )
-                            }
-                            className="min-h-[36px] px-3 rounded-xl bg-white hover:bg-neutral-200 text-black text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Link2 className="w-3.5 h-3.5" />
-                            {copiedCode === 'link' ? 'Link Copied' : 'Copy Link'}
-                          </button>
+                        <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white">Invite Code</span>
+                            <span className="font-mono-tabular text-sm font-bold text-white">
+                              {effectiveGroup.invite_code}
+                            </span>
+                          </div>
+                          <div className="p-3.5 flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => copyText(effectiveGroup.invite_code!, 'code')}
+                              className="flex-1 min-h-[42px] px-4 rounded-[14px] bg-[#1E1E1E] border border-[#303030] text-xs font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              {copiedCode === 'code' ? (
+                                <Check className="w-3.5 h-3.5" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              {copiedCode === 'code' ? 'Copied' : 'Copy Code'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                copyText(
+                                  `${typeof window !== 'undefined' ? window.location.origin : ''}/?invite=${effectiveGroup.invite_code}`,
+                                  'link'
+                                )
+                              }
+                              className="flex-1 min-h-[42px] px-4 rounded-[14px] bg-white hover:bg-neutral-200 text-black text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <Link2 className="w-3.5 h-3.5" />
+                              {copiedCode === 'link' ? 'Link Copied' : 'Copy Link'}
+                            </button>
+                          </div>
                         </div>
                       </div>
                     )}
 
                     {perms.invite_members && (
-                      <form
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          setSaving(true);
-                          try {
-                            await api.createGroupInvite(effectiveGroup.id, {
-                              expiresInHours: inviteHours === 'never' ? null : Number(inviteHours),
-                              maxUses: inviteMaxUses === 'unlimited' ? null : Number(inviteMaxUses),
-                            });
-                            await notifySaved('New expiring invite link created.');
-                          } catch (err) {
-                            setBannerError(api.extractApiErrorMessage(err));
-                          } finally {
-                            setSaving(false);
-                          }
-                        }}
-                        className="p-3.5 rounded-xl bg-[#111111] border border-[#292929] space-y-3"
-                      >
-                        <p className="text-xs font-semibold text-white">
-                          Create Custom Invite Link
-                        </p>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                          <select
-                            value={inviteHours}
-                            onChange={(e) => setInviteHours(e.target.value)}
-                            className="min-h-[38px] px-3 rounded-lg bg-black border border-[#292929] text-xs text-white"
-                          >
-                            <option value="1">Expires in 1 hour</option>
-                            <option value="24">Expires in 24 hours</option>
-                            <option value="168">Expires in 7 days</option>
-                            <option value="never">Never expires</option>
-                          </select>
-                          <select
-                            value={inviteMaxUses}
-                            onChange={(e) => setInviteMaxUses(e.target.value)}
-                            className="min-h-[38px] px-3 rounded-lg bg-black border border-[#292929] text-xs text-white"
-                          >
-                            <option value="1">1 use</option>
-                            <option value="5">5 uses</option>
-                            <option value="25">25 uses</option>
-                            <option value="100">100 uses</option>
-                            <option value="unlimited">Unlimited uses</option>
-                          </select>
-                          <button
-                            type="submit"
-                            disabled={saving}
-                            className="min-h-[38px] px-4 rounded-lg bg-white hover:bg-neutral-200 text-black text-xs font-semibold cursor-pointer"
-                          >
-                            Generate Link
-                          </button>
+                      <div className="space-y-2">
+                        <div className="px-1">
+                          <h4 className="text-xs font-semibold text-white">Create Custom Invite Link</h4>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">
+                            Configure expiration time and maximum uses before generating.
+                          </p>
                         </div>
-                      </form>
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            setSaving(true);
+                            try {
+                              await api.createGroupInvite(effectiveGroup.id, {
+                                expiresInHours: inviteHours === 'never' ? null : Number(inviteHours),
+                                maxUses: inviteMaxUses === 'unlimited' ? null : Number(inviteMaxUses),
+                              });
+                              await notifySaved('New expiring invite link created.');
+                            } catch (err) {
+                              setBannerError(api.extractApiErrorMessage(err));
+                            } finally {
+                              setSaving(false);
+                            }
+                          }}
+                          className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden"
+                        >
+                          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">Expire After</span>
+                            <select
+                              value={inviteHours}
+                              onChange={(e) => setInviteHours(e.target.value)}
+                              className="bg-transparent text-sm text-[#A0A0A0] text-right focus:outline-none cursor-pointer"
+                            >
+                              <option value="1" className="bg-[#151515] text-white">1 hour</option>
+                              <option value="24" className="bg-[#151515] text-white">24 hours</option>
+                              <option value="168" className="bg-[#151515] text-white">7 days</option>
+                              <option value="never" className="bg-[#151515] text-white">Never</option>
+                            </select>
+                          </div>
+                          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">Max Uses</span>
+                            <select
+                              value={inviteMaxUses}
+                              onChange={(e) => setInviteMaxUses(e.target.value)}
+                              className="bg-transparent text-sm text-[#A0A0A0] text-right focus:outline-none cursor-pointer"
+                            >
+                              <option value="1" className="bg-[#151515] text-white">1 use</option>
+                              <option value="5" className="bg-[#151515] text-white">5 uses</option>
+                              <option value="25" className="bg-[#151515] text-white">25 uses</option>
+                              <option value="100" className="bg-[#151515] text-white">100 uses</option>
+                              <option value="unlimited" className="bg-[#151515] text-white">Unlimited</option>
+                            </select>
+                          </div>
+                          <div className="p-3.5">
+                            <button
+                              type="submit"
+                              disabled={saving}
+                              className="w-full min-h-[44px] px-4 rounded-[16px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer disabled:opacity-45"
+                            >
+                              Generate Link
+                            </button>
+                          </div>
+                        </form>
+                      </div>
                     )}
 
                     {invitesList.length > 0 && (
                       <div className="space-y-2">
-                        <p className="text-xs font-semibold text-[#B3B3B3]">
+                        <p className="px-1 text-xs font-semibold text-white">
                           Generated Invites ({invitesList.length})
                         </p>
-                        {invitesList.map((inv) => (
-                          <div
-                            key={inv.id}
-                            className="p-3 rounded-xl bg-[#111111] border border-[#292929] flex flex-wrap items-center justify-between gap-2"
-                          >
-                            <div>
-                              <p className="font-mono-tabular text-xs font-bold text-white">
-                                {inv.token} {inv.is_revoked ? '· Revoked' : ''}
-                              </p>
-                              <p className="text-[11px] font-mono-tabular text-[#777777]">
-                                Uses: {inv.uses_count}
-                                {inv.max_uses ? ` / ${inv.max_uses}` : ' / ∞'} ·{' '}
-                                {inv.expires_at
-                                  ? `Expires ${new Date(inv.expires_at).toLocaleString()}`
-                                  : 'No expiration'}
-                              </p>
+                        <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                          {invitesList.map((inv) => (
+                            <div
+                              key={inv.id}
+                              className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-2"
+                            >
+                              <div>
+                                <p className="font-mono-tabular text-sm font-bold text-white">
+                                  {inv.token} {inv.is_revoked ? '· Revoked' : ''}
+                                </p>
+                                <p className="text-[11px] font-mono-tabular text-[#A0A0A0] mt-0.5">
+                                  Uses: {inv.uses_count}
+                                  {inv.max_uses ? ` / ${inv.max_uses}` : ' / ∞'} ·{' '}
+                                  {inv.expires_at
+                                    ? `Expires ${new Date(inv.expires_at).toLocaleString()}`
+                                    : 'No expiration'}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                {!inv.is_revoked && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => copyText(inv.token, inv.id)}
+                                      className="px-3 py-1.5 rounded-[12px] bg-[#1E1E1E] border border-[#303030] text-xs text-white cursor-pointer"
+                                    >
+                                      {copiedCode === inv.id ? 'Copied' : 'Copy'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={saving}
+                                      onClick={async () => {
+                                        setSaving(true);
+                                        setBannerError(null);
+                                        try {
+                                          await api.revokeGroupInvite(effectiveGroup.id, inv.id);
+                                          await notifySaved('Invite revoked.');
+                                        } catch (err) {
+                                          setBannerError(api.extractApiErrorMessage(err));
+                                        } finally {
+                                          setSaving(false);
+                                        }
+                                      }}
+                                      className="px-3 py-1.5 rounded-[12px] bg-white/10 text-white text-xs cursor-pointer disabled:opacity-45"
+                                    >
+                                      Revoke
+                                    </button>
+                                  </>
+                                )}
+                              </div>
                             </div>
-                            <div className="flex items-center gap-1.5">
-                              {!inv.is_revoked && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => copyText(inv.token, inv.id)}
-                                    className="px-2.5 py-1.5 rounded-lg bg-black border border-[#292929] text-xs text-white cursor-pointer"
-                                  >
-                                    {copiedCode === inv.id ? 'Copied' : 'Copy'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={saving}
-                                    onClick={async () => {
-                                      setSaving(true);
-                                      setBannerError(null);
-                                      try {
-                                        await api.revokeGroupInvite(effectiveGroup.id, inv.id);
-                                        await notifySaved('Invite revoked.');
-                                      } catch (err) {
-                                        setBannerError(api.extractApiErrorMessage(err));
-                                      } finally {
-                                        setSaving(false);
-                                      }
-                                    }}
-                                    className="px-2.5 py-1.5 rounded-lg bg-white/10 text-white text-xs cursor-pointer disabled:opacity-45"
-                                  >
-                                    Revoke
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        ))}
+                          ))}
+                        </div>
                       </div>
                     )}
 
                     {perms.manage_members && (
-                      <div className="space-y-2 pt-3 border-t border-[#292929]">
-                        <p className="text-xs font-semibold text-white">
+                      <div className="space-y-2">
+                        <p className="px-1 text-xs font-semibold text-white">
                           Pending Join Requests ({pendingJoinRequests.length})
                         </p>
-                        {pendingJoinRequests.length === 0 ? (
-                          <p className="text-xs text-[#777777]">No pending join requests.</p>
-                        ) : (
-                          pendingJoinRequests.map((jr) => (
-                            <div
-                              key={jr.id}
-                              className="p-3 rounded-xl bg-[#111111] border border-[#292929] flex flex-wrap items-center justify-between gap-2"
-                            >
+                        <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                          {pendingJoinRequests.length === 0 ? (
+                            <p className="px-4 py-5 text-xs text-[#A0A0A0] text-center">
+                              No pending join requests.
+                            </p>
+                          ) : (
+                            pendingJoinRequests.map((jr) => (
+                              <div
+                                key={jr.id}
+                                className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-2"
+                              >
                               <div className="flex items-center gap-2.5 min-w-0">
                                 <Avatar
                                   src={jr.profile?.avatar_url}
@@ -2191,7 +2707,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                   <p className="text-xs font-semibold text-white truncate">
                                     {jr.profile?.display_name || 'Player'}
                                   </p>
-                                  <p className="text-[11px] text-[#B3B3B3] truncate">
+                                  <p className="text-[11px] text-[#A0A0A0] truncate">
                                     {jr.message}
                                   </p>
                                 </div>
@@ -2239,7 +2755,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                       setSaving(false);
                                     }
                                   }}
-                                  className="px-3 py-1.5 rounded-lg bg-black border border-[#292929] text-xs text-[#B3B3B3] cursor-pointer disabled:opacity-45"
+                                  className="px-3 py-1.5 rounded-lg bg-black border border-[#303030] text-xs text-[#A0A0A0] cursor-pointer disabled:opacity-45"
                                 >
                                   Reject
                                 </button>
@@ -2247,6 +2763,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             </div>
                           ))
                         )}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -2260,7 +2777,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         <h3 className="font-display text-base font-bold text-white">
                           Channels & Categories ({channelsList.length})
                         </h3>
-                        <p className="text-xs text-[#B3B3B3]">
+                        <p className="text-xs text-[#A0A0A0]">
                           Create, rename, delete, drag to reorder, move channels across categories, and control role access.
                         </p>
                       </div>
@@ -2275,7 +2792,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             Create
                           </button>
                           {createMenuOpen && (
-                            <div className="absolute right-0 mt-2 w-56 rounded-[18px] bg-[#141419] border border-white/15 p-1.5 z-30 shadow-xl space-y-0.5">
+                            <div className="absolute right-0 mt-2 w-56 rounded-[18px] bg-[#151515] border border-[#303030] p-1.5 z-30 shadow-xl space-y-0.5">
                               {[
                                 { label: 'Create Text Channel', type: 'text' as const },
                                 { label: 'Create Voice Channel', type: 'voice' as const },
@@ -2308,40 +2825,53 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                     </div>
 
                     {(perms.manage_categories || perms.manage_channels) && (
-                      <form
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          if (!newCatName.trim()) return;
-                          setSaving(true);
-                          setBannerError(null);
-                          try {
-                            await api.createGroupCategory(effectiveGroup.id, newCatName.trim());
-                            setNewCatName('');
-                            await notifySaved('Category created.');
-                          } catch (err) {
-                            setBannerError(api.extractApiErrorMessage(err));
-                          } finally {
-                            setSaving(false);
-                          }
-                        }}
-                        className="p-3.5 rounded-xl bg-[#111111] border border-white/12 flex flex-wrap gap-2"
-                      >
-                        <input
-                          type="text"
-                          value={newCatName}
-                          onChange={(e) => setNewCatName(e.target.value)}
-                          placeholder="New category (e.g. TOURNAMENTS)"
-                          className="flex-1 min-w-[180px] min-h-[38px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white focus:outline-none focus:border-white"
-                        />
-                        <button
-                          type="submit"
-                          disabled={saving || !newCatName.trim()}
-                          className="min-h-[38px] px-4 rounded-lg bg-white text-black text-xs font-semibold cursor-pointer disabled:opacity-45"
-                        >
-                          + Create Category
-                        </button>
-                      </form>
-                    )}
+                      <div className="space-y-2">
+                        <div className="px-1">
+                          <h4 className="text-xs font-semibold text-white">Create Category</h4>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">
+                            Group channels into collapsible sections like Information, Text, and Voice.
+                          </p>
+                        </div>
+                          <form
+                            onSubmit={async (e) => {
+                              e.preventDefault();
+                              if (!newCatName.trim()) return;
+                              setSaving(true);
+                              setBannerError(null);
+                              try {
+                                await api.createGroupCategory(effectiveGroup.id, newCatName.trim());
+                                setNewCatName('');
+                                await notifySaved('Category created.');
+                              } catch (err) {
+                                setBannerError(api.extractApiErrorMessage(err));
+                              } finally {
+                                setSaving(false);
+                              }
+                            }}
+                            className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden"
+                          >
+                            <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                              <span className="text-sm font-medium text-white shrink-0">Name</span>
+                              <input
+                                type="text"
+                                value={newCatName}
+                                onChange={(e) => setNewCatName(e.target.value)}
+                                placeholder="e.g. TOURNAMENTS"
+                                className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
+                              />
+                            </div>
+                            <div className="p-3.5">
+                              <button
+                                type="submit"
+                                disabled={saving || !newCatName.trim()}
+                                className="w-full min-h-[44px] px-4 rounded-[16px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer disabled:opacity-45"
+                              >
+                                + Create Category
+                              </button>
+                            </div>
+                          </form>
+                        </div>
+                      )}
 
                     {categoriesList.length > 0 && (
                       <div className="space-y-2">
@@ -2413,10 +2943,10 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                 setDraggingCatId(null);
                                 setDragOverCatId(null);
                               }}
-                              className={`px-3 py-2.5 rounded-xl bg-[#111111] border flex flex-wrap items-center justify-between gap-2 transition ${
+                              className={`px-3 py-2.5 rounded-xl bg-[#151515] border flex flex-wrap items-center justify-between gap-2 transition ${
                                 dragOverCatId === cat.id
-                                  ? 'border-white bg-white/10'
-                                  : 'border-white/12'
+                                  ? 'border-white/40 bg-white/10'
+                                  : 'border-white/[0.08]'
                               }`}
                             >
                               {isEditingCat ? (
@@ -2457,7 +2987,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => setEditingCatId(null)}
-                                    className="h-8 px-2.5 rounded-lg border border-white/15 text-xs text-neutral-300 cursor-pointer"
+                                    className="h-8 px-2.5 rounded-lg border border-[#303030] text-xs text-neutral-300 cursor-pointer"
                                   >
                                     Cancel
                                   </button>
@@ -2471,7 +3001,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                     {cat.name}
                                   </span>
                                   {cat.is_private && (
-                                    <Lock className="w-3 h-3 text-neutral-400 shrink-0" />
+                                    <Lock className="w-3 h-3 text-[#A0A0A0] shrink-0" />
                                   )}
                                   <span className="text-[10px] text-neutral-500 tabular-nums">
                                     ({channelsList.filter((ch) => ch.category_id === cat.id).length})
@@ -2484,7 +3014,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                     <button
                                       type="button"
                                       onClick={() => onOpenPermissions('category', cat.id)}
-                                      className="p-1.5 rounded-lg bg-black border border-white/15 text-neutral-300 hover:text-white cursor-pointer"
+                                      className="p-1.5 rounded-lg bg-black border border-[#303030] text-neutral-300 hover:text-white cursor-pointer"
                                       aria-label={`Manage permissions for ${cat.name}`}
                                       title="Manage permissions"
                                     >
@@ -2511,7 +3041,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                         setSaving(false);
                                       }
                                     }}
-                                    className="p-1.5 rounded-lg bg-black border border-white/15 text-neutral-300 hover:text-white cursor-pointer disabled:opacity-45"
+                                    className="p-1.5 rounded-lg bg-black border border-[#303030] text-neutral-300 hover:text-white cursor-pointer disabled:opacity-45"
                                     aria-label={`Sync permissions for ${cat.name}`}
                                     title="Sync permissions to child channels"
                                   >
@@ -2523,7 +3053,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                       setEditingCatId(cat.id);
                                       setEditingCatName(cat.name);
                                     }}
-                                    className="p-1.5 rounded-lg bg-black border border-white/15 text-neutral-300 hover:text-white cursor-pointer"
+                                    className="p-1.5 rounded-lg bg-black border border-[#303030] text-neutral-300 hover:text-white cursor-pointer"
                                     aria-label={`Rename ${cat.name}`}
                                   >
                                     <Edit3 className="w-3.5 h-3.5" />
@@ -2544,7 +3074,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                         setSaving(false);
                                       }
                                     }}
-                                    className="p-1.5 rounded-lg bg-black border border-white/15 text-neutral-300 hover:text-white disabled:opacity-35 cursor-pointer"
+                                    className="p-1.5 rounded-lg bg-black border border-[#303030] text-neutral-300 hover:text-white disabled:opacity-35 cursor-pointer"
                                     aria-label={`Move ${cat.name} up`}
                                   >
                                     <ArrowUp className="w-3.5 h-3.5" />
@@ -2565,7 +3095,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                         setSaving(false);
                                       }
                                     }}
-                                    className="p-1.5 rounded-lg bg-black border border-white/15 text-neutral-300 hover:text-white disabled:opacity-35 cursor-pointer"
+                                    className="p-1.5 rounded-lg bg-black border border-[#303030] text-neutral-300 hover:text-white disabled:opacity-35 cursor-pointer"
                                     aria-label={`Move ${cat.name} down`}
                                   >
                                     <ArrowDown className="w-3.5 h-3.5" />
@@ -2631,128 +3161,172 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             setSaving(false);
                           }
                         }}
-                        className="p-3.5 rounded-xl bg-[#111111] border border-white/12 space-y-3"
+                        className="space-y-2"
                       >
-                        <p className="text-xs font-semibold text-white">Create New Channel</p>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          <input
-                            type="text"
-                            value={newChName}
-                            onChange={(e) => setNewChName(e.target.value)}
-                            placeholder="Channel name (e.g. memes)"
-                            className="min-h-[38px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white focus:outline-none focus:border-white"
-                          />
-                          <select
-                            value={newChType}
-                            onChange={(e) => setNewChType(e.target.value as GroupChannelType)}
-                            className="min-h-[38px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white"
-                          >
-                            <option value="text">Text Channel</option>
-                            <option value="announcement">Announcement Channel</option>
-                            <option value="media">Media & Clips</option>
-                            <option value="memes">Memes</option>
-                            <option value="staff">Private Staff Room</option>
-                            <option value="voice">Voice Room</option>
-                          </select>
+                        <div className="px-1">
+                          <h4 className="text-xs font-semibold text-white">Create New Channel</h4>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">
+                            Add a text, voice, or announcement channel and assign its category and access rules.
+                          </p>
                         </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          <select
-                            value={newChCategoryId}
-                            onChange={(e) => setNewChCategoryId(e.target.value)}
-                            className="min-h-[38px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white"
-                          >
-                            <option value="">No category</option>
-                            {categoriesList.map((cat) => (
-                              <option key={cat.id} value={cat.id}>
-                                {cat.name}
-                              </option>
-                            ))}
-                          </select>
-                          <select
-                            value={newChSlowmode}
-                            onChange={(e) => setNewChSlowmode(Number(e.target.value))}
-                            className="min-h-[38px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white"
-                          >
-                            <option value={0}>Slowmode: Off</option>
-                            <option value={5}>Slowmode: 5s</option>
-                            <option value={15}>Slowmode: 15s</option>
-                            <option value={30}>Slowmode: 30s</option>
-                            <option value={60}>Slowmode: 60s</option>
-                          </select>
-                        </div>
-                        <input
-                          type="text"
-                          value={newChDesc}
-                          onChange={(e) => setNewChDesc(e.target.value)}
-                          placeholder="Short topic or rules description..."
-                          className="w-full min-h-[38px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white"
-                        />
-                        <div className="flex flex-wrap items-center gap-4 text-xs text-[#B3B3B3]">
-                          <label className="flex items-center gap-1.5 cursor-pointer">
+                        <div className="rounded-[20px] bg-[#151515] border border-white/[0.09] p-1.5 space-y-1 overflow-hidden">
+                          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">Channel Name</span>
                             <input
-                              type="checkbox"
-                              checked={newChPrivate}
-                              onChange={(e) => setNewChPrivate(e.target.checked)}
-                              className="accent-white"
+                              type="text"
+                              value={newChName}
+                              onChange={(e) => setNewChName(e.target.value)}
+                              placeholder="e.g. memes"
+                              className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
                             />
-                            Private Channel
-                          </label>
-                          <label className="flex items-center gap-1.5 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={newChReadonly}
-                              onChange={(e) => setNewChReadonly(e.target.checked)}
-                              className="accent-white"
-                            />
-                            Read-Only for regular members
-                          </label>
-                        </div>
-                        {newChPrivate && (
-                          <div className="space-y-1.5 pt-1 border-t border-white/10">
-                            <p className="text-[11px] font-semibold text-neutral-300">
-                              Allowed Roles
-                            </p>
-                            <div className="flex flex-wrap gap-2">
-                              {(['owner', 'admin', 'moderator', 'staff', 'member'] as const).map(
-                                (r) => {
-                                  const checked = newChAllowedRoles.includes(r);
-                                  return (
-                                    <label
-                                      key={r}
-                                      className={`px-2.5 py-1 rounded-lg border text-[11px] capitalize cursor-pointer flex items-center gap-1.5 ${
-                                        checked
-                                          ? 'bg-white text-black border-white font-semibold'
-                                          : 'bg-black text-neutral-300 border-white/15'
-                                      }`}
-                                    >
-                                      <input
-                                        type="checkbox"
-                                        checked={checked}
-                                        disabled={r === 'owner'}
-                                        onChange={(e) => {
-                                          setNewChAllowedRoles((prev) =>
-                                            e.target.checked
-                                              ? Array.from(new Set([...prev, r]))
-                                              : prev.filter((item) => item !== r)
-                                          );
-                                        }}
-                                        className="sr-only"
-                                      />
-                                      {r}
-                                    </label>
-                                  );
-                                }
-                              )}
-                            </div>
                           </div>
-                        )}
-                        <button
-                          type="submit"
-                          disabled={saving || !newChName.trim()}
-                          className="min-h-[38px] px-4 rounded-lg bg-white text-black text-xs font-semibold cursor-pointer disabled:opacity-45"
-                        >
-                          + Create Channel
-                        </button>
+                          <label className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">Channel Type</span>
+                            <span className="flex items-center gap-1">
+                              <select
+                                value={newChType}
+                                onChange={(e) => setNewChType(e.target.value as GroupChannelType)}
+                                className="appearance-none bg-transparent text-xs font-medium text-[#A0A0A0] text-right focus:outline-none cursor-pointer"
+                              >
+                                <option value="text" className="bg-[#151515] text-white">Text Channel</option>
+                                <option value="announcement" className="bg-[#151515] text-white">Announcement Channel</option>
+                                <option value="media" className="bg-[#151515] text-white">Media & Clips</option>
+                                <option value="memes" className="bg-[#151515] text-white">Memes</option>
+                                <option value="staff" className="bg-[#151515] text-white">Private Staff Room</option>
+                                <option value="voice" className="bg-[#151515] text-white">Voice Room</option>
+                              </select>
+                              <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0 pointer-events-none" />
+                            </span>
+                          </label>
+                          <label className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">Category</span>
+                            <span className="flex items-center gap-1 min-w-0">
+                              <select
+                                value={newChCategoryId}
+                                onChange={(e) => setNewChCategoryId(e.target.value)}
+                                className="appearance-none bg-transparent text-xs font-medium text-[#A0A0A0] text-right focus:outline-none cursor-pointer max-w-[160px] truncate"
+                              >
+                                <option value="" className="bg-[#151515] text-white">No category</option>
+                                {categoriesList.map((cat) => (
+                                  <option key={cat.id} value={cat.id} className="bg-[#151515] text-white">
+                                    {cat.name}
+                                  </option>
+                                ))}
+                              </select>
+                              <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0 pointer-events-none" />
+                            </span>
+                          </label>
+                          <label className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">Slowmode</span>
+                            <span className="flex items-center gap-1">
+                              <select
+                                value={newChSlowmode}
+                                onChange={(e) => setNewChSlowmode(Number(e.target.value))}
+                                className="appearance-none bg-transparent text-xs font-medium text-[#A0A0A0] text-right focus:outline-none cursor-pointer"
+                              >
+                                <option value={0} className="bg-[#151515] text-white">Off</option>
+                                <option value={5} className="bg-[#151515] text-white">5s</option>
+                                <option value={15} className="bg-[#151515] text-white">15s</option>
+                                <option value={30} className="bg-[#151515] text-white">30s</option>
+                                <option value={60} className="bg-[#151515] text-white">60s</option>
+                              </select>
+                              <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0 pointer-events-none" />
+                            </span>
+                          </label>
+                          <div className="px-4 py-3.5">
+                            <input
+                              type="text"
+                              value={newChDesc}
+                              onChange={(e) => setNewChDesc(e.target.value)}
+                              placeholder="Short topic or rules description..."
+                              className="w-full bg-transparent text-sm text-white placeholder:text-[#A0A0A0]/60 focus:outline-none"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={newChPrivate}
+                            onClick={() => setNewChPrivate((v) => !v)}
+                            className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#1E1E1E] transition-colors cursor-pointer"
+                          >
+                            <div>
+                              <div className="text-sm font-medium text-white">Private Channel</div>
+                              <div className="text-[11px] text-[#A0A0A0] mt-0.5">Restrict access to selected roles only.</div>
+                            </div>
+                            <span
+                              className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition-colors ${
+                                newChPrivate ? 'bg-white justify-end' : 'bg-[#1E1E1E] border border-[#303030] justify-start'
+                              }`}
+                            >
+                              <span className={`w-5 h-5 rounded-full ${newChPrivate ? 'bg-black' : 'bg-[#A0A0A0]'}`} />
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={newChReadonly}
+                            onClick={() => setNewChReadonly((v) => !v)}
+                            className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#1E1E1E] transition-colors cursor-pointer"
+                          >
+                            <div>
+                              <div className="text-sm font-medium text-white">Read-Only for regular members</div>
+                              <div className="text-[11px] text-[#A0A0A0] mt-0.5">Only owners, admins, and moderators can post.</div>
+                            </div>
+                            <span
+                              className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition-colors ${
+                                newChReadonly ? 'bg-white justify-end' : 'bg-[#1E1E1E] border border-[#303030] justify-start'
+                              }`}
+                            >
+                              <span className={`w-5 h-5 rounded-full ${newChReadonly ? 'bg-black' : 'bg-[#A0A0A0]'}`} />
+                            </span>
+                          </button>
+                          {newChPrivate && (
+                            <div className="px-4 py-3.5 space-y-2">
+                              <p className="text-xs font-semibold text-white">Allowed Roles</p>
+                              <div className="flex flex-wrap gap-2">
+                                {(['owner', 'admin', 'moderator', 'staff', 'member'] as const).map(
+                                  (r) => {
+                                    const checked = newChAllowedRoles.includes(r);
+                                    return (
+                                      <label
+                                        key={r}
+                                        className={`px-3 py-1.5 rounded-full border text-xs capitalize cursor-pointer flex items-center gap-1.5 ${
+                                          checked
+                                            ? 'bg-white text-black border-white font-semibold'
+                                            : 'bg-[#1E1E1E] text-[#A0A0A0] border-[#303030]'
+                                        }`}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          disabled={r === 'owner'}
+                                          onChange={(e) => {
+                                            setNewChAllowedRoles((prev) =>
+                                              e.target.checked
+                                                ? Array.from(new Set([...prev, r]))
+                                                : prev.filter((item) => item !== r)
+                                            );
+                                          }}
+                                          className="sr-only"
+                                        />
+                                        {r}
+                                      </label>
+                                    );
+                                  }
+                                )}
+                              </div>
+                            </div>
+                          )}
+                          <div className="p-3.5">
+                            <button
+                              type="submit"
+                              disabled={saving || !newChName.trim()}
+                              className="w-full min-h-[44px] px-4 rounded-[16px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer disabled:opacity-45"
+                            >
+                              + Create Channel
+                            </button>
+                          </div>
+                        </div>
                       </form>
                     )}
 
@@ -2806,10 +3380,10 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                               setDraggingChId(null);
                               setDragOverChId(null);
                             }}
-                            className={`p-3 rounded-xl bg-[#111111] border space-y-3 transition ${
+                            className={`p-3 rounded-xl bg-[#151515] border space-y-3 transition ${
                               dragOverChId === ch.id
-                                ? 'border-white bg-white/10'
-                                : 'border-white/12'
+                                ? 'border-white/40 bg-white/10'
+                                : 'border-white/[0.08]'
                             }`}
                           >
                             {isEditingCh ? (
@@ -2855,7 +3429,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                     onChange={(e) =>
                                       setEditingChType(e.target.value as GroupChannelType)
                                     }
-                                    className="min-h-[36px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white"
+                                    className="min-h-[36px] px-3 rounded-lg bg-black border border-[#303030] text-xs text-white"
                                   >
                                     <option value="general">General</option>
                                     <option value="text">Text Channel</option>
@@ -2870,7 +3444,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                   <select
                                     value={editingChCategoryId}
                                     onChange={(e) => setEditingChCategoryId(e.target.value)}
-                                    className="min-h-[36px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white"
+                                    className="min-h-[36px] px-3 rounded-lg bg-black border border-[#303030] text-xs text-white"
                                   >
                                     <option value="">Uncategorized</option>
                                     {categoriesList.map((c) => (
@@ -2882,7 +3456,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                   <select
                                     value={editingChSlowmode}
                                     onChange={(e) => setEditingChSlowmode(Number(e.target.value))}
-                                    className="min-h-[36px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white"
+                                    className="min-h-[36px] px-3 rounded-lg bg-black border border-[#303030] text-xs text-white"
                                   >
                                     <option value={0}>Slowmode: Off</option>
                                     <option value={5}>Slowmode: 5s</option>
@@ -2895,7 +3469,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                   type="text"
                                   value={editingChDesc}
                                   onChange={(e) => setEditingChDesc(e.target.value)}
-                                  className="w-full min-h-[36px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white"
+                                  className="w-full min-h-[36px] px-3 rounded-lg bg-black border border-[#303030] text-xs text-white"
                                   placeholder="Channel description"
                                 />
                                 <div className="flex flex-wrap items-center gap-4 text-xs text-neutral-300">
@@ -2929,7 +3503,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                             className={`px-2.5 py-1 rounded-lg border text-[11px] capitalize cursor-pointer ${
                                               checked
                                                 ? 'bg-white text-black border-white font-semibold'
-                                                : 'bg-black text-neutral-300 border-white/15'
+                                                : 'bg-black text-neutral-300 border-[#303030]'
                                             }`}
                                           >
                                             <input
@@ -2963,7 +3537,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => setEditingChId(null)}
-                                    className="h-8 px-3 rounded-lg border border-white/15 text-xs text-neutral-300 cursor-pointer"
+                                    className="h-8 px-3 rounded-lg border border-[#303030] text-xs text-neutral-300 cursor-pointer"
                                   >
                                     Cancel
                                   </button>
@@ -3015,7 +3589,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                             setSaving(false);
                                           }
                                         }}
-                                        className="h-8 px-2 rounded-lg bg-black border border-white/15 text-[11px] text-neutral-200"
+                                        className="h-8 px-2 rounded-lg bg-black border border-[#303030] text-[11px] text-neutral-200"
                                       >
                                         <option value="">Uncategorized</option>
                                         {categoriesList.map((c) => (
@@ -3031,7 +3605,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                           aria-label={`Permissions for ${ch.name}`}
                                           title="Manage permissions"
                                           onClick={() => onOpenPermissions('channel', ch.id)}
-                                          className="p-1.5 rounded-lg bg-black border border-white/15 text-neutral-300 hover:text-white cursor-pointer"
+                                          className="p-1.5 rounded-lg bg-black border border-[#303030] text-neutral-300 hover:text-white cursor-pointer"
                                         >
                                           <Shield className="w-3.5 h-3.5" />
                                         </button>
@@ -3056,7 +3630,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                             setSaving(false);
                                           }
                                         }}
-                                        className="p-1.5 rounded-lg bg-black border border-white/15 text-neutral-300 hover:text-white cursor-pointer disabled:opacity-45"
+                                        className="p-1.5 rounded-lg bg-black border border-[#303030] text-neutral-300 hover:text-white cursor-pointer disabled:opacity-45"
                                       >
                                         <Copy className="w-3.5 h-3.5" />
                                       </button>
@@ -3078,7 +3652,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                               : ['owner', 'admin', 'moderator', 'staff', 'member']
                                           );
                                         }}
-                                        className="p-1.5 rounded-lg bg-black border border-white/15 text-neutral-300 hover:text-white cursor-pointer"
+                                        className="p-1.5 rounded-lg bg-black border border-[#303030] text-neutral-300 hover:text-white cursor-pointer"
                                       >
                                         <Edit3 className="w-3.5 h-3.5" />
                                       </button>
@@ -3100,7 +3674,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                           setSaving(false);
                                         }
                                       }}
-                                      className="p-1.5 rounded-lg bg-black border border-white/15 text-[#B3B3B3] hover:text-white disabled:opacity-35 cursor-pointer"
+                                      className="p-1.5 rounded-lg bg-black border border-[#303030] text-[#A0A0A0] hover:text-white disabled:opacity-35 cursor-pointer"
                                     >
                                       <ArrowUp className="w-3.5 h-3.5" />
                                     </button>
@@ -3122,7 +3696,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                           setSaving(false);
                                         }
                                       }}
-                                      className="p-1.5 rounded-lg bg-black border border-white/15 text-[#B3B3B3] hover:text-white disabled:opacity-35 cursor-pointer"
+                                      className="p-1.5 rounded-lg bg-black border border-[#303030] text-[#A0A0A0] hover:text-white disabled:opacity-35 cursor-pointer"
                                     >
                                       <ArrowDown className="w-3.5 h-3.5" />
                                     </button>
@@ -3163,249 +3737,280 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                 {/* CUSTOMIZATION (Template, Expressions, Themes) */}
                 {section === 'customization' && (
                   <div className="space-y-5">
-                    <div>
-                      <h3 className="font-display text-base font-bold text-white">
+                    <div className="px-1">
+                      <h3 className="text-xs font-semibold text-white">
                         Server Customization
                       </h3>
-                      <p className="text-xs text-[#B3B3B3]">
+                      <p className="text-[11px] text-[#A0A0A0] mt-0.5">
                         Manage server templates, theme preset, custom emoji, stickers, and icons.
                       </p>
                     </div>
 
-                    <div className="p-4 rounded-xl bg-[#111111] border border-white/12 space-y-3">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label className="block text-xs text-neutral-400 mb-1">Server Template</label>
-                          <select
-                            value={serverTemplate}
-                            disabled={!perms.manage_community && !perms.edit_group_info}
-                            onChange={(e) => setServerTemplate(e.target.value)}
-                            className="w-full min-h-[40px] px-3 rounded-xl bg-black border border-white/15 text-xs text-white"
-                          >
-                            <option value="tiktok">TikTok-style Community</option>
-                            <option value="friends">Friends Group Chat</option>
-                            <option value="gaming">Gaming Community</option>
-                            <option value="private">Private Group</option>
-                            <option value="public">Public Community</option>
-                            <option value="custom">Custom Community</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block text-xs text-neutral-400 mb-1">Theme Preset</label>
-                          <select
-                            value={themePreset}
-                            disabled={!perms.manage_community && !perms.edit_group_info}
-                            onChange={(e) => setThemePreset(e.target.value)}
-                            className="w-full min-h-[40px] px-3 rounded-xl bg-black border border-white/15 text-xs text-white"
-                          >
-                            <option value="monochrome">Monochrome Black</option>
-                            <option value="obsidian">Obsidian Matte</option>
-                            <option value="graphite">Graphite Minimal</option>
-                            <option value="contrast">High Contrast B&W</option>
-                          </select>
-                        </div>
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                      <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                        <span className="text-sm font-medium text-white shrink-0">Server Template</span>
+                        <select
+                          value={serverTemplate}
+                          disabled={!perms.manage_community && !perms.edit_group_info}
+                          onChange={(e) => setServerTemplate(e.target.value)}
+                          className="bg-transparent text-sm text-[#A0A0A0] text-right focus:outline-none cursor-pointer"
+                        >
+                          <option value="tiktok" className="bg-[#151515] text-white">TikTok-style</option>
+                          <option value="friends" className="bg-[#151515] text-white">Friends</option>
+                          <option value="gaming" className="bg-[#151515] text-white">Gaming</option>
+                          <option value="private" className="bg-[#151515] text-white">Private</option>
+                          <option value="public" className="bg-[#151515] text-white">Public</option>
+                          <option value="custom" className="bg-[#151515] text-white">Custom</option>
+                        </select>
+                      </div>
+                      <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                        <span className="text-sm font-medium text-white shrink-0">Theme Preset</span>
+                        <select
+                          value={themePreset}
+                          disabled={!perms.manage_community && !perms.edit_group_info}
+                          onChange={(e) => setThemePreset(e.target.value)}
+                          className="bg-transparent text-sm text-[#A0A0A0] text-right focus:outline-none cursor-pointer"
+                        >
+                          <option value="monochrome" className="bg-[#151515] text-white">Monochrome Black</option>
+                          <option value="obsidian" className="bg-[#151515] text-white">Obsidian Matte</option>
+                          <option value="graphite" className="bg-[#151515] text-white">Graphite Minimal</option>
+                          <option value="contrast" className="bg-[#151515] text-white">High Contrast B&W</option>
+                        </select>
                       </div>
                       {(perms.manage_community || perms.edit_group_info) && (
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() =>
-                            void handlePatchSettings({
-                              server_template: serverTemplate,
-                              theme_preset: themePreset,
-                            })
-                          }
-                          className="min-h-[40px] px-4 rounded-xl bg-white text-black text-xs font-semibold cursor-pointer"
-                        >
-                          Save Customization
-                        </button>
+                        <div className="p-3.5">
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() =>
+                              void handlePatchSettings({
+                                server_template: serverTemplate,
+                                theme_preset: themePreset,
+                              })
+                            }
+                            className="w-full min-h-[44px] px-4 rounded-[16px] bg-white text-black text-sm font-bold cursor-pointer"
+                          >
+                            Save Customization
+                          </button>
+                        </div>
                       )}
                     </div>
 
-                    <div className="p-4 rounded-xl bg-[#111111] border border-white/12 space-y-3">
-                      <p className="text-xs font-semibold text-white">
+                    <div className="space-y-2">
+                      <p className="px-1 text-xs font-semibold text-white">
                         Expressions ({expressionsList.length})
                       </p>
-                      {(perms.manage_community || perms.edit_group_info) && (
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                          <select
-                            value={newExprKind}
-                            onChange={(e) => setNewExprKind(e.target.value as 'emoji' | 'sticker' | 'icon')}
-                            className="min-h-[38px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white"
-                          >
-                            <option value="emoji">Emoji</option>
-                            <option value="sticker">Sticker</option>
-                            <option value="icon">Custom Icon</option>
-                          </select>
-                          <input
-                            type="text"
-                            value={newExprName}
-                            onChange={(e) => setNewExprName(e.target.value)}
-                            placeholder="Short name"
-                            className="min-h-[38px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white"
-                          />
-                          <input
-                            type="url"
-                            value={newExprUrl}
-                            onChange={(e) => setNewExprUrl(e.target.value)}
-                            placeholder="https://... image URL"
-                            className="min-h-[38px] px-3 rounded-lg bg-black border border-white/15 text-xs text-white"
-                          />
-                        </div>
-                      )}
-                      {(perms.manage_community || perms.edit_group_info) && (
-                        <button
-                          type="button"
-                          disabled={saving || !newExprName.trim() || !newExprUrl.trim()}
-                          onClick={async () => {
-                            setSaving(true);
-                            try {
-                              await api.createCommunityExpression(effectiveGroup.id, {
-                                kind: newExprKind,
-                                name: newExprName.trim(),
-                                media_url: newExprUrl.trim(),
-                              });
-                              setNewExprName('');
-                              setNewExprUrl('');
-                              await notifySaved('Expression added.');
-                            } catch (err) {
-                              setBannerError(api.extractApiErrorMessage(err));
-                            } finally {
-                              setSaving(false);
-                            }
-                          }}
-                          className="min-h-[38px] px-4 rounded-lg bg-white text-black text-xs font-semibold cursor-pointer disabled:opacity-45"
-                        >
-                          + Add Expression
-                        </button>
-                      )}
-                      {expressionsList.length === 0 ? (
-                        <p className="text-xs text-neutral-500">No custom expressions added yet.</p>
-                      ) : (
-                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                          {expressionsList.map((expr) => (
-                            <div
-                              key={expr.id}
-                              className="p-2 rounded-xl bg-black border border-white/12 flex items-center gap-2"
-                            >
-                              <img
-                                src={expr.media_url}
-                                alt={expr.name}
-                                referrerPolicy="no-referrer"
-                                className="w-8 h-8 rounded-lg object-cover shrink-0"
-                              />
-                              <div className="min-w-0 flex-1">
-                                <p className="text-[11px] font-semibold text-white truncate">{expr.name}</p>
-                                <p className="text-[10px] text-neutral-500 uppercase">{expr.kind}</p>
-                              </div>
+                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                        {(perms.manage_community || perms.edit_group_info) && (
+                          <>
+                            <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                              <span className="text-sm font-medium text-white shrink-0">Type</span>
+                              <select
+                                value={newExprKind}
+                                onChange={(e) => setNewExprKind(e.target.value as 'emoji' | 'sticker' | 'icon')}
+                                className="bg-transparent text-sm text-[#A0A0A0] text-right focus:outline-none cursor-pointer"
+                              >
+                                <option value="emoji" className="bg-[#151515] text-white">Emoji</option>
+                                <option value="sticker" className="bg-[#151515] text-white">Sticker</option>
+                                <option value="icon" className="bg-[#151515] text-white">Custom Icon</option>
+                              </select>
                             </div>
-                          ))}
+                            <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                              <span className="text-sm font-medium text-white shrink-0">Name</span>
+                              <input
+                                type="text"
+                                value={newExprName}
+                                onChange={(e) => setNewExprName(e.target.value)}
+                                placeholder="Short name"
+                                className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
+                              />
+                            </div>
+                            <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                              <span className="text-sm font-medium text-white shrink-0">Image URL</span>
+                              <input
+                                type="url"
+                                value={newExprUrl}
+                                onChange={(e) => setNewExprUrl(e.target.value)}
+                                placeholder="https://..."
+                                className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
+                              />
+                            </div>
+                            <div className="p-3.5">
+                              <button
+                                type="button"
+                                disabled={saving || !newExprName.trim() || !newExprUrl.trim()}
+                                onClick={async () => {
+                                  setSaving(true);
+                                  try {
+                                    await api.createCommunityExpression(effectiveGroup.id, {
+                                      kind: newExprKind,
+                                      name: newExprName.trim(),
+                                      media_url: newExprUrl.trim(),
+                                    });
+                                    setNewExprName('');
+                                    setNewExprUrl('');
+                                    await notifySaved('Expression added.');
+                                  } catch (err) {
+                                    setBannerError(api.extractApiErrorMessage(err));
+                                  } finally {
+                                    setSaving(false);
+                                  }
+                                }}
+                                className="w-full min-h-[44px] px-4 rounded-[16px] bg-white text-black text-sm font-bold cursor-pointer disabled:opacity-45"
+                              >
+                                + Add Expression
+                              </button>
+                            </div>
+                          </>
+                        )}
+                        <div className="p-4">
+                          {expressionsList.length === 0 ? (
+                            <p className="text-xs text-[#A0A0A0] text-center py-2">No custom expressions added yet.</p>
+                          ) : (
+                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                              {expressionsList.map((expr) => (
+                                <div
+                                  key={expr.id}
+                                  className="p-2.5 rounded-[14px] bg-[#1E1E1E] border border-[#303030] flex items-center gap-2"
+                                >
+                                  <img
+                                    src={expr.media_url}
+                                    alt={expr.name}
+                                    referrerPolicy="no-referrer"
+                                    className="w-8 h-8 rounded-lg object-cover shrink-0"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-xs font-semibold text-white truncate">{expr.name}</p>
+                                    <p className="text-[10px] text-[#A0A0A0] uppercase">{expr.kind}</p>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
-                      )}
+                      </div>
                     </div>
                   </div>
                 )}
 
                 {/* SECURITY */}
                 {section === 'security' && (
-                  <div className="space-y-4">
-                    <div>
+                  <div className="space-y-5">
+                    <div className="px-1">
                       <h3 className="font-display text-base font-bold text-white">
                         Security & Join Protection
                       </h3>
-                      <p className="text-xs text-[#B3B3B3]">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5 leading-relaxed">
                         Protect your community from raids, spam accounts, and suspicious joins.
                       </p>
                     </div>
-                    <div className="p-4 rounded-xl bg-[#111111] border border-white/12 space-y-3 text-xs">
-                      <div>
-                        <label className="block text-neutral-300 mb-1">Verification Level</label>
-                        <select
-                          value={securityVerification}
-                          disabled={!perms.manage_security && !perms.manage_group_settings}
-                          onChange={(e) =>
-                            setSecurityVerification(e.target.value as 'none' | 'low' | 'medium' | 'high')
-                          }
-                          className="w-full min-h-[40px] px-3 rounded-xl bg-black border border-white/15 text-white"
-                        >
-                          <option value="none">None — Open instantly</option>
-                          <option value="low">Low — Verified email required</option>
-                          <option value="medium">Medium — Account older than 5 min</option>
-                          <option value="high">High — Manual approval & strict checks</option>
-                        </select>
-                      </div>
-                      <label className="flex items-center justify-between gap-3 cursor-pointer">
-                        <div>
-                          <p className="font-semibold text-white">Join Protection Mode</p>
-                          <p className="text-neutral-400">Rate-limit sudden join spikes</p>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={securityJoinProtection}
-                          disabled={!perms.manage_security && !perms.manage_group_settings}
-                          onChange={(e) => setSecurityJoinProtection(e.target.checked)}
-                          className="w-4 h-4 accent-white"
-                        />
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                      <label className="px-4 py-3.5 flex items-center justify-between gap-3">
+                        <span className="text-sm font-medium text-white shrink-0">Verification Level</span>
+                        <span className="flex items-center gap-1 min-w-0">
+                          <select
+                            aria-label="Verification Level"
+                            value={securityVerification}
+                            disabled={!perms.manage_security && !perms.manage_group_settings}
+                            onChange={(e) =>
+                              setSecurityVerification(e.target.value as 'none' | 'low' | 'medium' | 'high')
+                            }
+                            className="appearance-none bg-transparent text-xs font-medium text-[#A0A0A0] text-right focus:outline-none cursor-pointer disabled:opacity-60 max-w-[190px] truncate"
+                          >
+                            <option value="none" className="bg-[#151515] text-white">None — Open instantly</option>
+                            <option value="low" className="bg-[#151515] text-white">Low — Verified email</option>
+                            <option value="medium" className="bg-[#151515] text-white">Medium — 5 min account</option>
+                            <option value="high" className="bg-[#151515] text-white">High — Manual approval</option>
+                          </select>
+                          <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0 pointer-events-none" />
+                        </span>
                       </label>
-                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={securityJoinProtection}
+                        disabled={!perms.manage_security && !perms.manage_group_settings}
+                        onClick={() => setSecurityJoinProtection((v) => !v)}
+                        className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[#1E1E1E] transition-colors cursor-pointer disabled:opacity-50"
+                      >
                         <div>
-                          <p className="font-semibold text-white">Suspicious Activity Alerts</p>
-                          <p className="text-neutral-400">Flag repeat spam or unusual moderation events</p>
+                          <p className="text-sm font-medium text-white">Join Protection Mode</p>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">Rate-limit sudden join spikes</p>
                         </div>
-                        <input
-                          type="checkbox"
-                          checked={securitySuspiciousAlerts}
-                          disabled={!perms.manage_security && !perms.manage_group_settings}
-                          onChange={(e) => setSecuritySuspiciousAlerts(e.target.checked)}
-                          className="w-4 h-4 accent-white"
-                        />
-                      </label>
-                      {(perms.manage_security || perms.manage_group_settings) && (
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() =>
-                            void handlePatchSettings({
-                              security_verification_level: securityVerification,
-                              security_join_protection: securityJoinProtection,
-                              security_suspicious_alerts: securitySuspiciousAlerts,
-                            })
-                          }
-                          className="min-h-[40px] px-4 rounded-xl bg-white text-black font-semibold cursor-pointer"
+                        <span
+                          className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition-colors ${
+                            securityJoinProtection ? 'bg-white justify-end' : 'bg-[#1E1E1E] border border-[#303030] justify-start'
+                          }`}
                         >
-                          Save Security Settings
-                        </button>
-                      )}
+                          <span className={`w-5 h-5 rounded-full ${securityJoinProtection ? 'bg-black' : 'bg-[#A0A0A0]'}`} />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={securitySuspiciousAlerts}
+                        disabled={!perms.manage_security && !perms.manage_group_settings}
+                        onClick={() => setSecuritySuspiciousAlerts((v) => !v)}
+                        className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[#1E1E1E] transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <div>
+                          <p className="text-sm font-medium text-white">Suspicious Activity Alerts</p>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">Flag repeat spam or unusual moderation events</p>
+                        </div>
+                        <span
+                          className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition-colors ${
+                            securitySuspiciousAlerts ? 'bg-white justify-end' : 'bg-[#1E1E1E] border border-[#303030] justify-start'
+                          }`}
+                        >
+                          <span className={`w-5 h-5 rounded-full ${securitySuspiciousAlerts ? 'bg-black' : 'bg-[#A0A0A0]'}`} />
+                        </span>
+                      </button>
                     </div>
+                    {(perms.manage_security || perms.manage_group_settings) && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() =>
+                          void handlePatchSettings({
+                            security_verification_level: securityVerification,
+                            security_join_protection: securityJoinProtection,
+                            security_suspicious_alerts: securitySuspiciousAlerts,
+                          })
+                        }
+                        className="w-full min-h-[46px] px-4 rounded-[18px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        Save Security Settings
+                      </button>
+                    )}
                   </div>
                 )}
 
                 {/* COMMUNITY */}
                 {section === 'community' && (
-                  <div className="space-y-4">
-                    <div>
-                      <h3 className="font-display text-base font-bold text-white">
+                  <div className="space-y-5">
+                    <div className="px-1">
+                      <h3 className="text-xs font-semibold text-white">
                         Community Settings & Welcome Screen
                       </h3>
-                      <p className="text-xs text-[#B3B3B3]">
+                      <p className="text-[11px] text-[#A0A0A0] mt-0.5">
                         Configure server tag, member rules, discovery, and onboarding message.
                       </p>
                     </div>
-                    <div className="p-4 rounded-xl bg-[#111111] border border-white/12 space-y-3 text-xs">
-                      <div>
-                        <label className="block text-neutral-300 mb-1">Server Tag (max 8 chars)</label>
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                      <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                        <span className="text-sm font-medium text-white shrink-0">Server Tag</span>
                         <input
                           type="text"
                           maxLength={8}
                           value={serverTag}
                           disabled={!perms.manage_community && !perms.edit_group_info}
                           onChange={(e) => setServerTag(e.target.value.toUpperCase())}
-                          placeholder="e.g. FLICK"
-                          className="w-full min-h-[40px] px-3 rounded-xl bg-black border border-white/15 text-white"
+                          placeholder="FLICK"
+                          className="w-32 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
                         />
                       </div>
-                      <div>
-                        <label className="block text-neutral-300 mb-1">Welcome Screen Message</label>
+                      <div className="p-4 space-y-2">
+                        <label className="block text-xs font-medium text-[#A0A0A0]">Welcome Screen Message</label>
                         <textarea
                           rows={2}
                           maxLength={500}
@@ -3413,51 +4018,53 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                           disabled={!perms.manage_community && !perms.manage_group_settings}
                           onChange={(e) => setWelcomeMessage(e.target.value)}
                           placeholder="Welcome to our community! Pick a channel to start chatting."
-                          className="w-full p-3 rounded-xl bg-black border border-white/15 text-white resize-none"
+                          className="w-full p-3 rounded-[14px] bg-[#1E1E1E] border border-[#303030] text-sm text-white placeholder:text-[#A0A0A0]/60 resize-none focus:outline-none"
                         />
                       </div>
-                      <div>
-                        <label className="block text-neutral-300 mb-1">Member Rules</label>
+                      <div className="p-4 space-y-2">
+                        <label className="block text-xs font-medium text-[#A0A0A0]">Member Rules</label>
                         <textarea
                           rows={4}
                           maxLength={2000}
                           value={memberRules}
                           disabled={!perms.manage_community && !perms.manage_group_settings}
                           onChange={(e) => setMemberRules(e.target.value)}
-                          placeholder="1. Be respectful\n2. No spam\n3. Stay on topic"
-                          className="w-full p-3 rounded-xl bg-black border border-white/15 text-white resize-none"
+                          placeholder="1. Be respectful&#10;2. No spam&#10;3. Stay on topic"
+                          className="w-full p-3 rounded-[14px] bg-[#1E1E1E] border border-[#303030] text-sm text-white placeholder:text-[#A0A0A0]/60 resize-none focus:outline-none"
                         />
                       </div>
                       {developerMode && (
-                        <div className="p-3 rounded-xl bg-black border border-white/20 flex items-center justify-between gap-2">
+                        <div className="px-4 py-3.5 flex items-center justify-between gap-3">
                           <div className="min-w-0">
-                            <p className="text-[10px] uppercase tracking-wider text-neutral-400">Server ID</p>
-                            <p className="font-mono text-white truncate">{effectiveGroup.id}</p>
+                            <p className="text-[10px] uppercase tracking-wider text-[#A0A0A0]">Server ID</p>
+                            <p className="font-mono text-xs text-white truncate">{effectiveGroup.id}</p>
                           </div>
                           <button
                             type="button"
                             onClick={() => copyText(effectiveGroup.id, 'server-id')}
-                            className="h-9 px-3 rounded-lg bg-white text-black font-semibold text-xs cursor-pointer shrink-0"
+                            className="h-9 px-3 rounded-[12px] bg-[#1E1E1E] border border-[#303030] text-white font-semibold text-xs cursor-pointer shrink-0"
                           >
-                            {copiedCode === 'server-id' ? 'Copied' : 'Copy Server ID'}
+                            {copiedCode === 'server-id' ? 'Copied' : 'Copy'}
                           </button>
                         </div>
                       )}
                       {(perms.manage_community || perms.manage_group_settings) && (
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() =>
-                            void handlePatchSettings({
-                              server_tag: serverTag.trim() || null,
-                              welcome_message: welcomeMessage.trim(),
-                              member_rules: memberRules.trim(),
-                            })
-                          }
-                          className="min-h-[40px] px-4 rounded-xl bg-white text-black font-semibold cursor-pointer"
-                        >
-                          Save Community Settings
-                        </button>
+                        <div className="p-3.5">
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() =>
+                              void handlePatchSettings({
+                                server_tag: serverTag.trim() || null,
+                                welcome_message: welcomeMessage.trim(),
+                                member_rules: memberRules.trim(),
+                              })
+                            }
+                            className="w-full min-h-[44px] px-4 rounded-[16px] bg-white text-black text-sm font-bold cursor-pointer"
+                          >
+                            Save Community Settings
+                          </button>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -3466,215 +4073,245 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                 {/* 7. MODERATION & AUTOMOD */}
                 {section === 'moderation' && (
                   <div className="space-y-5">
-                    <div>
+                    <div className="px-1">
                       <h3 className="font-display text-base font-bold text-white">
                         Moderation & AutoMod
                       </h3>
-                      <p className="text-xs text-[#B3B3B3]">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5 leading-relaxed">
                         Configure AutoMod filters, banned accounts, mutes, and reported messages.
                       </p>
                     </div>
 
-                    <div className="p-4 rounded-xl bg-[#111111] border border-white/12 space-y-3 text-xs">
-                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={automodEnabled}
+                        disabled={!perms.manage_automod && !perms.manage_group_settings}
+                        onClick={() => setAutomodEnabled((v) => !v)}
+                        className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[#1E1E1E] transition-colors cursor-pointer disabled:opacity-50"
+                      >
                         <div>
-                          <p className="font-semibold text-white">Enable AutoMod</p>
-                          <p className="text-neutral-400">Automatically screen blocked words</p>
+                          <p className="text-sm font-medium text-white">Enable AutoMod</p>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">Automatically screen blocked words</p>
                         </div>
-                        <input
-                          type="checkbox"
-                          checked={automodEnabled}
-                          disabled={!perms.manage_automod && !perms.manage_group_settings}
-                          onChange={(e) => setAutomodEnabled(e.target.checked)}
-                          className="w-4 h-4 accent-white"
-                        />
-                      </label>
-                      <label className="flex items-center justify-between gap-3 cursor-pointer">
-                        <div>
-                          <p className="font-semibold text-white">Anti-Spam Protection</p>
-                          <p className="text-neutral-400">Throttle repeated rapid messages</p>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={automodAntiSpam}
-                          disabled={!perms.manage_automod && !perms.manage_group_settings}
-                          onChange={(e) => setAutomodAntiSpam(e.target.checked)}
-                          className="w-4 h-4 accent-white"
-                        />
-                      </label>
-                      <div>
-                        <label className="block text-neutral-300 mb-1">Blocked Words (comma separated)</label>
-                        <input
-                          type="text"
-                          value={automodBlockedWordsInput}
-                          disabled={!perms.manage_automod && !perms.manage_group_settings}
-                          onChange={(e) => setAutomodBlockedWordsInput(e.target.value)}
-                          placeholder="spam, scam, phishing"
-                          className="w-full min-h-[38px] px-3 rounded-lg bg-black border border-white/15 text-white"
-                        />
-                      </div>
-                      {(perms.manage_automod || perms.manage_group_settings) && (
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() =>
-                            void handlePatchSettings({
-                              automod_enabled: automodEnabled,
-                              automod_anti_spam: automodAntiSpam,
-                              automod_blocked_words: automodBlockedWordsInput
-                                .split(',')
-                                .map((s) => s.trim())
-                                .filter(Boolean),
-                            })
-                          }
-                          className="min-h-[38px] px-4 rounded-lg bg-white text-black font-semibold cursor-pointer"
+                        <span
+                          className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition-colors ${
+                            automodEnabled ? 'bg-white justify-end' : 'bg-[#1E1E1E] border border-[#303030] justify-start'
+                          }`}
                         >
-                          Save AutoMod
-                        </button>
-                      )}
+                          <span className={`w-5 h-5 rounded-full ${automodEnabled ? 'bg-black' : 'bg-[#A0A0A0]'}`} />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={automodAntiSpam}
+                        disabled={!perms.manage_automod && !perms.manage_group_settings}
+                        onClick={() => setAutomodAntiSpam((v) => !v)}
+                        className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[#1E1E1E] transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <div>
+                          <p className="text-sm font-medium text-white">Anti-Spam Protection</p>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">Throttle repeated rapid messages</p>
+                        </div>
+                        <span
+                          className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition-colors ${
+                            automodAntiSpam ? 'bg-white justify-end' : 'bg-[#1E1E1E] border border-[#303030] justify-start'
+                          }`}
+                        >
+                          <span className={`w-5 h-5 rounded-full ${automodAntiSpam ? 'bg-black' : 'bg-[#A0A0A0]'}`} />
+                        </span>
+                      </button>
+                      <div className="p-4 space-y-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-[#A0A0A0] mb-1.5">
+                            Blocked Words (comma separated)
+                          </label>
+                          <input
+                            type="text"
+                            value={automodBlockedWordsInput}
+                            disabled={!perms.manage_automod && !perms.manage_group_settings}
+                            onChange={(e) => setAutomodBlockedWordsInput(e.target.value)}
+                            placeholder="spam, scam, phishing"
+                            className="w-full min-h-[44px] px-3.5 rounded-[14px] bg-black border border-[#303030] text-sm text-white placeholder:text-[#A0A0A0]/60 focus:outline-none focus:border-white/40"
+                          />
+                        </div>
+                        {(perms.manage_automod || perms.manage_group_settings) && (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() =>
+                              void handlePatchSettings({
+                                automod_enabled: automodEnabled,
+                                automod_anti_spam: automodAntiSpam,
+                                automod_blocked_words: automodBlockedWordsInput
+                                  .split(',')
+                                  .map((s) => s.trim())
+                                  .filter(Boolean),
+                              })
+                            }
+                            className="w-full min-h-[44px] px-4 rounded-[16px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            Save AutoMod
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <div className="space-y-2">
-                      <p className="text-xs font-semibold text-white">
+                      <p className="text-xs font-semibold text-white px-1">
                         Banned Users ({bansList.length})
                       </p>
-                      {bansList.length === 0 ? (
-                        <p className="text-xs text-[#777777]">No banned users in this group.</p>
-                      ) : (
-                        bansList.map((ban) => (
-                          <div
-                            key={ban.id}
-                            className="p-3 rounded-xl bg-[#111111] border border-[#292929] flex items-center justify-between gap-2"
-                          >
-                            <div>
-                              <p className="text-xs font-semibold text-white">
-                                {ban.profile?.display_name || ban.user_id}
-                              </p>
-                              <p className="text-[11px] text-[#777777]">
-                                {ban.reason || 'No reason provided'}
-                              </p>
+                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                        {bansList.length === 0 ? (
+                          <p className="px-4 py-5 text-xs text-[#A0A0A0] text-center">
+                            No banned users in this group.
+                          </p>
+                        ) : (
+                          bansList.map((ban) => (
+                            <div
+                              key={ban.id}
+                              className="px-4 py-3.5 flex items-center justify-between gap-3"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-white truncate">
+                                  {ban.profile?.display_name || ban.user_id}
+                                </p>
+                                <p className="text-[11px] text-[#A0A0A0] truncate mt-0.5">
+                                  {ban.reason || 'No reason provided'}
+                                </p>
+                              </div>
+                              {perms.ban_members && (
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={async () => {
+                                    setSaving(true);
+                                    setBannerError(null);
+                                    try {
+                                      await api.unbanGroupMember(effectiveGroup.id, ban.user_id);
+                                      await notifySaved('User unbanned.');
+                                    } catch (err) {
+                                      setBannerError(api.extractApiErrorMessage(err));
+                                    } finally {
+                                      setSaving(false);
+                                    }
+                                  }}
+                                  className="h-9 px-3.5 rounded-full bg-[#1E1E1E] hover:bg-white border border-[#303030] text-xs font-semibold text-white hover:text-black cursor-pointer disabled:opacity-45 transition-colors"
+                                >
+                                  Unban
+                                </button>
+                              )}
                             </div>
-                            {perms.ban_members && (
-                              <button
-                                type="button"
-                                disabled={saving}
-                                onClick={async () => {
-                                  setSaving(true);
-                                  setBannerError(null);
-                                  try {
-                                    await api.unbanGroupMember(effectiveGroup.id, ban.user_id);
-                                    await notifySaved('User unbanned.');
-                                  } catch (err) {
-                                    setBannerError(api.extractApiErrorMessage(err));
-                                  } finally {
-                                    setSaving(false);
-                                  }
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-black border border-[#292929] text-xs text-white cursor-pointer disabled:opacity-45"
-                              >
-                                Unban
-                              </button>
-                            )}
-                          </div>
-                        ))
-                      )}
+                          ))
+                        )}
+                      </div>
                     </div>
 
-                    <div className="space-y-2 pt-3 border-t border-[#292929]">
-                      <p className="text-xs font-semibold text-white">
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-white px-1">
                         Active Mutes ({mutedMembers.length})
                       </p>
-                      {mutedMembers.length === 0 ? (
-                        <p className="text-xs text-[#777777]">No members currently muted.</p>
-                      ) : (
-                        mutedMembers.map((m) => (
-                          <div
-                            key={m.user_id}
-                            className="p-3 rounded-xl bg-[#111111] border border-[#292929] flex items-center justify-between gap-2"
-                          >
-                            <div>
-                              <p className="text-xs font-semibold text-white">
-                                {m.profile?.display_name || 'Player'}
-                              </p>
-                              <p className="text-[11px] text-[#777777]">
-                                Until {new Date(m.muted_until!).toLocaleString()}
-                              </p>
+                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                        {mutedMembers.length === 0 ? (
+                          <p className="px-4 py-5 text-xs text-[#A0A0A0] text-center">
+                            No members currently muted.
+                          </p>
+                        ) : (
+                          mutedMembers.map((m) => (
+                            <div
+                              key={m.user_id}
+                              className="px-4 py-3.5 flex items-center justify-between gap-3"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-white truncate">
+                                  {m.profile?.display_name || 'Player'}
+                                </p>
+                                <p className="text-[11px] text-[#A0A0A0] truncate mt-0.5">
+                                  Until {new Date(m.muted_until!).toLocaleString()}
+                                </p>
+                              </div>
+                              {perms.mute_members && (
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={async () => {
+                                    setSaving(true);
+                                    setBannerError(null);
+                                    try {
+                                      await api.muteGroupMember(effectiveGroup.id, m.user_id, 0);
+                                      await notifySaved('Mute lifted.');
+                                    } catch (err) {
+                                      setBannerError(api.extractApiErrorMessage(err));
+                                    } finally {
+                                      setSaving(false);
+                                    }
+                                  }}
+                                  className="h-9 px-3.5 rounded-full bg-[#1E1E1E] hover:bg-white border border-[#303030] text-xs font-semibold text-white hover:text-black cursor-pointer disabled:opacity-45 transition-colors"
+                                >
+                                  Unmute
+                                </button>
+                              )}
                             </div>
-                            {perms.mute_members && (
-                              <button
-                                type="button"
-                                disabled={saving}
-                                onClick={async () => {
-                                  setSaving(true);
-                                  setBannerError(null);
-                                  try {
-                                    await api.muteGroupMember(effectiveGroup.id, m.user_id, 0);
-                                    await notifySaved('Mute lifted.');
-                                  } catch (err) {
-                                    setBannerError(api.extractApiErrorMessage(err));
-                                  } finally {
-                                    setSaving(false);
-                                  }
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-black border border-[#292929] text-xs text-white cursor-pointer disabled:opacity-45"
-                              >
-                                Unmute
-                              </button>
-                            )}
-                          </div>
-                        ))
-                      )}
+                          ))
+                        )}
+                      </div>
                     </div>
 
-                    <div className="space-y-2 pt-3 border-t border-[#292929]">
-                      <p className="text-xs font-semibold text-white">
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-white px-1">
                         Reported Messages & Users ({reportsList.length})
                       </p>
-                      {reportsList.length === 0 ? (
-                        <p className="text-xs text-[#777777]">No reports queued for this group.</p>
-                      ) : (
-                        reportsList.map((rep) => (
-                          <div
-                            key={rep.id}
-                            className="p-3 rounded-xl bg-[#111111] border border-[#292929] flex flex-wrap items-center justify-between gap-2"
-                          >
-                            <div className="min-w-0">
-                              <p className="text-xs font-semibold text-white">
-                                {rep.reason}
-                              </p>
-                              <p className="text-[11px] text-[#777777]">
-                                Status: {rep.status} · By {rep.reporter?.display_name || 'Member'}
-                              </p>
+                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                        {reportsList.length === 0 ? (
+                          <p className="px-4 py-5 text-xs text-[#A0A0A0] text-center">
+                            No reports queued for this group.
+                          </p>
+                        ) : (
+                          reportsList.map((rep) => (
+                            <div
+                              key={rep.id}
+                              className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-white truncate">
+                                  {rep.reason}
+                                </p>
+                                <p className="text-[11px] text-[#A0A0A0] truncate mt-0.5">
+                                  Status: {rep.status} · By {rep.reporter?.display_name || 'Member'}
+                                </p>
+                              </div>
+                              {rep.status !== 'resolved' && perms.manage_messages && (
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={async () => {
+                                    setSaving(true);
+                                    setBannerError(null);
+                                    try {
+                                      await api.resolveGroupReport(
+                                        effectiveGroup.id,
+                                        rep.id,
+                                        'resolved',
+                                        'Resolved by group moderation'
+                                      );
+                                      await notifySaved('Report marked resolved.');
+                                    } catch (err) {
+                                      setBannerError(api.extractApiErrorMessage(err));
+                                    } finally {
+                                      setSaving(false);
+                                    }
+                                  }}
+                                  className="h-9 px-3.5 rounded-full bg-white hover:bg-neutral-200 text-black text-xs font-bold cursor-pointer disabled:opacity-45"
+                                >
+                                  Resolve
+                                </button>
+                              )}
                             </div>
-                            {rep.status !== 'resolved' && perms.manage_messages && (
-                              <button
-                                type="button"
-                                disabled={saving}
-                                onClick={async () => {
-                                  setSaving(true);
-                                  setBannerError(null);
-                                  try {
-                                    await api.resolveGroupReport(
-                                      effectiveGroup.id,
-                                      rep.id,
-                                      'resolved',
-                                      'Resolved by group moderation'
-                                    );
-                                    await notifySaved('Report marked resolved.');
-                                  } catch (err) {
-                                    setBannerError(api.extractApiErrorMessage(err));
-                                  } finally {
-                                    setSaving(false);
-                                  }
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-white hover:bg-neutral-200 text-black text-xs font-semibold cursor-pointer disabled:opacity-45"
-                              >
-                                Resolve
-                              </button>
-                            )}
-                          </div>
-                        ))
-                      )}
+                          ))
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -3682,27 +4319,25 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                 {/* 8. NOTIFICATIONS */}
                 {section === 'notifications' && (
                   <div className="space-y-5">
-                    <div>
-                      <h3 className="font-display text-base font-bold text-white">
-                        Group Notification Settings
+                    <div className="px-1">
+                      <h3 className="text-xs font-semibold text-white">
+                        My Notification Level
                       </h3>
-                      <p className="text-xs text-[#B3B3B3]">
-                        Configure your personal alert preference and community defaults.
+                      <p className="text-[11px] text-[#A0A0A0] mt-0.5">
+                        Configure your personal alert preference for this server.
                       </p>
                     </div>
 
-                    <div className="p-3.5 rounded-xl bg-[#111111] border border-[#292929] space-y-2">
-                      <p className="text-xs font-semibold text-white">
-                        My Notification Level in this Group
-                      </p>
-                      <div className="grid grid-cols-3 gap-2">
-                        {(
-                          [
-                            { id: 'all', label: 'All Messages' },
-                            { id: 'mentions', label: 'Mentions Only' },
-                            { id: 'mute', label: 'Muted' },
-                          ] as const
-                        ).map((opt) => (
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                      {(
+                        [
+                          { id: 'all', label: 'All Messages' },
+                          { id: 'mentions', label: 'Mentions Only' },
+                          { id: 'mute', label: 'Muted' },
+                        ] as const
+                      ).map((opt) => {
+                        const selected = (myMember?.notify_level || 'all') === opt.id;
+                        return (
                           <button
                             key={opt.id}
                             type="button"
@@ -3721,56 +4356,70 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                 setSaving(false);
                               }
                             }}
-                            className={`min-h-[40px] px-2 rounded-xl border text-xs font-semibold cursor-pointer disabled:opacity-45 ${
-                              (myMember?.notify_level || 'all') === opt.id
-                                ? 'bg-white border-white text-black'
-                                : 'bg-black border-[#292929] text-[#B3B3B3] hover:text-white'
-                            }`}
+                            className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#1E1E1E]/60 cursor-pointer disabled:opacity-45"
                           >
-                            {opt.label}
+                            <span className="text-sm font-medium text-white">{opt.label}</span>
+                            <span
+                              className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                selected ? 'border-white' : 'border-[#505050]'
+                              }`}
+                            >
+                              {selected && <span className="w-2.5 h-2.5 rounded-full bg-white" />}
+                            </span>
                           </button>
-                        ))}
-                      </div>
+                        );
+                      })}
                     </div>
 
                     {perms.manage_group_settings && (
-                      <div className="p-3.5 rounded-xl bg-[#111111] border border-[#292929] space-y-3">
-                        <p className="text-xs font-semibold text-white">
+                      <div className="space-y-2">
+                        <p className="px-1 text-xs font-semibold text-white">
                           Community Default Notifications
                         </p>
-                        <select
-                          value={defaultNotifications}
-                          onChange={(e) =>
-                            setDefaultNotifications(e.target.value as 'all' | 'mentions' | 'none')
-                          }
-                          className="w-full min-h-[40px] px-3 rounded-xl bg-black border border-[#292929] text-xs text-white"
-                        >
-                          <option value="all">All Messages</option>
-                          <option value="mentions">Mentions & Announcements Only</option>
-                          <option value="none">Muted by Default</option>
-                        </select>
-                        <label className="flex items-center justify-between text-xs text-[#B3B3B3] cursor-pointer">
-                          <span>Enable Group Voice Room</span>
-                          <input
-                            type="checkbox"
-                            checked={voiceEnabled}
-                            onChange={(e) => setVoiceEnabled(e.target.checked)}
-                            className="w-4 h-4 accent-white"
-                          />
-                        </label>
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() =>
-                            void handlePatchSettings({
-                              default_notifications: defaultNotifications,
-                              voice_room_enabled: voiceEnabled,
-                            })
-                          }
-                          className="min-h-[40px] px-4 rounded-xl bg-white hover:bg-neutral-200 text-black text-xs font-semibold cursor-pointer"
-                        >
-                          Save Notification Defaults
-                        </button>
+                        <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">Default Alerts</span>
+                            <select
+                              value={defaultNotifications}
+                              onChange={(e) =>
+                                setDefaultNotifications(e.target.value as 'all' | 'mentions' | 'none')
+                              }
+                              className="bg-transparent text-sm text-[#A0A0A0] text-right focus:outline-none cursor-pointer"
+                            >
+                              <option value="all" className="bg-[#151515] text-white">All Messages</option>
+                              <option value="mentions" className="bg-[#151515] text-white">Mentions Only</option>
+                              <option value="none" className="bg-[#151515] text-white">Muted by Default</option>
+                            </select>
+                          </div>
+                          <label className="px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer">
+                            <span className="text-sm font-medium text-white">Enable Group Voice Room</span>
+                            <span className="relative inline-flex items-center shrink-0">
+                              <input
+                                type="checkbox"
+                                checked={voiceEnabled}
+                                onChange={(e) => setVoiceEnabled(e.target.checked)}
+                                className="sr-only peer"
+                              />
+                              <span className="w-11 h-6 rounded-full bg-[#303030] peer-checked:bg-white transition-colors" />
+                              <span className="absolute left-0.5 top-0.5 w-5 h-5 rounded-full bg-[#A0A0A0] peer-checked:bg-black peer-checked:translate-x-5 transition-transform" />
+                            </span>
+                          </label>
+                          <div className="p-3.5">
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() =>
+                                void handlePatchSettings({
+                                  default_notifications: defaultNotifications,
+                                  voice_room_enabled: voiceEnabled,
+                                })
+                              }
+                              className="w-full min-h-[44px] px-4 rounded-[16px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer"
+                            >
+                              Save Notification Defaults
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -3778,114 +4427,128 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
 
                 {/* 9. PRIVACY & SECURITY */}
                 {section === 'privacy' && (
-                  <div className="space-y-4">
-                    <div>
-                      <h3 className="font-display text-base font-bold text-white">
+                  <div className="space-y-5">
+                    <div className="px-1">
+                      <h3 className="text-xs font-semibold text-white">
                         Privacy, Discovery & Security
                       </h3>
-                      <p className="text-xs text-[#B3B3B3]">
+                      <p className="text-[11px] text-[#A0A0A0] mt-0.5">
                         Control who can discover, request to join, and post in this community.
                       </p>
                     </div>
 
-                    <div className="space-y-3 p-4 rounded-xl bg-[#111111] border border-[#292929] text-xs">
-                      <label className={`flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                      <label className={`px-4 py-3.5 flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
                         <div>
-                          <p className="font-semibold text-white">Public Community</p>
-                          <p className="text-[#777777]">Allow non-members to find and join</p>
+                          <p className="text-sm font-medium text-white">Public Community</p>
+                          <p className="text-xs text-[#A0A0A0] mt-0.5">Allow non-members to find and join</p>
                         </div>
-                        <input
-                          type="checkbox"
-                          checked={isPublic}
-                          disabled={!perms.manage_group_settings}
-                          onChange={(e) => setIsPublic(e.target.checked)}
-                          className="w-4 h-4 accent-white disabled:cursor-not-allowed"
-                        />
-                      </label>
-
-                      <label className={`flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
-                        <div>
-                          <p className="font-semibold text-white">Show in Community Discovery</p>
-                          <p className="text-[#777777]">Index this community in search & categories</p>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={discoverable}
-                          disabled={!perms.manage_group_settings}
-                          onChange={(e) => setDiscoverable(e.target.checked)}
-                          className="w-4 h-4 accent-white disabled:cursor-not-allowed"
-                        />
-                      </label>
-
-                      <label className={`flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
-                        <div>
-                          <p className="font-semibold text-white">Require Moderator Approval</p>
-                          <p className="text-[#777777]">New applicants wait in the Join Request queue</p>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={requireApproval}
-                          disabled={!perms.manage_group_settings}
-                          onChange={(e) => {
-                            setRequireApproval(e.target.checked);
-                            if (e.target.checked) setPrivacyLevel('approval');
-                          }}
-                          className="w-4 h-4 accent-white disabled:cursor-not-allowed"
-                        />
-                      </label>
-
-                      <label className={`flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
-                        <div>
-                          <p className="font-semibold text-white">Announcements-Only Mode</p>
-                          <p className="text-[#777777]">Only Owner, Admin, Moderator & Staff can post</p>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={announcementsOnly}
-                          disabled={!perms.manage_group_settings}
-                          onChange={(e) => setAnnouncementsOnly(e.target.checked)}
-                          className="w-4 h-4 accent-white disabled:cursor-not-allowed"
-                        />
-                      </label>
-
-                      <div className="pt-2 border-t border-[#292929] grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label className="block text-[#B3B3B3] mb-1">Access Mode</label>
-                          <select
-                            value={privacyLevel}
+                        <span className="relative inline-flex items-center shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={isPublic}
                             disabled={!perms.manage_group_settings}
-                            onChange={(e) =>
-                              setPrivacyLevel(e.target.value as 'open' | 'approval' | 'invite_only')
-                            }
-                            className="w-full min-h-[38px] px-3 rounded-lg bg-black border border-[#292929] text-white disabled:opacity-55 disabled:cursor-not-allowed"
-                          >
-                            <option value="open">Open Public</option>
-                            <option value="approval">Approval Required</option>
-                            <option value="invite_only">Invite-Only Private</option>
-                          </select>
-                        </div>
+                            onChange={(e) => setIsPublic(e.target.checked)}
+                            className="sr-only peer"
+                          />
+                          <span className="w-11 h-6 rounded-full bg-[#303030] peer-checked:bg-white transition-colors" />
+                          <span className="absolute left-0.5 top-0.5 w-5 h-5 rounded-full bg-[#A0A0A0] peer-checked:bg-black peer-checked:translate-x-5 transition-transform" />
+                        </span>
+                      </label>
 
+                      <label className={`px-4 py-3.5 flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
                         <div>
-                          <label className="block text-[#B3B3B3] mb-1">Slowmode Cooldown</label>
-                          <select
-                            value={slowmodeSeconds}
-                            disabled={!perms.manage_group_settings}
-                            onChange={(e) => setSlowmodeSeconds(Number(e.target.value))}
-                            className="w-full min-h-[38px] px-3 rounded-lg bg-black border border-[#292929] text-white disabled:opacity-55 disabled:cursor-not-allowed"
-                          >
-                            <option value={0}>Off</option>
-                            <option value={5}>5 seconds</option>
-                            <option value={15}>15 seconds</option>
-                            <option value={30}>30 seconds</option>
-                            <option value={60}>1 minute</option>
-                            <option value={300}>5 minutes</option>
-                          </select>
+                          <p className="text-sm font-medium text-white">Show in Community Discovery</p>
+                          <p className="text-xs text-[#A0A0A0] mt-0.5">Index this community in search & categories</p>
                         </div>
+                        <span className="relative inline-flex items-center shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={discoverable}
+                            disabled={!perms.manage_group_settings}
+                            onChange={(e) => setDiscoverable(e.target.checked)}
+                            className="sr-only peer"
+                          />
+                          <span className="w-11 h-6 rounded-full bg-[#303030] peer-checked:bg-white transition-colors" />
+                          <span className="absolute left-0.5 top-0.5 w-5 h-5 rounded-full bg-[#A0A0A0] peer-checked:bg-black peer-checked:translate-x-5 transition-transform" />
+                        </span>
+                      </label>
+
+                      <label className={`px-4 py-3.5 flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
+                        <div>
+                          <p className="text-sm font-medium text-white">Require Moderator Approval</p>
+                          <p className="text-xs text-[#A0A0A0] mt-0.5">New applicants wait in the Join Request queue</p>
+                        </div>
+                        <span className="relative inline-flex items-center shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={requireApproval}
+                            disabled={!perms.manage_group_settings}
+                            onChange={(e) => {
+                              setRequireApproval(e.target.checked);
+                              if (e.target.checked) setPrivacyLevel('approval');
+                            }}
+                            className="sr-only peer"
+                          />
+                          <span className="w-11 h-6 rounded-full bg-[#303030] peer-checked:bg-white transition-colors" />
+                          <span className="absolute left-0.5 top-0.5 w-5 h-5 rounded-full bg-[#A0A0A0] peer-checked:bg-black peer-checked:translate-x-5 transition-transform" />
+                        </span>
+                      </label>
+
+                      <label className={`px-4 py-3.5 flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
+                        <div>
+                          <p className="text-sm font-medium text-white">Announcements-Only Mode</p>
+                          <p className="text-xs text-[#A0A0A0] mt-0.5">Only Owner, Admin, Moderator & Staff can post</p>
+                        </div>
+                        <span className="relative inline-flex items-center shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={announcementsOnly}
+                            disabled={!perms.manage_group_settings}
+                            onChange={(e) => setAnnouncementsOnly(e.target.checked)}
+                            className="sr-only peer"
+                          />
+                          <span className="w-11 h-6 rounded-full bg-[#303030] peer-checked:bg-white transition-colors" />
+                          <span className="absolute left-0.5 top-0.5 w-5 h-5 rounded-full bg-[#A0A0A0] peer-checked:bg-black peer-checked:translate-x-5 transition-transform" />
+                        </span>
+                      </label>
+
+                      <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                        <span className="text-sm font-medium text-white shrink-0">Access Mode</span>
+                        <select
+                          value={privacyLevel}
+                          disabled={!perms.manage_group_settings}
+                          onChange={(e) =>
+                            setPrivacyLevel(e.target.value as 'open' | 'approval' | 'invite_only')
+                          }
+                          className="bg-transparent text-sm text-[#A0A0A0] text-right focus:outline-none disabled:opacity-55 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <option value="open" className="bg-[#151515] text-white">Open Public</option>
+                          <option value="approval" className="bg-[#151515] text-white">Approval Required</option>
+                          <option value="invite_only" className="bg-[#151515] text-white">Invite-Only Private</option>
+                        </select>
+                      </div>
+
+                      <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                        <span className="text-sm font-medium text-white shrink-0">Slowmode Cooldown</span>
+                        <select
+                          value={slowmodeSeconds}
+                          disabled={!perms.manage_group_settings}
+                          onChange={(e) => setSlowmodeSeconds(Number(e.target.value))}
+                          className="bg-transparent text-sm text-[#A0A0A0] text-right focus:outline-none disabled:opacity-55 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <option value={0} className="bg-[#151515] text-white">Off</option>
+                          <option value={5} className="bg-[#151515] text-white">5 seconds</option>
+                          <option value={15} className="bg-[#151515] text-white">15 seconds</option>
+                          <option value={30} className="bg-[#151515] text-white">30 seconds</option>
+                          <option value={60} className="bg-[#151515] text-white">1 minute</option>
+                          <option value={300} className="bg-[#151515] text-white">5 minutes</option>
+                        </select>
                       </div>
                     </div>
 
                     {!perms.manage_group_settings && (
-                      <p className="text-[11px] text-[#B3B3B3] bg-[#111111] border border-[#292929] rounded-xl px-3 py-2">
+                      <p className="text-xs text-[#A0A0A0] bg-[#151515] border border-[#303030] rounded-[18px] px-4 py-3">
                         Read-only view: only group owners or authorized admins can modify privacy and security settings.
                       </p>
                     )}
@@ -3904,7 +4567,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             slowmode_seconds: slowmodeSeconds,
                           })
                         }
-                        className="min-h-[42px] px-5 rounded-xl bg-white hover:bg-neutral-200 text-black text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        className="w-full min-h-[46px] px-5 rounded-[18px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer disabled:opacity-50"
                       >
                         {saving ? 'Saving...' : 'Save Privacy & Security'}
                       </button>
@@ -3915,183 +4578,202 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                 {/* 10. AUDIT LOG */}
                 {section === 'audit' && (
                   <div className="space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="font-display text-base font-bold text-white">
-                        Audit Log
-                      </h3>
+                    <div className="px-1 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h3 className="font-display text-base font-bold text-white">
+                          Audit Log
+                        </h3>
+                        <p className="text-xs text-[#A0A0A0] mt-0.5">
+                          Review recent moderation and settings activity.
+                        </p>
+                      </div>
                       <input
                         type="text"
                         value={auditFilter}
                         onChange={(e) => setAuditFilter(e.target.value)}
                         placeholder="Filter action or actor..."
-                        className="min-h-[36px] px-3 rounded-xl bg-black border border-[#292929] text-xs text-white focus:outline-none focus:border-white/30"
+                        className="min-h-[40px] px-3.5 rounded-[14px] bg-[#151515] border border-[#303030] text-xs text-white placeholder:text-[#A0A0A0]/60 focus:outline-none focus:border-white/40"
                       />
                     </div>
 
-                    {!perms.view_audit_log ? (
-                      <p className="text-xs text-[#777777]">
-                        You do not have permission to view this group&apos;s audit log.
-                      </p>
-                    ) : filteredAudits.length === 0 ? (
-                      <p className="text-xs text-[#777777]">No audit log entries yet.</p>
-                    ) : (
-                      <div className="space-y-2">
-                        {filteredAudits.map((log) => (
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                      {!perms.view_audit_log ? (
+                        <p className="px-4 py-6 text-xs text-[#A0A0A0] text-center">
+                          You do not have permission to view this group&apos;s audit log.
+                        </p>
+                      ) : filteredAudits.length === 0 ? (
+                        <p className="px-4 py-6 text-xs text-[#A0A0A0] text-center">
+                          No audit log entries yet.
+                        </p>
+                      ) : (
+                        filteredAudits.map((log) => (
                           <div
                             key={log.id}
-                            className="p-3 rounded-xl bg-[#111111] border border-[#292929] flex items-center justify-between gap-3 text-xs"
+                            className="px-4 py-3.5 flex items-center justify-between gap-3 text-xs"
                           >
                             <div className="min-w-0">
-                              <p className="font-semibold text-white truncate">
+                              <p className="text-sm font-medium text-white truncate">
                                 {log.actor?.display_name || 'Member'} ·{' '}
-                                <span className="text-white">
-                                  {log.action.replace(/_/g, ' ')}
-                                </span>
+                                {log.action.replace(/_/g, ' ')}
                               </p>
-                              <p className="text-[11px] text-[#777777] truncate">
+                              <p className="text-[11px] text-[#A0A0A0] truncate mt-0.5">
                                 Target: {log.target_type}
                               </p>
                             </div>
-                            <span className="text-[11px] font-mono-tabular text-[#777777] shrink-0">
+                            <span className="text-[11px] font-mono-tabular text-[#A0A0A0] shrink-0">
                               {new Date(log.created_at).toLocaleString()}
                             </span>
                           </div>
-                        ))}
-                      </div>
-                    )}
+                        ))
+                      )}
+                    </div>
                   </div>
                 )}
 
                 {/* 11. DANGER ZONE */}
                 {section === 'danger' && (
-                  <div className="space-y-4">
-                    <div>
-                      <h3 className="font-display text-base font-bold text-white">
+                  <div className="space-y-5">
+                    <div className="px-1">
+                      <h3 className="text-xs font-semibold text-white">
                         Danger Zone
                       </h3>
-                      <p className="text-xs text-[#B3B3B3]">
-                        Leave the community, transfer ownership, or permanently delete the group.
+                      <p className="text-[11px] text-[#A0A0A0] mt-0.5">
+                        Leave the community, transfer ownership, or permanently delete the server.
                       </p>
                     </div>
 
-                    <div className="p-4 rounded-xl bg-[#111111] border border-[#292929] space-y-2">
-                      <p className="text-xs font-semibold text-white">Leave Group</p>
-                      <p className="text-[11px] text-[#777777]">
-                        {isOwner
-                          ? 'You are the owner. Transfer ownership below or delete the group to leave.'
-                          : 'You will no longer receive messages from this group.'}
-                      </p>
-                      <button
-                        type="button"
-                        disabled={isOwner || saving}
-                        onClick={async () => {
-                          setSaving(true);
-                          setBannerError(null);
-                          try {
-                            await onLeaveGroup(effectiveGroup.id);
-                            onClose();
-                          } catch (err) {
-                            setBannerError(api.extractApiErrorMessage(err));
-                          } finally {
-                            setSaving(false);
-                          }
-                        }}
-                        className="min-h-[40px] px-4 rounded-xl bg-black border border-white/25 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-                      >
-                        <LogOut className="w-3.5 h-3.5" />
-                        Leave Group
-                      </button>
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                      <div className="px-4 py-3.5">
+                        <p className="text-sm font-medium text-white">Leave Group</p>
+                        <p className="text-xs text-[#A0A0A0] mt-0.5">
+                          {isOwner
+                            ? 'You are the owner. Transfer ownership below or delete the group to leave.'
+                            : 'You will no longer receive messages from this group.'}
+                        </p>
+                      </div>
+                      <div className="p-3.5">
+                        <button
+                          type="button"
+                          disabled={isOwner || saving}
+                          onClick={async () => {
+                            setSaving(true);
+                            setBannerError(null);
+                            try {
+                              await onLeaveGroup(effectiveGroup.id);
+                              onClose();
+                            } catch (err) {
+                              setBannerError(api.extractApiErrorMessage(err));
+                            } finally {
+                              setSaving(false);
+                            }
+                          }}
+                          className="w-full min-h-[44px] px-4 rounded-[16px] bg-[#1E1E1E] border border-[#303030] text-white text-sm font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+                        >
+                          <LogOut className="w-4 h-4" />
+                          Leave Group
+                        </button>
+                      </div>
                     </div>
 
                     {isOwner && (
                       <>
-                        <div className="p-4 rounded-xl bg-[#111111] border border-[#292929] space-y-3">
-                          <p className="text-xs font-semibold text-white">Transfer Ownership</p>
-                          <div className="flex flex-wrap gap-2">
-                            <select
-                              value={transferTargetId}
-                              onChange={(e) => setTransferTargetId(e.target.value)}
-                              className="flex-1 min-w-[180px] min-h-[40px] px-3 rounded-xl bg-black border border-[#292929] text-xs text-white"
-                            >
-                              <option value="">Select new owner...</option>
-                              {members
-                                .filter((m) => m.user_id !== currentUserId)
-                                .map((m) => (
-                                  <option key={m.user_id} value={m.user_id}>
-                                    {m.profile?.display_name || m.user_id} ({m.role})
-                                  </option>
-                                ))}
-                            </select>
-                            <button
-                              type="button"
-                              disabled={!transferTargetId || saving}
-                              onClick={async () => {
-                                if (!transferTargetId) return;
-                                setSaving(true);
-                                try {
-                                  await api.transferGroupOwnership(
-                                    effectiveGroup.id,
-                                    transferTargetId
-                                  );
-                                  setTransferTargetId('');
-                                  await notifySaved('Ownership transferred.');
-                                } catch (err) {
-                                  setBannerError(api.extractApiErrorMessage(err));
-                                } finally {
-                                  setSaving(false);
-                                }
-                              }}
-                              className="min-h-[40px] px-4 rounded-xl bg-white text-black text-xs font-bold cursor-pointer disabled:opacity-45"
-                            >
-                              Transfer Ownership
-                            </button>
+                        <div className="space-y-2">
+                          <p className="px-1 text-xs font-semibold text-white">Transfer Ownership</p>
+                          <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                            <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                              <span className="text-sm font-medium text-white shrink-0">New Owner</span>
+                              <select
+                                value={transferTargetId}
+                                onChange={(e) => setTransferTargetId(e.target.value)}
+                                className="flex-1 min-w-0 bg-transparent text-sm text-[#A0A0A0] text-right focus:outline-none cursor-pointer"
+                              >
+                                <option value="" className="bg-[#151515] text-white">Select member...</option>
+                                {members
+                                  .filter((m) => m.user_id !== currentUserId)
+                                  .map((m) => (
+                                    <option key={m.user_id} value={m.user_id} className="bg-[#151515] text-white">
+                                      {m.profile?.display_name || m.user_id} ({m.role})
+                                    </option>
+                                  ))}
+                              </select>
+                            </div>
+                            <div className="p-3.5">
+                              <button
+                                type="button"
+                                disabled={!transferTargetId || saving}
+                                onClick={async () => {
+                                  if (!transferTargetId) return;
+                                  setSaving(true);
+                                  try {
+                                    await api.transferGroupOwnership(
+                                      effectiveGroup.id,
+                                      transferTargetId
+                                    );
+                                    setTransferTargetId('');
+                                    await notifySaved('Ownership transferred.');
+                                  } catch (err) {
+                                    setBannerError(api.extractApiErrorMessage(err));
+                                  } finally {
+                                    setSaving(false);
+                                  }
+                                }}
+                                className="w-full min-h-[44px] px-4 rounded-[16px] bg-white text-black text-sm font-bold cursor-pointer disabled:opacity-45"
+                              >
+                                Transfer Ownership
+                              </button>
+                            </div>
                           </div>
                         </div>
 
-                        <div className="p-4 rounded-xl bg-white/10 border border-white/25 space-y-3">
-                          <p className="text-xs font-bold text-white">
-                            Delete Group Permanently
-                          </p>
-                          <p className="text-[11px] text-[#B3B3B3]">
-                            Type{' '}
-                            <span className="font-mono-tabular text-white font-semibold">
-                              {effectiveGroup.name}
-                            </span>{' '}
-                            to confirm permanent deletion of all channels and messages.
-                          </p>
-                          <div className="flex flex-wrap gap-2">
-                            <input
-                              type="text"
-                              value={deleteConfirmName}
-                              onChange={(e) => setDeleteConfirmName(e.target.value)}
-                              placeholder={effectiveGroup.name || 'Group name'}
-                              className="flex-1 min-w-[180px] min-h-[40px] px-3 rounded-xl bg-black border border-white/25 text-xs text-white focus:outline-none focus:border-white/25"
-                            />
-                            <button
-                              type="button"
-                              disabled={
-                                saving ||
-                                deleteConfirmName.trim() !== (effectiveGroup.name || '').trim()
-                              }
-                              onClick={async () => {
-                                setSaving(true);
-                                try {
-                                  await api.deleteGroupCommunity(
-                                    effectiveGroup.id,
-                                    deleteConfirmName.trim()
-                                  );
-                                  await onDeleteGroup?.(effectiveGroup.id);
-                                  onClose();
-                                } catch (err) {
-                                  setBannerError(api.extractApiErrorMessage(err));
-                                } finally {
-                                  setSaving(false);
+                        <div className="space-y-2">
+                          <p className="px-1 text-xs font-semibold text-white">Delete Group Permanently</p>
+                          <div className="rounded-[20px] bg-[#151515] border border-white/25 divide-y divide-[#303030] overflow-hidden">
+                            <div className="px-4 py-3.5">
+                              <p className="text-xs text-[#A0A0A0]">
+                                Type{' '}
+                                <span className="font-mono-tabular text-white font-semibold">
+                                  {effectiveGroup.name}
+                                </span>{' '}
+                                to confirm permanent deletion of all channels and messages.
+                              </p>
+                            </div>
+                            <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                              <span className="text-sm font-medium text-white shrink-0">Confirm Name</span>
+                              <input
+                                type="text"
+                                value={deleteConfirmName}
+                                onChange={(e) => setDeleteConfirmName(e.target.value)}
+                                placeholder={effectiveGroup.name || 'Group name'}
+                                className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
+                              />
+                            </div>
+                            <div className="p-3.5">
+                              <button
+                                type="button"
+                                disabled={
+                                  saving ||
+                                  deleteConfirmName.trim() !== (effectiveGroup.name || '').trim()
                                 }
-                              }}
-                              className="min-h-[40px] px-4 rounded-xl bg-white text-black text-xs font-bold cursor-pointer disabled:opacity-40"
-                            >
-                              Delete Group
-                            </button>
+                                onClick={async () => {
+                                  setSaving(true);
+                                  try {
+                                    await api.deleteGroupCommunity(
+                                      effectiveGroup.id,
+                                      deleteConfirmName.trim()
+                                    );
+                                    await onDeleteGroup?.(effectiveGroup.id);
+                                    onClose();
+                                  } catch (err) {
+                                    setBannerError(api.extractApiErrorMessage(err));
+                                  } finally {
+                                    setSaving(false);
+                                  }
+                                }}
+                                className="w-full min-h-[44px] px-4 rounded-[16px] bg-white text-black text-sm font-bold cursor-pointer disabled:opacity-40"
+                              >
+                                Delete Group
+                              </button>
+                            </div>
                           </div>
                         </div>
                       </>
@@ -4104,11 +4786,11 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                   <div className="space-y-4">
                     <div>
                       <h3 className="font-display text-lg font-bold text-white">Integrations</h3>
-                      <p className="text-xs text-neutral-400 mt-0.5">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5">
                         Built-in commands, invite links, and voice integration for this community.
                       </p>
                     </div>
-                    <div className="rounded-[20px] bg-[#121215] divide-y divide-white/[0.07] overflow-hidden">
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
                       {[
                         { cmd: '/help', desc: 'List available community commands' },
                         { cmd: '/invite', desc: 'Share the active invite link' },
@@ -4120,7 +4802,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         <div key={item.cmd} className="px-4 py-3.5 flex items-center justify-between gap-3">
                           <div className="min-w-0">
                             <p className="text-sm font-mono font-semibold text-white truncate">{item.cmd}</p>
-                            <p className="text-xs text-neutral-400 mt-0.5">{item.desc}</p>
+                            <p className="text-xs text-[#A0A0A0] mt-0.5">{item.desc}</p>
                           </div>
                           <button
                             type="button"
@@ -4140,11 +4822,11 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                   <div className="space-y-4">
                     <div>
                       <h3 className="font-display text-lg font-bold text-white">Server Tag</h3>
-                      <p className="text-xs text-neutral-400 mt-0.5">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5">
                         Short uppercase badge displayed beside your community name.
                       </p>
                     </div>
-                    <div className="rounded-[20px] bg-[#121215] p-5 space-y-4">
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-5 space-y-4">
                       <div className="flex items-center gap-3 p-3.5 rounded-[16px] bg-black/50">
                         <span className="text-sm font-semibold text-white">{effectiveGroup.name}</span>
                         {serverTag.trim() && (
@@ -4160,7 +4842,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         disabled={!canEditCommunity}
                         onChange={(e) => setServerTag(e.target.value.toUpperCase())}
                         placeholder="e.g. FLICK"
-                        className="w-full h-11 px-4 rounded-[14px] bg-[#1B1B20] text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:ring-1 focus:ring-white/40"
+                        className="w-full h-11 px-4 rounded-[14px] bg-[#1E1E1E] text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:ring-1 focus:ring-white/40"
                       />
                       {canEditCommunity && (
                         <button
@@ -4181,18 +4863,18 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                   <div className="space-y-4">
                     <div>
                       <h3 className="font-display text-lg font-bold text-white">Server Template</h3>
-                      <p className="text-xs text-neutral-400 mt-0.5">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5">
                         Define the structure and visual preset used for this community.
                       </p>
                     </div>
-                    <div className="rounded-[20px] bg-[#121215] p-5 space-y-4">
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-5 space-y-4">
                       <div>
-                        <label className="block text-xs text-neutral-400 mb-1.5">Community Template</label>
+                        <label className="block text-xs text-[#A0A0A0] mb-1.5">Community Template</label>
                         <select
                           value={serverTemplate}
                           disabled={!canEditCommunity}
                           onChange={(e) => setServerTemplate(e.target.value)}
-                          className="w-full h-11 px-4 rounded-[14px] bg-[#1B1B20] text-sm text-white"
+                          className="w-full h-11 px-4 rounded-[14px] bg-[#1E1E1E] text-sm text-white"
                         >
                           <option value="tiktok">TikTok-style Community</option>
                           <option value="friends">Friends Group Chat</option>
@@ -4203,12 +4885,12 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         </select>
                       </div>
                       <div>
-                        <label className="block text-xs text-neutral-400 mb-1.5">Theme Preset</label>
+                        <label className="block text-xs text-[#A0A0A0] mb-1.5">Theme Preset</label>
                         <select
                           value={themePreset}
                           disabled={!canEditCommunity}
                           onChange={(e) => setThemePreset(e.target.value)}
-                          className="w-full h-11 px-4 rounded-[14px] bg-[#1B1B20] text-sm text-white"
+                          className="w-full h-11 px-4 rounded-[14px] bg-[#1E1E1E] text-sm text-white"
                         >
                           <option value="monochrome">Monochrome Black</option>
                           <option value="obsidian">Obsidian Matte</option>
@@ -4237,63 +4919,71 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
 
                 {/* EMOJI & STICKERS */}
                 {(section === 'emoji' || section === 'stickers') && (
-                  <div className="space-y-4">
-                    <div>
-                      <h3 className="font-display text-lg font-bold text-white">
+                  <div className="space-y-5">
+                    <div className="px-1">
+                      <h3 className="font-display text-base font-bold text-white">
                         {section === 'emoji' ? 'Custom Emoji' : 'Custom Stickers'}
                       </h3>
-                      <p className="text-xs text-neutral-400 mt-0.5">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5 leading-relaxed">
                         Manage custom {section === 'emoji' ? 'emojis' : 'stickers'} available in this community.
                       </p>
                     </div>
                     {(isOwner || perms.manage_community || perms.edit_group_info) && (
-                      <div className="rounded-[20px] bg-[#121215] p-4 space-y-3">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                        <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                          <span className="text-sm font-medium text-white shrink-0">
+                            {section === 'emoji' ? 'Emoji Name' : 'Sticker Name'}
+                          </span>
                           <input
                             type="text"
                             value={newExprName}
                             onChange={(e) => setNewExprName(e.target.value)}
-                            placeholder={section === 'emoji' ? 'Emoji name' : 'Sticker name'}
-                            className="h-10 px-3.5 rounded-[14px] bg-[#1B1B20] text-sm text-white placeholder:text-neutral-500"
+                            placeholder={section === 'emoji' ? 'e.g. wave' : 'e.g. gg'}
+                            className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
                           />
+                        </div>
+                        <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                          <span className="text-sm font-medium text-white shrink-0">Image URL</span>
                           <input
                             type="url"
                             value={newExprUrl}
                             onChange={(e) => setNewExprUrl(e.target.value)}
-                            placeholder="https://... image URL"
-                            className="h-10 px-3.5 rounded-[14px] bg-[#1B1B20] text-sm text-white placeholder:text-neutral-500"
+                            placeholder="https://..."
+                            className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
                           />
                         </div>
-                        <button
-                          type="button"
-                          disabled={saving || !newExprName.trim() || !newExprUrl.trim()}
-                          onClick={async () => {
-                            setSaving(true);
-                            setBannerError(null);
-                            try {
-                              await api.createCommunityExpression(effectiveGroup.id, {
-                                kind: section === 'emoji' ? 'emoji' : 'sticker',
-                                name: newExprName.trim(),
-                                media_url: newExprUrl.trim(),
-                              });
-                              setNewExprName('');
-                              setNewExprUrl('');
-                              await notifySaved(section === 'emoji' ? 'Emoji added.' : 'Sticker added.');
-                            } catch (err) {
-                              setBannerError(api.extractApiErrorMessage(err));
-                            } finally {
-                              setSaving(false);
-                            }
-                          }}
-                          className="h-10 px-4 rounded-full bg-white text-black text-xs font-semibold cursor-pointer disabled:opacity-45"
-                        >
-                          + Add {section === 'emoji' ? 'Emoji' : 'Sticker'}
-                        </button>
+                        <div className="p-3.5">
+                          <button
+                            type="button"
+                            disabled={saving || !newExprName.trim() || !newExprUrl.trim()}
+                            onClick={async () => {
+                              setSaving(true);
+                              setBannerError(null);
+                              try {
+                                await api.createCommunityExpression(effectiveGroup.id, {
+                                  kind: section === 'emoji' ? 'emoji' : 'sticker',
+                                  name: newExprName.trim(),
+                                  media_url: newExprUrl.trim(),
+                                });
+                                setNewExprName('');
+                                setNewExprUrl('');
+                                await notifySaved(section === 'emoji' ? 'Emoji added.' : 'Sticker added.');
+                              } catch (err) {
+                                setBannerError(api.extractApiErrorMessage(err));
+                              } finally {
+                                setSaving(false);
+                              }
+                            }}
+                            className="w-full min-h-[44px] px-4 rounded-[16px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer disabled:opacity-45"
+                          >
+                            + Add {section === 'emoji' ? 'Emoji' : 'Sticker'}
+                          </button>
+                        </div>
                       </div>
                     )}
-                    <div className="rounded-[20px] bg-[#121215] p-4">
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-4">
                       {expressionsList.filter((e) => e.kind === (section === 'emoji' ? 'emoji' : 'sticker')).length === 0 ? (
-                        <p className="text-xs text-neutral-400 text-center py-4">
+                        <p className="text-xs text-[#A0A0A0] text-center py-4">
                           No custom {section === 'emoji' ? 'emojis' : 'stickers'} uploaded yet.
                         </p>
                       ) : (
@@ -4303,7 +4993,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             .map((expr) => (
                               <div
                                 key={expr.id}
-                                className="p-2.5 rounded-[16px] bg-[#1B1B20] flex items-center gap-2.5"
+                                className="p-2.5 rounded-[16px] bg-[#1E1E1E] border border-[#303030] flex items-center gap-2.5"
                               >
                                 <img
                                   src={expr.media_url}
@@ -4327,7 +5017,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                         setSaving(false);
                                       }
                                     }}
-                                    className="text-neutral-400 hover:text-white cursor-pointer"
+                                    className="text-[#A0A0A0] hover:text-white cursor-pointer"
                                   >
                                     <Trash2 className="w-4 h-4" />
                                   </button>
@@ -4345,11 +5035,11 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                   <div className="space-y-4">
                     <div>
                       <h3 className="font-display text-lg font-bold text-white">AutoMod</h3>
-                      <p className="text-xs text-neutral-400 mt-0.5">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5">
                         Automatically filter spam, scams, and blocked terms before they disrupt chat.
                       </p>
                     </div>
-                    <div className="rounded-[20px] bg-[#121215] divide-y divide-white/[0.07] overflow-hidden">
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
                       <button
                         type="button"
                         role="switch"
@@ -4360,9 +5050,9 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       >
                         <div>
                           <p className="text-[15px] font-medium text-white">Enable AutoMod</p>
-                          <p className="text-xs text-neutral-400">Screen messages for blocked words</p>
+                          <p className="text-xs text-[#A0A0A0]">Screen messages for blocked words</p>
                         </div>
-                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${automodEnabled ? 'bg-white justify-end' : 'bg-[#2C2C33] justify-start'}`}>
+                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${automodEnabled ? 'bg-white justify-end' : 'bg-[#1E1E1E] justify-start'}`}>
                           <span className={`w-6 h-6 rounded-full ${automodEnabled ? 'bg-black' : 'bg-neutral-400'}`} />
                         </span>
                       </button>
@@ -4376,21 +5066,21 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       >
                         <div>
                           <p className="text-[15px] font-medium text-white">Anti-Spam Protection</p>
-                          <p className="text-xs text-neutral-400">Throttle repeated rapid messages</p>
+                          <p className="text-xs text-[#A0A0A0]">Throttle repeated rapid messages</p>
                         </div>
-                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${automodAntiSpam ? 'bg-white justify-end' : 'bg-[#2C2C33] justify-start'}`}>
+                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${automodAntiSpam ? 'bg-white justify-end' : 'bg-[#1E1E1E] justify-start'}`}>
                           <span className={`w-6 h-6 rounded-full ${automodAntiSpam ? 'bg-black' : 'bg-neutral-400'}`} />
                         </span>
                       </button>
                       <div className="p-4 space-y-3">
-                        <label className="block text-xs text-neutral-400">Blocked Words (comma separated)</label>
+                        <label className="block text-xs text-[#A0A0A0]">Blocked Words (comma separated)</label>
                         <input
                           type="text"
                           value={automodBlockedWordsInput}
                           disabled={!canManageAutoMod}
                           onChange={(e) => setAutomodBlockedWordsInput(e.target.value)}
                           placeholder="spam, scam, phishing"
-                          className="w-full h-11 px-4 rounded-[14px] bg-[#1B1B20] text-sm text-white placeholder:text-neutral-500"
+                          className="w-full h-11 px-4 rounded-[14px] bg-[#1E1E1E] text-sm text-white placeholder:text-neutral-500"
                         />
                         {canManageAutoMod && (
                           <button
@@ -4426,13 +5116,13 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       <h3 className="font-display text-lg font-bold text-white">
                         Bans ({bansList.length})
                       </h3>
-                      <p className="text-xs text-neutral-400 mt-0.5">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5">
                         Review accounts currently banned from joining this community.
                       </p>
                     </div>
-                    <div className="rounded-[20px] bg-[#121215] divide-y divide-white/[0.07] overflow-hidden">
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
                       {bansList.length === 0 ? (
-                        <p className="px-4 py-6 text-xs text-neutral-400 text-center">
+                        <p className="px-4 py-6 text-xs text-[#A0A0A0] text-center">
                           No banned users in this community.
                         </p>
                       ) : (
@@ -4442,7 +5132,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                               <p className="text-sm font-medium text-white truncate">
                                 {ban.profile?.display_name || ban.user_id}
                               </p>
-                              <p className="text-xs text-neutral-400 truncate mt-0.5">
+                              <p className="text-xs text-[#A0A0A0] truncate mt-0.5">
                                 {ban.reason || 'No reason provided'}
                               </p>
                             </div>
@@ -4479,11 +5169,11 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                   <div className="space-y-4">
                     <div>
                       <h3 className="font-display text-lg font-bold text-white">Community Rules</h3>
-                      <p className="text-xs text-neutral-400 mt-0.5">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5">
                         Guidelines displayed when members run /rules or join the community.
                       </p>
                     </div>
-                    <div className="rounded-[20px] bg-[#121215] p-5 space-y-4">
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-5 space-y-4">
                       <textarea
                         rows={6}
                         maxLength={2000}
@@ -4491,7 +5181,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         disabled={!canEditCommunity}
                         onChange={(e) => setMemberRules(e.target.value)}
                         placeholder={'1. Be respectful\n2. No spam\n3. Stay on topic'}
-                        className="w-full p-4 rounded-[16px] bg-[#1B1B20] text-sm text-white placeholder:text-neutral-500 resize-none"
+                        className="w-full p-4 rounded-[16px] bg-[#1E1E1E] text-sm text-white placeholder:text-neutral-500 resize-none"
                       />
                       {canEditCommunity && (
                         <button
@@ -4512,11 +5202,11 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                   <div className="space-y-4">
                     <div>
                       <h3 className="font-display text-lg font-bold text-white">Welcome Screen</h3>
-                      <p className="text-xs text-neutral-400 mt-0.5">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5">
                         Greeting message shown to new members arriving in your community.
                       </p>
                     </div>
-                    <div className="rounded-[20px] bg-[#121215] p-5 space-y-4">
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-5 space-y-4">
                       <textarea
                         rows={4}
                         maxLength={500}
@@ -4524,7 +5214,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         disabled={!canEditCommunity}
                         onChange={(e) => setWelcomeMessage(e.target.value)}
                         placeholder="Welcome to our community! Pick a channel to start chatting."
-                        className="w-full p-4 rounded-[16px] bg-[#1B1B20] text-sm text-white placeholder:text-neutral-500 resize-none"
+                        className="w-full p-4 rounded-[16px] bg-[#1E1E1E] text-sm text-white placeholder:text-neutral-500 resize-none"
                       />
                       {canEditCommunity && (
                         <button
@@ -4545,11 +5235,11 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                   <div className="space-y-4">
                     <div>
                       <h3 className="font-display text-lg font-bold text-white">Discovery</h3>
-                      <p className="text-xs text-neutral-400 mt-0.5">
+                      <p className="text-xs text-[#A0A0A0] mt-0.5">
                         Control whether players can find and request to join this community.
                       </p>
                     </div>
-                    <div className="rounded-[20px] bg-[#121215] divide-y divide-white/[0.07] overflow-hidden">
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
                       <button
                         type="button"
                         role="switch"
@@ -4560,9 +5250,9 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       >
                         <div>
                           <p className="text-[15px] font-medium text-white">Public Community</p>
-                          <p className="text-xs text-neutral-400">Allow open joining via invite or search</p>
+                          <p className="text-xs text-[#A0A0A0]">Allow open joining via invite or search</p>
                         </div>
-                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${isPublic ? 'bg-white justify-end' : 'bg-[#2C2C33] justify-start'}`}>
+                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${isPublic ? 'bg-white justify-end' : 'bg-[#1E1E1E] justify-start'}`}>
                           <span className={`w-6 h-6 rounded-full ${isPublic ? 'bg-black' : 'bg-neutral-400'}`} />
                         </span>
                       </button>
@@ -4576,9 +5266,9 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       >
                         <div>
                           <p className="text-[15px] font-medium text-white">Show in Discovery</p>
-                          <p className="text-xs text-neutral-400">List this community in the Discover tab</p>
+                          <p className="text-xs text-[#A0A0A0]">List this community in the Discover tab</p>
                         </div>
-                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${discoverable ? 'bg-white justify-end' : 'bg-[#2C2C33] justify-start'}`}>
+                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${discoverable ? 'bg-white justify-end' : 'bg-[#1E1E1E] justify-start'}`}>
                           <span className={`w-6 h-6 rounded-full ${discoverable ? 'bg-black' : 'bg-neutral-400'}`} />
                         </span>
                       </button>
@@ -4592,19 +5282,19 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       >
                         <div>
                           <p className="text-[15px] font-medium text-white">Require Join Approval</p>
-                          <p className="text-xs text-neutral-400">Staff review new join requests</p>
+                          <p className="text-xs text-[#A0A0A0]">Staff review new join requests</p>
                         </div>
-                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${requireApproval ? 'bg-white justify-end' : 'bg-[#2C2C33] justify-start'}`}>
+                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${requireApproval ? 'bg-white justify-end' : 'bg-[#1E1E1E] justify-start'}`}>
                           <span className={`w-6 h-6 rounded-full ${requireApproval ? 'bg-black' : 'bg-neutral-400'}`} />
                         </span>
                       </button>
                       <div className="p-4 space-y-3">
-                        <label className="block text-xs text-neutral-400">Discovery Category</label>
+                        <label className="block text-xs text-[#A0A0A0]">Discovery Category</label>
                         <select
                           value={category}
                           disabled={!canEditCommunity}
                           onChange={(e) => setCategory(e.target.value)}
-                          className="w-full h-11 px-4 rounded-[14px] bg-[#1B1B20] text-sm text-white"
+                          className="w-full h-11 px-4 rounded-[14px] bg-[#1E1E1E] text-sm text-white"
                         >
                           {GROUP_CATEGORIES.map((cat) => (
                             <option key={cat} value={cat}>{cat}</option>
@@ -4652,6 +5342,23 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
           }}
         />
       )}
+      <CompactHexColorPicker
+        open={newRoleColorPickerOpen}
+        value={isValidHexColor(newRoleColor) ? newRoleColor : '#FFFFFF'}
+        previewName={newRoleName.trim() || 'New Role'}
+        onClose={() => setNewRoleColorPickerOpen(false)}
+        onSave={(hex) => setNewRoleColor(hex)}
+      />
+      <CompactHexColorPicker
+        open={editRoleColorPickerOpen}
+        value={isValidHexColor(editRoleColor) ? editRoleColor : '#FFFFFF'}
+        previewName={editRoleName.trim() || 'Role'}
+        onClose={() => setEditRoleColorPickerOpen(false)}
+        onSave={(hex) => {
+          setEditRoleColor(hex);
+          setEditRoleDirty(true);
+        }}
+      />
     </AnimatePresence>
   );
 };

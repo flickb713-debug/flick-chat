@@ -8,8 +8,11 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { cert, getApps as getAdminApps, initializeApp as initializeAdminApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { SignJWT } from 'jose';
+import { createCoinsRouter } from './server/coinsRouter.ts';
 import { createGroupsRouter } from './server/groupsRouter.ts';
 import { createMediaRouter } from './server/mediaRouter.ts';
+import { createOwnerRouter } from './server/ownerRouter.ts';
+import { createSettingsRouter } from './server/settingsRouter.ts';
 import { createShardsRouter } from './server/shardsRouter.ts';
 import { createShopRouter } from './server/shopRouter.ts';
 import { findCountryByCode } from './src/data/countries.ts';
@@ -2542,6 +2545,71 @@ export function createApiRouter(
       resolveSupabaseAdmin,
     })
   );
+
+  router.use(
+    '/settings',
+    createSettingsRouter({
+      authMiddleware,
+      resolveSupabaseAdmin,
+      hasFirebaseAdminCredential: () => adminCredentialLoaded,
+    })
+  );
+
+  router.use(
+    '/coins',
+    createCoinsRouter({
+      authMiddleware,
+      resolveSupabaseAdmin,
+    })
+  );
+
+  router.use(
+    '/owner',
+    createOwnerRouter({
+      authMiddleware,
+      resolveSupabaseAdmin,
+      hasFirebaseAdminCredential: () => adminCredentialLoaded,
+      isVerifiedOwner: isVerifiedPrimeFlickOwner,
+    })
+  );
+
+  router.get('/app-status', async (_req: Request, res: Response) => {
+    try {
+      const supabaseAdmin = resolveSupabaseAdmin();
+      if (!supabaseAdmin) {
+        res.json({
+          maintenance_mode: false,
+          announcement_enabled: false,
+          announcement_banner: '',
+          group_creation_enabled: true,
+          registration_enabled: true,
+        });
+        return;
+      }
+      const { data } = await supabaseAdmin
+        .from('app_config')
+        .select('maintenance_mode, maintenance_message, announcement_enabled, announcement_banner, group_creation_enabled, registration_enabled, feature_flags')
+        .eq('id', 'global')
+        .maybeSingle();
+      res.json(
+        data ?? {
+          maintenance_mode: false,
+          announcement_enabled: false,
+          announcement_banner: '',
+          group_creation_enabled: true,
+          registration_enabled: true,
+        }
+      );
+    } catch {
+      res.json({
+        maintenance_mode: false,
+        announcement_enabled: false,
+        announcement_banner: '',
+        group_creation_enabled: true,
+        registration_enabled: true,
+      });
+    }
+  });
 
   router.use((_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });

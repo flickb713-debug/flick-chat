@@ -40,6 +40,9 @@ import { ChangeAvatarDecorationSheet } from './ChangeAvatarDecorationSheet';
 import { ChangeProfileEffectSheet } from './ChangeProfileEffectSheet';
 import { NavBoxCard } from './NavBoxCard';
 import { ProfileEffectOverlay } from './ProfileEffectOverlay';
+import { SettingsSystem, type SettingsPageId } from './settings/SettingsSystem';
+import { OwnerPanelDashboard } from './OwnerPanel/OwnerPanelDashboard';
+import { SwitchAccountModal, saveAccountToStorage, setSwitchAccountHint } from './SwitchAccountModal';
 import type { ShopSubView } from './ShopView';
 import {
   DEFAULT_AVATAR_DECORATIONS,
@@ -54,6 +57,7 @@ import {
   pickNativeImageAsFile,
   registerPushNotifications,
 } from '../lib/capacitorBridge';
+import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { isSafeMediaUrl } from '../lib/validation';
 import { extractApiErrorMessage } from '../services/flickApi';
 import type {
@@ -113,6 +117,7 @@ interface ProfileViewProps {
   onToggleDeveloperMode?: (next: boolean) => void;
   onUpdateMotionPrefs: (next: MotionPreferences) => void;
   onOpenShop?: (initialView?: ShopSubView, decorationId?: string | null) => void;
+  onOpenCoinCenter?: () => void;
   onOpenShards?: () => void;
   onSelectAvatarPreset?: (avatarUrl: string) => Promise<void>;
   onEquipDecoration?: (decorationId: string | null) => Promise<void>;
@@ -143,6 +148,9 @@ interface ProfileViewProps {
   onCancelFriendRequest?: (friendshipId: string) => Promise<void>;
   onStartDm?: (targetUserId: string) => Promise<void>;
   onOpenFriendProfile?: (profile: Profile) => void;
+  onProfileUpdated?: (profile: Profile) => void;
+  onSaveCountry?: (country: string, countryCode: string) => Promise<void>;
+  onOpenGroups?: () => void;
 }
 
 const SETTINGS_SECTIONS: Array<{
@@ -222,6 +230,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onToggleDeveloperMode,
   onUpdateMotionPrefs,
   onOpenShop,
+  onOpenCoinCenter,
   onOpenShards,
   onSelectAvatarPreset,
   onEquipDecoration,
@@ -240,6 +249,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onCancelFriendRequest,
   onStartDm,
   onOpenFriendProfile,
+  onProfileUpdated,
+  onSaveCountry,
+  onOpenGroups,
 }) => {
   const [view, setView] = useState<ProfileSubView>(initialSubView);
   const [editReturnTo, setEditReturnTo] = useState<'overview' | 'settings'>('overview');
@@ -272,6 +284,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   );
 
   const [saving, setSaving] = useState(false);
+  const [showOwnerPanel, setShowOwnerPanel] = useState(false);
+  const [showSwitchAccount, setShowSwitchAccount] = useState(false);
+
+  useEffect(() => {
+    if (profile?.id) {
+      saveAccountToStorage({
+        id: profile.id,
+        email: profile.email || '',
+        displayName: profile.display_name,
+        username: profile.username || '',
+        avatarUrl: profile.avatar_url,
+      });
+    }
+  }, [profile]);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadingBanner, setUploadingBanner] = useState(false);
   const [stagedBannerFile, setStagedBannerFile] = useState<File | null>(null);
@@ -382,7 +408,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const activeProfileEffect =
     profileEffectsCatalog.find((e) => e.id === activeProfileEffectId) ??
     getProfileEffectMeta(activeProfileEffectId);
-  const ownedCatalogItems = shopCatalog.filter((item) => ownedDecorationIds.includes(item.id));
+  const ownedCatalogItems = dedupeById(
+    shopCatalog.filter((item) => ownedDecorationIds.includes(item.id))
+  );
 
   useEffect(() => {
     return () => {
@@ -392,12 +420,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     };
   }, [stagedBannerPreviewUrl]);
 
-  const acceptedFriends = friendships.filter((f) => f.status === 'accepted' && f.peer);
-  const incomingRequests = friendships.filter(
-    (f) => f.status === 'pending' && f.addressee_id === profile.id && f.peer
+  const acceptedFriends = dedupeByKey(
+    friendships.filter((f) => f.status === 'accepted' && f.peer),
+    (f) => f.peer!.id
   );
-  const outgoingRequests = friendships.filter(
-    (f) => f.status === 'pending' && f.requester_id === profile.id && f.peer
+  const incomingRequests = dedupeById(
+    friendships.filter((f) => f.status === 'pending' && f.addressee_id === profile.id && f.peer)
+  );
+  const outgoingRequests = dedupeById(
+    friendships.filter((f) => f.status === 'pending' && f.requester_id === profile.id && f.peer)
   );
   const totalRequestsCount = incomingRequests.length + outgoingRequests.length;
   const acceptedCount = acceptedFriends.length > 0 ? acceptedFriends.length : friendsCount;
@@ -405,8 +436,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const connectedPeerIds = new Set(
     friendships.map((f) => (f.requester_id === profile.id ? f.addressee_id : f.requester_id))
   );
-  const discoverablePlayers = recommendedPlayers.filter(
-    (p) => p.id !== profile.id && !connectedPeerIds.has(p.id)
+  const discoverablePlayers = dedupeById(
+    recommendedPlayers.filter((p) => p.id !== profile.id && !connectedPeerIds.has(p.id))
   );
 
   const openFriendsDestination = (
@@ -428,7 +459,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setFriendFeedback(null);
     try {
       const found = await onSearchUsers(cleaned);
-      const others = found.filter((p) => p.id !== profile.id);
+      const others = dedupeById(found.filter((p) => p.id !== profile.id));
       setFriendSearchResults(others);
       if (others.length === 0) {
         setFriendFeedback('No player found with that username.');
@@ -839,7 +870,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             {blockedFriendships.length === 0 ? (
               <p className="text-xs text-[#9E9EA8]">You have not blocked any users.</p>
             ) : (
-              blockedFriendships.map((bf) => (
+              dedupeById(blockedFriendships).map((bf) => (
                 <div
                   key={bf.id}
                   className="p-3 rounded-xl bg-[#18181C] border border-[#242429] flex items-center justify-between"
@@ -1558,7 +1589,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <div className="pt-3 border-t border-white/[0.08] space-y-2">
                     <p className="text-xs font-semibold text-[#A1A1AA]">Recent Gifts</p>
                     <div className="space-y-2">
-                      {shardsState.gifts.slice(0, 4).map((gift) => {
+                      {dedupeById(shardsState.gifts).slice(0, 4).map((gift) => {
                         const received = gift.recipient_id === profile.id;
                         return (
                           <div
@@ -1635,7 +1666,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <div className="grid grid-cols-4 gap-1 items-center">
                   <button
                     type="button"
-                    onClick={() => onOpenShop?.('home')}
+                    onClick={() => (onOpenCoinCenter ? onOpenCoinCenter() : onOpenShop?.('home'))}
+                    aria-label="Open Coin Center"
                     className="min-h-[48px] rounded-full flex flex-col items-center justify-center gap-0.5 px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 press-scale cursor-pointer text-white/90 hover:text-white hover:bg-[#1B1B22]"
                   >
                     <Coins className="w-[18px] h-[18px] text-amber-400" />
@@ -2442,7 +2474,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         )}
 
         {/* ================================================================
-            VIEW 3: SETTINGS SCREEN
+            VIEW 3: SETTINGS SCREEN (PREMIUM PURE BLACK MONOCHROME REBUILD)
             ================================================================ */}
         {view === 'settings' && (
           <motion.div
@@ -2451,94 +2483,78 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             animate={{ opacity: 1, x: 0 }}
             exit={reduced ? undefined : { opacity: 0, x: -18 }}
             transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="max-w-5xl mx-auto px-4 sm:px-6 py-5 space-y-5"
+            className="min-h-full bg-black text-white"
           >
-            <div className="flex items-center justify-between gap-3">
-              <button
-                type="button"
-                onClick={() => {
-                  if (settingsTab && typeof window !== 'undefined' && window.innerWidth < 1024) {
-                    setSettingsTab(null);
-                  } else {
-                    setView('overview');
-                  }
-                }}
-                className="min-h-[44px] px-3.5 rounded-xl bg-[#111113] border border-[#242429] hover:border-white/40 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer press-scale"
-              >
-                <ArrowLeft className="w-4 h-4 text-white" />
-                {settingsTab ? (
-                  <>
-                    <span className="lg:hidden">Settings Menu</span>
-                    <span className="hidden lg:inline">Back to Profile</span>
-                  </>
-                ) : (
-                  <span>Back to Profile</span>
-                )}
-              </button>
-
-              <div className="flex items-center gap-2.5">
-                <BrandLogo size="xs" showWordmark={false} />
-                <h1 className="font-display text-lg font-bold text-white">Settings</h1>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setView('overview')}
-                className="min-h-[44px] px-3 rounded-xl text-xs font-medium text-[#C4C4CC] hover:text-white cursor-pointer"
-              >
-                Done
-              </button>
-            </div>
-
-            {feedback && (
-              <div className="p-3.5 rounded-2xl bg-[#18181C] border border-white/20 text-xs text-white">
-                {feedback}
-              </div>
-            )}
-            {error && (
-              <div className="p-3.5 rounded-2xl bg-[#EF4444]/10 border border-[#EF4444]/50 text-xs text-[#EF4444]">
-                {error}
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 lg:grid-cols-[350px_1fr] gap-6 items-start">
-              <div className={`space-y-2.5 ${settingsTab ? 'hidden lg:block' : 'block'}`}>
-                <NavBoxCard
-                  icon={<Pencil className="w-5 h-5" />}
-                  title="Edit Profile"
-                  subtitle="Change avatar, banner, display name and bio"
-                  onClick={() => openEditProfile('settings')}
-                />
-
-                {SETTINGS_SECTIONS.map((item) => {
-                  const Icon = item.Icon;
-                  return (
-                    <NavBoxCard
-                      key={item.id}
-                      icon={<Icon className="w-5 h-5" />}
-                      title={item.title}
-                      subtitle={item.subtitle}
-                      active={settingsTab === item.id}
-                      onClick={() => setSettingsTab(item.id)}
-                    />
-                  );
-                })}
-
-                <div className="pt-1">
-                  <NavBoxCard
-                    icon={<LogOut className="w-5 h-5" />}
-                    title="Log Out"
-                    subtitle="Sign out of the current device"
-                    danger
-                    onClick={() => setLogoutConfirmOpen(true)}
-                  />
-                </div>
-              </div>
-
-              <div className={settingsTab ? 'block' : 'hidden lg:block'}>
-                {renderSettingsDetail(settingsTab ?? 'account')}
-              </div>
-            </div>
+            <SettingsSystem
+              profile={profile}
+              blockedFriendships={blockedFriendships}
+              motionPrefs={motionPrefs}
+              shardsState={shardsState}
+              initialPage={
+                settingsTab === 'account'
+                  ? ('account-info' as SettingsPageId)
+                  : settingsTab === 'privacy' || settingsTab === 'security'
+                  ? ('security-privacy' as SettingsPageId)
+                  : settingsTab === 'notifications'
+                  ? ('notifications' as SettingsPageId)
+                  : settingsTab === 'appearance'
+                  ? ('appearance' as SettingsPageId)
+                  : 'main'
+              }
+              onClose={() => setView('overview')}
+              onProfileUpdated={(updated) => {
+                onProfileUpdated?.(updated);
+              }}
+              onUpdateMotionPrefs={onUpdateMotionPrefs}
+              onSaveCountry={async (country, countryCode) => {
+                if (onSaveCountry) {
+                  await onSaveCountry(country, countryCode);
+                }
+              }}
+              onSavePrivacy={async (nextPrivacy, nextShowOnline) => {
+                setPrivacyProfile(nextPrivacy);
+                setShowOnlineStatus(nextShowOnline);
+                await onSaveProfile({
+                  display_name: displayName.trim() || profile.display_name,
+                  bio: bio.trim(),
+                  gender,
+                  status,
+                  favorite_games: gamesText
+                    .split(',')
+                    .map((g) => g.trim())
+                    .filter(Boolean),
+                  privacy_profile: nextPrivacy,
+                  show_online_status: nextShowOnline,
+                  notification_prefs: notifPrefs,
+                });
+              }}
+              onSaveNotificationPrefs={async (nextPrefs) => {
+                setNotifPrefs(nextPrefs);
+                await onSaveProfile({
+                  display_name: displayName.trim() || profile.display_name,
+                  bio: bio.trim(),
+                  gender,
+                  status,
+                  favorite_games: gamesText
+                    .split(',')
+                    .map((g) => g.trim())
+                    .filter(Boolean),
+                  privacy_profile: privacyProfile,
+                  show_online_status: showOnlineStatus,
+                  notification_prefs: nextPrefs,
+                });
+              }}
+              onSavePushToken={onSavePushToken}
+              onChangePassword={onChangePassword}
+              onUnblockUser={onUnblockUser}
+              onOpenShards={onOpenShards}
+              onOpenFriends={() => setView('friends')}
+              onOpenGroups={onOpenGroups}
+              onOpenOwnerPanel={() => setShowOwnerPanel(true)}
+              onOpenSwitchAccount={() => setShowSwitchAccount(true)}
+              onRequestLogout={() => setLogoutConfirmOpen(true)}
+              onDeleteAccount={onDeleteAccount}
+            />
           </motion.div>
         )}
       </AnimatePresence>
@@ -2820,6 +2836,37 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         }}
         onOpenShop={() => onOpenShop?.('effects')}
       />
+
+      {/* ================================================================
+          SWITCH ACCOUNT FLOATING POPUP
+          ================================================================ */}
+      <SwitchAccountModal
+        open={showSwitchAccount}
+        currentUserId={profile.id}
+        reducedMotion={reduced}
+        onClose={() => setShowSwitchAccount(false)}
+        onSwitchAccount={(account) => {
+          setSwitchAccountHint(account.email || '');
+          setShowSwitchAccount(false);
+          void onLogout();
+        }}
+        onAddAccount={() => {
+          setSwitchAccountHint('');
+          setShowSwitchAccount(false);
+          void onLogout();
+        }}
+      />
+
+      {/* ================================================================
+          OWNER CONTROL PANEL (BACKEND VERIFIED)
+          ================================================================ */}
+      {showOwnerPanel && (
+        <OwnerPanelDashboard
+          profile={profile}
+          reducedMotion={reduced}
+          onClose={() => setShowOwnerPanel(false)}
+        />
+      )}
     </div>
   );
 };

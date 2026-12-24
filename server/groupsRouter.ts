@@ -12,6 +12,10 @@ import {
   sanitizeOverrideMap,
   type ChannelPermissionOverrideRecord,
 } from '../src/lib/channelPermissions.ts';
+import {
+  computeRealRoleMemberCounts,
+  isEveryoneRole,
+} from '../src/lib/rolePermissions.ts';
 
 export function isMissingMigration028Error(err: unknown): boolean {
   const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
@@ -82,6 +86,24 @@ export const ALL_PERMISSION_KEYS: GroupPermissionKey[] = [
   'manage_voice_rooms',
   'manage_automod',
   'manage_security',
+  // Extended canonical 28-permission keys
+  'view_channels',
+  'change_nicknames',
+  'send_messages',
+  'read_messages',
+  'edit_messages',
+  'attach_files',
+  'embed_links',
+  'add_reactions',
+  'use_emojis',
+  'connect_voice',
+  'speak_voice',
+  'voice_mute_members',
+  'voice_deafen_members',
+  'voice_move_members',
+  'administrator',
+  'manage_webhooks',
+  'mention_everyone',
 ];
 
 export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
@@ -111,6 +133,23 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
     manage_voice_rooms: true,
     manage_automod: true,
     manage_security: true,
+    view_channels: true,
+    change_nicknames: true,
+    send_messages: true,
+    read_messages: true,
+    edit_messages: true,
+    attach_files: true,
+    embed_links: true,
+    add_reactions: true,
+    use_emojis: true,
+    connect_voice: true,
+    speak_voice: true,
+    voice_mute_members: true,
+    voice_deafen_members: true,
+    voice_move_members: true,
+    administrator: true,
+    manage_webhooks: true,
+    mention_everyone: true,
   },
   admin: {
     manage_messages: true,
@@ -138,6 +177,23 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
     manage_voice_rooms: true,
     manage_automod: true,
     manage_security: true,
+    view_channels: true,
+    change_nicknames: true,
+    send_messages: true,
+    read_messages: true,
+    edit_messages: true,
+    attach_files: true,
+    embed_links: true,
+    add_reactions: true,
+    use_emojis: true,
+    connect_voice: true,
+    speak_voice: true,
+    voice_mute_members: true,
+    voice_deafen_members: true,
+    voice_move_members: true,
+    administrator: true,
+    manage_webhooks: true,
+    mention_everyone: true,
   },
   moderator: {
     manage_messages: true,
@@ -165,6 +221,23 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
     manage_voice_rooms: true,
     manage_automod: true,
     manage_security: false,
+    view_channels: true,
+    change_nicknames: true,
+    send_messages: true,
+    read_messages: true,
+    edit_messages: true,
+    attach_files: true,
+    embed_links: true,
+    add_reactions: true,
+    use_emojis: true,
+    connect_voice: true,
+    speak_voice: true,
+    voice_mute_members: true,
+    voice_deafen_members: true,
+    voice_move_members: true,
+    administrator: false,
+    manage_webhooks: false,
+    mention_everyone: true,
   },
   staff: {
     manage_messages: false,
@@ -192,6 +265,23 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
     manage_voice_rooms: false,
     manage_automod: false,
     manage_security: false,
+    view_channels: true,
+    change_nicknames: true,
+    send_messages: true,
+    read_messages: true,
+    edit_messages: true,
+    attach_files: true,
+    embed_links: true,
+    add_reactions: true,
+    use_emojis: true,
+    connect_voice: true,
+    speak_voice: true,
+    voice_mute_members: false,
+    voice_deafen_members: false,
+    voice_move_members: false,
+    administrator: false,
+    manage_webhooks: false,
+    mention_everyone: false,
   },
   member: {
     manage_messages: false,
@@ -219,6 +309,23 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
     manage_voice_rooms: false,
     manage_automod: false,
     manage_security: false,
+    view_channels: true,
+    change_nicknames: false,
+    send_messages: true,
+    read_messages: true,
+    edit_messages: true,
+    attach_files: true,
+    embed_links: true,
+    add_reactions: true,
+    use_emojis: true,
+    connect_voice: true,
+    speak_voice: true,
+    voice_mute_members: false,
+    voice_deafen_members: false,
+    voice_move_members: false,
+    administrator: false,
+    manage_webhooks: false,
+    mention_everyone: false,
   },
 };
 
@@ -245,25 +352,51 @@ export function normalizePermissions(raw: unknown, fallbackRole: GroupRole = 'me
 export function computeEffectivePermissions(params: {
   role: GroupRole;
   canPostAnnouncements?: boolean;
+  everyoneRoleRow?: { permissions?: unknown } | null;
   systemRoleRow?: { permissions?: unknown } | null;
   customRoleRow?: { permissions?: unknown } | null;
+  additionalRoleRows?: Array<{ permissions?: unknown }>;
 }): GroupPermissions {
   if (params.role === 'owner') {
     return { ...DEFAULT_ROLE_PERMISSIONS.owner };
   }
-  const sysPerms = normalizePermissions(params.systemRoleRow?.permissions, params.role);
-  const customPerms = params.customRoleRow?.permissions
-    ? normalizePermissions(params.customRoleRow.permissions, 'member')
-    : null;
-  const merged = { ...sysPerms };
-  if (customPerms) {
+
+  // Start from @everyone base role permissions (member baseline)
+  const everyoneBase = normalizePermissions(params.everyoneRoleRow?.permissions, 'member');
+  const sysPerms =
+    params.role === 'member'
+      ? everyoneBase
+      : normalizePermissions(params.systemRoleRow?.permissions, params.role);
+
+  const merged: GroupPermissions = { ...everyoneBase };
+  const combineRow = (rowPerms: GroupPermissions) => {
     for (const key of ALL_PERMISSION_KEYS) {
-      merged[key] = Boolean(merged[key] || customPerms[key]);
+      merged[key] = Boolean(merged[key] || rowPerms[key]);
+    }
+  };
+
+  if (params.role !== 'member') {
+    combineRow(sysPerms);
+  }
+  if (params.customRoleRow?.permissions) {
+    combineRow(normalizePermissions(params.customRoleRow.permissions, 'member'));
+  }
+  if (Array.isArray(params.additionalRoleRows)) {
+    for (const extra of params.additionalRoleRows) {
+      if (extra?.permissions) {
+        combineRow(normalizePermissions(extra.permissions, 'member'));
+      }
     }
   }
   if (params.canPostAnnouncements) {
     merged.manage_announcements = true;
   }
+
+  // Administrator permission grants full group permissions & bypasses channel restrictions
+  if (merged.administrator) {
+    return { ...DEFAULT_ROLE_PERMISSIONS.admin, administrator: true };
+  }
+
   // Map legacy umbrella permissions to granular Migration 027 permissions if explicitly absent
   const sysObj = (params.systemRoleRow?.permissions ?? {}) as Record<string, unknown>;
   const customObj = (params.customRoleRow?.permissions ?? {}) as Record<string, unknown>;
@@ -623,16 +756,25 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         ? normalizedRawRole
         : 'member'
     ) as GroupRole;
+    const everyoneRoleRow = roles.find((r) => isEveryoneRole(r as { slug?: string; name?: string })) ?? null;
     const systemRoleRow = roles.find((r) => r.slug === roleSlug) ?? null;
     const customRoleRow = resolvedMember.custom_role_id
       ? roles.find((r) => r.id === resolvedMember.custom_role_id) ?? null
       : null;
+    const additionalRoleIds = Array.isArray(resolvedMember.additional_role_ids)
+      ? (resolvedMember.additional_role_ids as string[])
+      : [];
+    const additionalRoleRows = additionalRoleIds
+      .map((rid) => roles.find((r) => r.id === rid))
+      .filter(Boolean) as Array<Record<string, any>>;
 
     const permissions = computeEffectivePermissions({
       role: roleSlug,
       canPostAnnouncements: Boolean(resolvedMember.can_post_announcements),
+      everyoneRoleRow,
       systemRoleRow,
       customRoleRow,
+      additionalRoleRows,
     });
 
     return { group, member: { ...resolvedMember, role: roleSlug }, roles, permissions, isBanned };
@@ -1576,7 +1718,14 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
       const visibleChannels = workspaceChannels.filter((ch) => {
         if (!ch.is_private) return true;
-        if (callerRole === 'owner' || callerRole === 'admin' || ctx.permissions.manage_channels) return true;
+        if (
+          callerRole === 'owner' ||
+          callerRole === 'admin' ||
+          ctx.permissions.administrator ||
+          ctx.permissions.manage_channels
+        ) {
+          return true;
+        }
         const allowed = Array.isArray(ch.allowed_roles) ? ch.allowed_roles : [];
         return allowed.includes(callerRole) || (callerCustomSlug && allowed.includes(callerCustomSlug));
       });
@@ -1678,6 +1827,27 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       const migration028Applied = !overridesRes.error || !isMissingMigration028Error(overridesRes.error);
       const permissionOverrides = overridesRes.error ? [] : (overridesRes.data ?? []);
 
+      const roleMemberCounts = computeRealRoleMemberCounts(
+        ctx.roles.map((r) => ({
+          id: String(r.id),
+          slug: String(r.slug),
+          name: String(r.name),
+          is_system: Boolean(r.is_system),
+        })),
+        members.map((m) => ({
+          user_id: String(m.user_id),
+          role: String(m.role ?? 'member'),
+          custom_role_id: (m.custom_role_id as string | null) ?? null,
+          additional_role_ids: Array.isArray(m.additional_role_ids)
+            ? (m.additional_role_ids as string[])
+            : null,
+        }))
+      );
+      const rolesWithCounts = ctx.roles.map((r) => ({
+        ...r,
+        member_count: roleMemberCounts[String(r.id)] ?? 0,
+      }));
+
       res.json({
         group: {
           ...ctx.group,
@@ -1686,7 +1856,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
           members: enrichedMembers,
           channels: visibleChannels,
           categories,
-          roles: ctx.roles,
+          roles: rolesWithCounts,
         },
         myPermissions: ctx.permissions,
         stats: {
@@ -1703,7 +1873,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
           eventsCount: events.filter((e) => e.status !== 'cancelled').length,
           boostCount: totalBoosts,
         },
-        roles: ctx.roles,
+        roles: rolesWithCounts,
         categories,
         channels: visibleChannels,
         events,
@@ -2224,7 +2394,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     } catch (err) {
       const errObj = err && typeof err === 'object' ? (err as { code?: string; message?: string }) : null;
       const status = errObj?.code === '42501' ? 403 : 500;
-      const message =
+      const rawMessage =
         err instanceof Error
           ? err.message
           : typeof errObj?.message === 'string' && errObj.message.trim()
@@ -2232,6 +2402,12 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
             ? `[${errObj.code}] ${errObj.message}`
             : errObj.message
           : 'Unable to update settings.';
+      const isTriggerMismatch =
+        errObj?.code === '42501' &&
+        /insufficient group permissions|only group owners or admins may update group settings/i.test(rawMessage);
+      const message = isTriggerMismatch
+        ? 'Database permission trigger blocked this update. Apply supabase/migrations/030_group_permissions_and_sb_secret_fix.sql in Supabase SQL Editor and retry.'
+        : rawMessage;
       res.status(status).json({ error: message });
     }
   });
@@ -2272,20 +2448,57 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       return;
     }
 
-    await supabase
+    const demoteRes = await supabase
       .from('conversation_members')
       .update({ role: 'admin' })
       .eq('conversation_id', groupId)
       .eq('user_id', caller.id);
-    await supabase
+    if (demoteRes.error) {
+      const msg =
+        demoteRes.error.code === '42501'
+          ? 'Database permission trigger blocked ownership transfer. Apply supabase/migrations/030_group_permissions_and_sb_secret_fix.sql in Supabase SQL Editor and retry.'
+          : demoteRes.error.message;
+      res.status(demoteRes.error.code === '42501' ? 403 : 500).json({ error: msg });
+      return;
+    }
+
+    const promoteRes = await supabase
       .from('conversation_members')
       .update({ role: 'owner', can_post_announcements: true })
       .eq('conversation_id', groupId)
       .eq('user_id', newOwnerId);
-    await supabase
+    if (promoteRes.error) {
+      await supabase
+        .from('conversation_members')
+        .update({ role: 'owner', can_post_announcements: true })
+        .eq('conversation_id', groupId)
+        .eq('user_id', caller.id);
+      res.status(promoteRes.error.code === '42501' ? 403 : 500).json({ error: promoteRes.error.message });
+      return;
+    }
+
+    const convOwnerRes = await supabase
       .from('conversations')
       .update({ created_by: newOwnerId, updated_at: new Date().toISOString() })
       .eq('id', groupId);
+    if (convOwnerRes.error) {
+      await supabase
+        .from('conversation_members')
+        .update({ role: 'owner', can_post_announcements: true })
+        .eq('conversation_id', groupId)
+        .eq('user_id', caller.id);
+      await supabase
+        .from('conversation_members')
+        .update({ role: 'admin' })
+        .eq('conversation_id', groupId)
+        .eq('user_id', newOwnerId);
+      const msg =
+        convOwnerRes.error.code === '42501'
+          ? 'Database permission trigger blocked ownership transfer. Apply supabase/migrations/030_group_permissions_and_sb_secret_fix.sql in Supabase SQL Editor and retry.'
+          : convOwnerRes.error.message;
+      res.status(convOwnerRes.error.code === '42501' ? 403 : 500).json({ error: msg });
+      return;
+    }
 
     await recordAudit(supabase, {
       conversationId: groupId,
@@ -2616,6 +2829,286 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
     res.json({ deleted: true });
   });
+
+  // 10b. Reorder Roles (enforces hierarchy & persists positions)
+  router.post('/:groupId/roles/reorder', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const { groupId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group || !ctx.member || !ctx.permissions.manage_roles) {
+      res.status(403).json({ error: 'Missing manage_roles permission.' });
+      return;
+    }
+
+    const roleIds: string[] = Array.isArray(req.body?.roleIds)
+      ? req.body.roleIds.filter(
+          (id: unknown): id is string => typeof id === 'string' && id.trim().length > 0
+        )
+      : [];
+    if (roleIds.length === 0) {
+      res.status(400).json({ error: 'roleIds array is required.' });
+      return;
+    }
+
+    const validIds = new Set(ctx.roles.map((r) => String(r.id)));
+    const orderedIds = roleIds.filter((id: string) => validIds.has(id));
+    if (orderedIds.length === 0) {
+      res.status(400).json({ error: 'No matching group roles provided.' });
+      return;
+    }
+
+    const isOwner = ctx.member.role === 'owner' || ctx.group.created_by === caller.id;
+    const callerRoleRank =
+      ctx.member.role === 'owner'
+        ? 0
+        : ctx.member.role === 'admin'
+        ? 1
+        : ctx.member.role === 'moderator'
+        ? 2
+        : ctx.member.role === 'staff'
+        ? 3
+        : 4;
+    const callerCustomRoleId = ctx.member.custom_role_id;
+    const callerCustomPos = callerCustomRoleId
+      ? Number(ctx.roles.find((r) => r.id === callerCustomRoleId)?.position ?? 999)
+      : 999;
+
+    const ownerRole = ctx.roles.find((r) => r.slug === 'owner');
+    const nonOwnerIds = orderedIds.filter((id) => String(ownerRole?.id ?? '') !== id);
+
+    // Keep owner locked at position 0; assign sequential positions starting from 1
+    if (ownerRole) {
+      await supabase
+        .from('group_roles')
+        .update({ position: 0 })
+        .eq('id', ownerRole.id)
+        .eq('conversation_id', groupId);
+    }
+
+    for (let i = 0; i < nonOwnerIds.length; i += 1) {
+      const roleRow = ctx.roles.find((r) => String(r.id) === nonOwnerIds[i]);
+      if (!roleRow) continue;
+      // Non-owners cannot reorder roles strictly above their own custom role position
+      if (!isOwner && callerRoleRank >= 2 && Number(roleRow.position ?? 999) < callerCustomPos) {
+        continue;
+      }
+      const nextPos = i + 1;
+      await supabase
+        .from('group_roles')
+        .update({ position: nextPos })
+        .eq('id', nonOwnerIds[i])
+        .eq('conversation_id', groupId);
+    }
+
+    await recordAudit(supabase, {
+      conversationId: groupId,
+      actorId: caller.id,
+      action: 'roles_reordered',
+      targetType: 'role',
+      targetId: groupId,
+      details: { count: orderedIds.length },
+    });
+
+    const { data: refreshed } = await supabase
+      .from('group_roles')
+      .select('*')
+      .eq('conversation_id', groupId)
+      .order('position', { ascending: true });
+
+    res.json({ roles: refreshed ?? [] });
+  });
+
+  // 10c. Server-authoritative Channel Message Creation (enforces real channel & role permissions)
+  router.post(
+    '/:groupId/channels/:channelId/messages',
+    deps.authMiddleware,
+    async (req: GroupsAuthenticatedRequest, res) => {
+      const supabase = deps.resolveSupabaseAdmin();
+      if (!supabase) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const caller = await resolveCallerProfile(req, supabase);
+      if (!caller) {
+        res.status(401).json({ error: 'Authenticated profile not found.' });
+        return;
+      }
+
+      const { groupId, channelId } = req.params;
+      const ctx = await getGroupContext(supabase, groupId, caller.id);
+      if (!ctx.group || !ctx.member || ctx.isBanned) {
+        res.status(403).json({ error: "You don't have permission to send messages in this channel." });
+        return;
+      }
+
+      const mutedUntil = ctx.member.muted_until ? new Date(String(ctx.member.muted_until)).getTime() : 0;
+      if (mutedUntil && mutedUntil > Date.now()) {
+        res.status(403).json({
+          error: `You are muted until ${new Date(mutedUntil).toLocaleString()}.`,
+        });
+        return;
+      }
+
+      const { data: channelRow } = await supabase
+        .from('group_channels')
+        .select('*')
+        .eq('id', channelId)
+        .eq('conversation_id', groupId)
+        .maybeSingle();
+
+      if (!channelRow) {
+        res.status(404).json({ error: 'Channel not found.' });
+        return;
+      }
+
+      const [{ data: categoryRow }, overridesRes] = await Promise.all([
+        channelRow.category_id
+          ? supabase.from('group_categories').select('*').eq('id', channelRow.category_id).maybeSingle()
+          : Promise.resolve({ data: null }),
+        supabase.from('channel_permission_overrides').select('*').eq('conversation_id', groupId),
+      ]);
+
+      const overrides = (overridesRes.error ? [] : overridesRes.data ?? []) as ChannelPermissionOverrideRecord[];
+      const customRoleRow = ctx.member.custom_role_id
+        ? ctx.roles.find((r) => r.id === ctx.member?.custom_role_id) ?? null
+        : null;
+      const additionalRoleIds = Array.isArray(ctx.member.additional_role_ids)
+        ? (ctx.member.additional_role_ids as string[])
+        : [];
+      const roleSlugs = [
+        'member',
+        'everyone',
+        String(ctx.member.role ?? 'member'),
+        ...(customRoleRow?.slug ? [String(customRoleRow.slug)] : []),
+        ...(ctx.member.custom_role_id ? [String(ctx.member.custom_role_id)] : []),
+        ...additionalRoleIds.flatMap((rid) => {
+          const found = ctx.roles.find((r) => r.id === rid);
+          return found?.slug ? [rid, String(found.slug)] : [rid];
+        }),
+      ];
+
+      const isOwner = ctx.member.role === 'owner' || ctx.group.created_by === caller.id;
+      const evaluated = resolveChannelPermissions({
+        isOwner,
+        userId: caller.id,
+        roleSlugs,
+        rolePermissions: ctx.permissions,
+        channel: channelRow,
+        category: categoryRow ?? null,
+        overrides,
+      });
+
+      if (!evaluated.permissions.view_channel || !evaluated.permissions.send_messages) {
+        res.status(403).json({ error: "You don't have permission to send messages in this channel." });
+        return;
+      }
+
+      if (
+        ctx.group.announcements_only &&
+        !isOwner &&
+        !ctx.permissions.administrator &&
+        !ctx.permissions.manage_announcements
+      ) {
+        res.status(403).json({ error: "You don't have permission to send messages in this channel." });
+        return;
+      }
+
+      const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+      const rawType = typeof req.body?.message_type === 'string' ? req.body.message_type : 'text';
+      const allowedTypes = new Set(['text', 'image', 'video', 'voice', 'gif', 'sticker', 'file', 'announcement']);
+      const messageType = allowedTypes.has(rawType) ? rawType : 'text';
+      const attachmentUrl = typeof req.body?.attachment_url === 'string' ? req.body.attachment_url : null;
+
+      if (attachmentUrl && !evaluated.permissions.attach_files && messageType !== 'gif' && messageType !== 'sticker') {
+        res.status(403).json({ error: "You don't have permission to attach files in this channel." });
+        return;
+      }
+      if (messageType === 'gif' && !evaluated.permissions.send_gifs) {
+        res.status(403).json({ error: "You don't have permission to send GIFs in this channel." });
+        return;
+      }
+      if (messageType === 'sticker' && !evaluated.permissions.use_stickers) {
+        res.status(403).json({ error: "You don't have permission to use stickers in this channel." });
+        return;
+      }
+      if (
+        content.includes('@everyone') &&
+        !isOwner &&
+        !ctx.permissions.administrator &&
+        !ctx.permissions.mention_everyone
+      ) {
+        res.status(403).json({ error: "You don't have permission to mention @everyone in this channel." });
+        return;
+      }
+      if (!content && !attachmentUrl) {
+        res.status(400).json({ error: 'Message content or attachment is required.' });
+        return;
+      }
+
+      const insertPayload: Record<string, unknown> = {
+        conversation_id: groupId,
+        channel_id: channelId,
+        sender_id: caller.id,
+        content,
+        message_type: messageType,
+        attachment_url: attachmentUrl,
+        attachment_name: typeof req.body?.attachment_name === 'string' ? req.body.attachment_name : null,
+        attachment_mime: typeof req.body?.attachment_mime === 'string' ? req.body.attachment_mime : null,
+        attachment_size: typeof req.body?.attachment_size === 'number' ? req.body.attachment_size : null,
+        duration_seconds: typeof req.body?.duration_seconds === 'number' ? req.body.duration_seconds : null,
+        reply_to_id: typeof req.body?.reply_to_id === 'string' ? req.body.reply_to_id : null,
+        ...(Array.isArray(req.body?.waveform_peaks) ? { waveform_peaks: req.body.waveform_peaks } : {}),
+      };
+
+      let { data: created, error: insertError } = await supabase
+        .from('messages')
+        .insert(insertPayload)
+        .select('*')
+        .single();
+
+      if (insertError && insertError.code === '42703') {
+        delete insertPayload.waveform_peaks;
+        const retry = await supabase.from('messages').insert(insertPayload).select('*').single();
+        created = retry.data;
+        insertError = retry.error;
+      }
+
+      if (
+        insertError &&
+        (messageType === 'gif' || messageType === 'sticker') &&
+        insertError.code === '23514'
+      ) {
+        const retry = await supabase
+          .from('messages')
+          .insert({
+            ...insertPayload,
+            message_type: 'image',
+            attachment_mime: insertPayload.attachment_mime || (messageType === 'gif' ? 'image/gif' : 'image/webp'),
+          })
+          .select('*')
+          .single();
+        created = retry.data;
+        insertError = retry.error;
+      }
+
+      if (insertError) {
+        res.status(400).json({ error: insertError.message });
+        return;
+      }
+
+      res.status(201).json({ message: created });
+    }
+  );
 
   // 11. Member Role Assignment & Self Notification Preference
   router.patch('/:groupId/members/:userId', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
@@ -4974,10 +5467,18 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     const boostCount = typeof count === 'number' ? count : 1;
     const boostLevel = computeBoostLevel(boostCount);
 
-    await supabase
+    const boostConvRes = await supabase
       .from('conversations')
       .update({ boost_count: boostCount, boost_level: boostLevel, updated_at: new Date().toISOString() })
       .eq('id', groupId);
+    if (boostConvRes.error) {
+      const msg =
+        boostConvRes.error.code === '42501'
+          ? 'Database permission trigger blocked updating boost progress. Apply supabase/migrations/030_group_permissions_and_sb_secret_fix.sql in Supabase SQL Editor and retry.'
+          : boostConvRes.error.message;
+      res.status(boostConvRes.error.code === '42501' ? 403 : 500).json({ error: msg });
+      return;
+    }
 
     await supabase.from('messages').insert({
       conversation_id: groupId,
@@ -5298,17 +5799,23 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         return;
       }
       const seconds = Math.max(0, Math.min(21600, Number.parseInt(parts[1] || '0', 10) || 0));
-      if (channelId) {
-        await supabase
-          .from('group_channels')
-          .update({ slowmode_seconds: seconds })
-          .eq('id', channelId)
-          .eq('conversation_id', groupId);
-      } else {
-        await supabase
-          .from('conversations')
-          .update({ slowmode_seconds: seconds })
-          .eq('id', groupId);
+      const slowmodeRes = channelId
+        ? await supabase
+            .from('group_channels')
+            .update({ slowmode_seconds: seconds })
+            .eq('id', channelId)
+            .eq('conversation_id', groupId)
+        : await supabase
+            .from('conversations')
+            .update({ slowmode_seconds: seconds })
+            .eq('id', groupId);
+      if (slowmodeRes.error) {
+        const msg =
+          slowmodeRes.error.code === '42501'
+            ? 'Database permission trigger blocked updating slowmode. Apply supabase/migrations/030_group_permissions_and_sb_secret_fix.sql in Supabase SQL Editor and retry.'
+            : slowmodeRes.error.message;
+        res.status(slowmodeRes.error.code === '42501' ? 403 : 500).json({ error: msg });
+        return;
       }
       await recordAudit(supabase, {
         conversationId: groupId,

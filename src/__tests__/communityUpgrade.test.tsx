@@ -204,8 +204,8 @@ async function runExpressRequest(
 }
 
 describe('Community & Group System Upgrade', () => {
-  it('defines all 25 RBAC permission keys and computes boost levels accurately', () => {
-    expect(ALL_PERMISSION_KEYS).toHaveLength(25);
+  it('defines all RBAC permission keys including extended canonical permissions and computes boost levels accurately', () => {
+    expect(ALL_PERMISSION_KEYS).toHaveLength(42);
     expect(ALL_PERMISSION_KEYS).toContain('manage_categories');
     expect(ALL_PERMISSION_KEYS).toContain('create_channels');
     expect(ALL_PERMISSION_KEYS).toContain('delete_channels');

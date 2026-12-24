@@ -53,6 +53,7 @@ import {
   signUpWithEmail,
   type AuthConflictKind,
 } from '../services/flickApi';
+import { consumeSwitchAccountHint } from './SwitchAccountModal';
 import type { Profile } from '../types/flick';
 
 interface AuthGateProps {
@@ -222,6 +223,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       setError(initialPendingLink.message);
     } else if (initialAuthError) {
       setError(initialAuthError);
+    } else {
+      const hintEmail = consumeSwitchAccountHint();
+      if (hintEmail) {
+        setEmail(hintEmail);
+        setMode('login');
+      }
     }
   }, [initialPendingLink, initialAuthError]);
 
@@ -1512,7 +1519,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                                     role="group"
                                     aria-label="Username suggestions"
                                   >
-                                    {usernameCheck.suggestions.map((suggestion) => (
+                                    {Array.from(new Set(usernameCheck.suggestions)).map((suggestion) => (
                                       <button
                                         key={suggestion}
                                         type="button"

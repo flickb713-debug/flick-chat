@@ -5,6 +5,8 @@ import {
   stopNativeScreenShareIfActive,
   type ScreenShareCaptureSession,
 } from './screenShareBridge';
+import { appendLocalCallHistory, getEffectiveVideoConstraints } from './appPreferences';
+import { recordCallHistoryEntry } from '../services/flickApi';
 import { supabase } from './supabase';
 import type { Profile } from '../types/flick';
 
@@ -198,6 +200,7 @@ export class WebRtcCallManager {
   private currentSession: CallSession | null = null;
   private pendingIceCandidates: RTCIceCandidateInit[] = [];
   private seenIncomingCallIds = new Set<string>();
+  private loggedCallIds = new Set<string>();
   private makingOffer = false;
   private wasCameraActiveBeforeShare = false;
 
@@ -409,11 +412,7 @@ export class WebRtcCallManager {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: audioConstraints,
-        video: {
-          facingMode: { ideal: facingMode },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-        },
+        video: getEffectiveVideoConstraints(facingMode),
       });
       return { stream, cameraError: null };
     } catch (firstErr) {
@@ -448,6 +447,7 @@ export class WebRtcCallManager {
     }
 
     const candidates: MediaTrackConstraints[] = [
+      getEffectiveVideoConstraints(facingMode),
       { facingMode: { ideal: facingMode }, width: { ideal: 1280 }, height: { ideal: 720 } },
       { facingMode },
       {},
@@ -698,9 +698,56 @@ export class WebRtcCallManager {
     }
   }
 
+  private recordCallHistory(
+    status: 'completed' | 'missed' | 'declined' | 'cancelled',
+    overrideSession?: CallSession | null
+  ) {
+    const session = overrideSession ?? this.currentSession;
+    if (!session || !session.callId) return;
+    if (this.loggedCallIds.has(session.callId)) return;
+    this.loggedCallIds.add(session.callId);
+    if (this.loggedCallIds.size > 100) {
+      const first = this.loggedCallIds.values().next().value;
+      if (first) this.loggedCallIds.delete(first);
+    }
+    const endedAtMs = Date.now();
+    const durationSeconds =
+      status === 'completed' && session.startedAt
+        ? Math.max(0, Math.round((endedAtMs - session.startedAt) / 1000))
+        : 0;
+    const startedAtIso = new Date(session.startedAt ?? endedAtMs).toISOString();
+    const endedAtIso = new Date(endedAtMs).toISOString();
+
+    appendLocalCallHistory({
+      id: session.callId,
+      peer_id: session.peer.id ?? null,
+      peer_name: session.peer.display_name || session.peer.username || 'FLICK User',
+      peer_avatar_url: session.peer.avatar_url ?? null,
+      call_type: session.type,
+      direction: session.isCaller ? 'outgoing' : 'incoming',
+      status,
+      duration_seconds: durationSeconds,
+      started_at: startedAtIso,
+      ended_at: endedAtIso,
+    });
+
+    void recordCallHistoryEntry({
+      peer_id: session.peer.id ?? null,
+      peer_name: session.peer.display_name || session.peer.username || 'FLICK User',
+      peer_avatar_url: session.peer.avatar_url ?? null,
+      call_type: session.type,
+      direction: session.isCaller ? 'outgoing' : 'incoming',
+      status,
+      duration_seconds: durationSeconds,
+      started_at: startedAtIso,
+      ended_at: endedAtIso,
+    }).catch(() => {});
+  }
+
   public declineCall(callId?: string, peerId?: string) {
     const resolvedCallId = callId ?? this.currentCallId;
     const resolvedPeerId = peerId ?? this.currentSession?.peer.id;
+    this.recordCallHistory('declined');
     if (resolvedCallId && resolvedPeerId) {
       if (this.channel) {
         void this.channel.send({
@@ -721,6 +768,7 @@ export class WebRtcCallManager {
 
   public cancelCall(peerId?: string) {
     const resolvedPeerId = peerId ?? this.currentSession?.peer.id;
+    this.recordCallHistory('cancelled');
     if (this.currentCallId && this.channel && resolvedPeerId) {
       void this.channel.send({
         type: 'broadcast',
@@ -731,7 +779,18 @@ export class WebRtcCallManager {
     this.cleanup();
   }
 
-  public terminateCall(_finalState: CallState = 'ended') {
+  public terminateCall(finalState: CallState = 'ended') {
+    const status =
+      finalState === 'missed'
+        ? 'missed'
+        : finalState === 'declined'
+        ? 'declined'
+        : finalState === 'cancelled'
+        ? 'cancelled'
+        : this.currentSession?.startedAt
+        ? 'completed'
+        : 'cancelled';
+    this.recordCallHistory(status);
     if (this.currentCallId && this.channel && this.currentSession) {
       void this.channel.send({
         type: 'broadcast',
@@ -1076,6 +1135,7 @@ export class WebRtcCallManager {
       if (this.currentCallId !== callId) return;
 
       if (data.action === 'decline-call') {
+        this.recordCallHistory('declined');
         const msg =
           data.reason === 'busy'
             ? `${this.currentSession?.peer.display_name ?? 'User'} is currently on another call.`
@@ -1087,6 +1147,13 @@ export class WebRtcCallManager {
       }
 
       if (data.action === 'cancel-call' || data.action === 'end-call') {
+        const status =
+          data.action === 'cancel-call'
+            ? 'missed'
+            : this.currentSession?.startedAt
+            ? 'completed'
+            : 'missed';
+        this.recordCallHistory(status);
         this.cleanup();
         return;
       }
@@ -1340,6 +1407,9 @@ export class WebRtcCallManager {
   }
 
   private failAndRelease(message: string) {
+    if (this.currentSession) {
+      this.recordCallHistory(this.currentSession.startedAt ? 'completed' : 'missed');
+    }
     this.releaseMediaAndPeer();
     this.currentCallId = null;
     if (this.currentSession) {

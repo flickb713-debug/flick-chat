@@ -168,8 +168,9 @@ export function resolveChannelPermissions(params: {
   const permissions = {} as Record<ChannelPermissionKey, boolean>;
   const sources = {} as Record<ChannelPermissionKey, EffectivePermissionSource>;
 
-  // 1. Owner bypass
-  if (params.isOwner) {
+  // 1. Owner bypass (and Administrator bypasses channel restrictions)
+  const isAdministrator = Boolean(params.rolePermissions?.administrator);
+  if (params.isOwner || isAdministrator) {
     for (const key of ALL_CHANNEL_PERMISSION_KEYS) {
       permissions[key] = true;
       sources[key] = 'owner';
@@ -194,8 +195,36 @@ export function resolveChannelPermissions(params: {
     sources[key] = 'default';
   }
 
-  // 3. Community role permissions
+  // 3. Community role permissions (respects explicit false values from @everyone/combined roles)
   const rp = params.rolePermissions ?? {};
+  if (rp.view_channels === false && !isPrivateTarget) {
+    permissions.view_channel = false;
+    sources.view_channel = 'community_role';
+  }
+  if (rp.send_messages === false) {
+    permissions.send_messages = false;
+    sources.send_messages = 'community_role';
+  }
+  if (rp.read_messages === false) {
+    permissions.read_message_history = false;
+    sources.read_message_history = 'community_role';
+  }
+  if (rp.attach_files === false) {
+    permissions.attach_files = false;
+    sources.attach_files = 'community_role';
+  }
+  if (rp.use_emojis === false) {
+    permissions.use_stickers = false;
+    sources.use_stickers = 'community_role';
+  }
+  if (rp.connect_voice === false) {
+    permissions.connect_voice = false;
+    sources.connect_voice = 'community_role';
+  }
+  if (rp.speak_voice === false) {
+    permissions.speak_voice = false;
+    sources.speak_voice = 'community_role';
+  }
   if (rp.manage_messages || rp.delete_messages) {
     permissions.manage_messages = true;
     sources.manage_messages = 'community_role';

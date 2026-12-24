@@ -29,6 +29,7 @@ import {
   nativeGoogleSignIn,
   nativeGoogleSignOut,
 } from '../lib/capacitorBridge';
+import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { firebaseAuth, googleAuthProvider } from '../lib/firebase';
 import {
   clearSupabaseBridgeToken,
@@ -1050,6 +1051,8 @@ export async function updateMyProfile(
       | 'show_online_status'
       | 'notification_prefs'
       | 'gender'
+      | 'country'
+      | 'country_code'
     >
   >
 ): Promise<Profile> {
@@ -1433,21 +1436,24 @@ export async function fetchFriendships(userId: string): Promise<Friendship[]> {
     throw err;
   }
 
+  const dedupedRows = dedupeById(rows);
   const peerIds = Array.from(
-    new Set(rows.map((r) => (r.requester_id === userId ? r.addressee_id : r.requester_id)))
+    new Set(dedupedRows.map((r) => (r.requester_id === userId ? r.addressee_id : r.requester_id)))
   );
-  if (peerIds.length === 0) return rows;
+  if (peerIds.length === 0) return dedupedRows;
 
   const map = await fetchPublicProfilesMap(client, peerIds);
-  const enriched = rows.map((row) => ({
-    ...row,
-    peer: map.get(row.requester_id === userId ? row.addressee_id : row.requester_id),
-  }));
+  const enriched = dedupeById(
+    dedupedRows.map((row) => ({
+      ...row,
+      peer: map.get(row.requester_id === userId ? row.addressee_id : row.requester_id),
+    }))
+  );
 
   if (!queryFailed && enriched.some((r) => !r.peer) && firebaseAuth?.currentUser) {
     const backendRows = await fetchBackendFriendshipsFallback();
     if (backendRows && backendRows.length >= enriched.length) {
-      return backendRows;
+      return dedupeById(backendRows);
     }
   }
 
@@ -2140,7 +2146,9 @@ export async function fetchConversations(userId: string): Promise<{
     .eq('user_id', userId);
   if (memErr) throw memErr;
 
-  const myConvIds = (myMemberships ?? []).map((m) => m.conversation_id as string);
+  const myConvIds = Array.from(
+    new Set((myMemberships ?? []).map((m) => m.conversation_id as string).filter(Boolean))
+  );
   const lastReadByConv = new Map(
     (myMemberships ?? []).map((m) => [m.conversation_id as string, m.last_read_at as string])
   );
@@ -2231,19 +2239,24 @@ export async function fetchConversations(userId: string): Promise<{
     }
   }
 
-  const enriched: Conversation[] = ((convs ?? []) as Conversation[]).map((conv) => {
-    const members = membersList
-      .filter((m) => m.conversation_id === conv.id)
-      .map((m) => ({ ...m, profile: profileMap.get(m.user_id) }));
+  const enriched: Conversation[] = dedupeById((convs ?? []) as Conversation[]).map((conv) => {
+    const members = dedupeByKey(
+      membersList
+        .filter((m) => m.conversation_id === conv.id)
+        .map((m) => ({ ...m, profile: profileMap.get(m.user_id) })),
+      (m) => m.user_id
+    );
     const myMem = members.find((m) => m.user_id === userId);
     const myRole = myMem?.role ?? 'member';
-    const channels = allChannels.filter((ch) => {
-      if (ch.conversation_id !== conv.id) return false;
-      if (!ch.is_private) return true;
-      if (myRole === 'owner' || myRole === 'admin') return true;
-      return Array.isArray(ch.allowed_roles) && ch.allowed_roles.includes(myRole);
-    });
-    const categories = allCategories.filter((cat) => cat.conversation_id === conv.id);
+    const channels = dedupeById(
+      allChannels.filter((ch) => {
+        if (ch.conversation_id !== conv.id) return false;
+        if (!ch.is_private) return true;
+        if (myRole === 'owner' || myRole === 'admin') return true;
+        return Array.isArray(ch.allowed_roles) && ch.allowed_roles.includes(myRole);
+      })
+    );
+    const categories = dedupeById(allCategories.filter((cat) => cat.conversation_id === conv.id));
     const peer =
       conv.type === 'dm' ? members.find((m) => m.user_id !== userId)?.profile : undefined;
     return {
@@ -2260,7 +2273,9 @@ export async function fetchConversations(userId: string): Promise<{
   const mySet = new Set(myConvIds);
   return {
     memberConversations: enriched,
-    discoverPublicGroups: ((publicGroups ?? []) as Conversation[]).filter((g) => !mySet.has(g.id)),
+    discoverPublicGroups: dedupeById(
+      ((publicGroups ?? []) as Conversation[]).filter((g) => !mySet.has(g.id))
+    ),
   };
 }
 
@@ -2293,7 +2308,7 @@ export async function fetchMessages(
   }
   if (error) throw error;
 
-  const list = ((msgs ?? []) as Message[]).reverse();
+  const list = dedupeById(((msgs ?? []) as Message[]).reverse());
   if (list.length === 0) return [];
 
   const msgIds = list.map((m) => m.id);
@@ -2485,17 +2500,42 @@ export async function sendMessage(params: {
     ...(params.channelId ? { channel_id: params.channelId } : {}),
   };
 
-  let { data, error } = await client
-    .from('messages')
-    .insert(insertPayload)
-    .select('*')
-    .single();
-  if (error && isMissingSchemaObjectError(error)) {
-    if (params.channelId) delete insertPayload.channel_id;
-    if (waveformPeaks) delete insertPayload.waveform_peaks;
-    const retry = await client.from('messages').insert(insertPayload).select('*').single();
-    data = retry.data;
-    error = retry.error;
+  // Server-authoritative authorization for group channels (never bypasses 403/401/400)
+  let data: Record<string, any> | null = null;
+  let error: any = null;
+
+  if (params.channelId && firebaseAuth?.currentUser) {
+    try {
+      const apiRes = await fetchGroupApi<{ message: Message }>(
+        `/${encodeURIComponent(params.conversationId)}/channels/${encodeURIComponent(params.channelId)}/messages`,
+        {
+          method: 'POST',
+          body: JSON.stringify(insertPayload),
+        }
+      );
+      data = apiRes.message as unknown as Record<string, any>;
+    } catch (apiErr) {
+      const msg = extractApiErrorMessage(apiErr);
+      if (uploadedVoicePath) {
+        await client.storage.from('voice-messages').remove([uploadedVoicePath]).catch(() => {});
+      }
+      throw new Error(msg);
+    }
+  } else {
+    const primary = await client
+      .from('messages')
+      .insert(insertPayload)
+      .select('*')
+      .single();
+    data = primary.data as Record<string, any> | null;
+    error = primary.error;
+    if (error && isMissingSchemaObjectError(error)) {
+      if (params.channelId) delete insertPayload.channel_id;
+      if (waveformPeaks) delete insertPayload.waveform_peaks;
+      const retry = await client.from('messages').insert(insertPayload).select('*').single();
+      data = retry.data as Record<string, any> | null;
+      error = retry.error;
+    }
   }
   // Backwards-compatibility fallback when Migration 026 has not yet added 'gif'/'sticker'
   // to public.messages.messages_message_type_check (Postgres error 23514).
@@ -2874,6 +2914,17 @@ export async function updateMemberRole(
 }
 
 export async function removeGroupMember(conversationId: string, targetUserId: string) {
+  if (firebaseAuth?.currentUser) {
+    try {
+      await kickGroupMember(conversationId, targetUserId);
+      return;
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status && status < 500) {
+        throw err;
+      }
+    }
+  }
   const client = requireSupabaseClient();
   const { error } = await client
     .from('conversation_members')
@@ -3208,6 +3259,20 @@ export async function deleteGroupRoleDef(groupId: string, roleId: string): Promi
   await fetchGroupApi(`/${encodeURIComponent(groupId)}/roles/${encodeURIComponent(roleId)}`, {
     method: 'DELETE',
   });
+}
+
+export async function reorderGroupRoles(
+  groupId: string,
+  roleIds: string[]
+): Promise<GroupRoleDef[]> {
+  const res = await fetchGroupApi<{ roles: GroupRoleDef[] }>(
+    `/${encodeURIComponent(groupId)}/roles/reorder`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ roleIds }),
+    }
+  );
+  return res.roles;
 }
 
 export async function patchGroupMember(
@@ -3855,7 +3920,7 @@ export async function fetchShopGifts(): Promise<import('../types/flick').ShopGif
 }
 
 async function fetchAuthedJsonApi<T>(
-  basePath: '/api/shards' | '/api/media',
+  basePath: '/api/shards' | '/api/media' | '/api/settings' | '/api/coins',
   path: string,
   init: RequestInit = {},
   requireAuth = true
@@ -4105,5 +4170,242 @@ export async function deleteCustomChatMedia(id: string): Promise<void> {
     method: 'DELETE',
   });
 }
+
+// ----------------------------------------------------------------------------
+// SETTINGS SYSTEM API (/api/settings)
+// ----------------------------------------------------------------------------
+export interface AccountInfoPayload {
+  profile: Profile;
+  firebase: {
+    uid: string;
+    email: string | null;
+    emailVerified: boolean;
+    phoneNumber: string | null;
+    creationTime: string | null;
+    lastSignInTime: string | null;
+    tokensValidAfterTime: string | null;
+    providers: string[];
+  };
+}
+
+export async function fetchAccountInfo(): Promise<AccountInfoPayload> {
+  return fetchAuthedJsonApi<AccountInfoPayload>('/api/settings', '/account-info', {
+    method: 'GET',
+  });
+}
+
+export async function updateAccountUsername(username: string): Promise<{ profile: Profile; username: string }> {
+  const res = await fetchAuthedJsonApi<{ profile: Record<string, any>; username: string }>(
+    '/api/settings',
+    '/username',
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ username }),
+    }
+  );
+  return { profile: normalizeClientProfile(res.profile as unknown as Profile), username: res.username };
+}
+
+export async function updateAccountDisplayName(displayName: string): Promise<Profile> {
+  const res = await fetchAuthedJsonApi<{ profile: Record<string, any> }>(
+    '/api/settings',
+    '/display-name',
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ display_name: displayName }),
+    }
+  );
+  return normalizeClientProfile(res.profile as unknown as Profile);
+}
+
+export async function syncVerifiedPhoneNumber(): Promise<{
+  profile: Profile;
+  phoneNumber: string;
+  migrationPending?: boolean;
+}> {
+  const res = await fetchAuthedJsonApi<{
+    profile: Record<string, any>;
+    phoneNumber: string;
+    migrationPending?: boolean;
+  }>('/api/settings', '/phone', { method: 'PATCH' });
+  return {
+    profile: normalizeClientProfile(res.profile as unknown as Profile),
+    phoneNumber: res.phoneNumber,
+    migrationPending: res.migrationPending,
+  };
+}
+
+export async function fetchCallHistoryPage(
+  limit = 20,
+  offset = 0
+): Promise<{
+  calls: import('../lib/appPreferences').CallHistoryEntry[];
+  total: number;
+  hasMore: boolean;
+  migration031Pending?: boolean;
+}> {
+  return fetchAuthedJsonApi(
+    '/api/settings',
+    `/call-history?limit=${encodeURIComponent(String(limit))}&offset=${encodeURIComponent(String(offset))}`,
+    { method: 'GET' }
+  );
+}
+
+export async function recordCallHistoryEntry(entry: {
+  peer_id?: string | null;
+  peer_name: string;
+  peer_avatar_url?: string | null;
+  call_type: 'voice' | 'video';
+  direction: 'incoming' | 'outgoing';
+  status: 'completed' | 'missed' | 'declined' | 'cancelled';
+  duration_seconds: number;
+  started_at: string;
+  ended_at?: string | null;
+}): Promise<{ call: import('../lib/appPreferences').CallHistoryEntry | null; migration031Pending?: boolean }> {
+  return fetchAuthedJsonApi('/api/settings', '/call-history', {
+    method: 'POST',
+    body: JSON.stringify(entry),
+  });
+}
+
+export async function clearCallHistoryRemote(): Promise<void> {
+  await fetchAuthedJsonApi('/api/settings', '/call-history', { method: 'DELETE' });
+}
+
+export async function submitSupportRequest(payload: {
+  category: 'account' | 'privacy' | 'friends' | 'calls' | 'groups' | 'payments' | 'bug' | 'other';
+  subject: string;
+  message: string;
+}): Promise<{ ticket: Record<string, unknown> }> {
+  return fetchAuthedJsonApi('/api/settings', '/support', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchActiveSessionsInfo(): Promise<{
+  uid: string;
+  email: string | null;
+  userAgent: string | null;
+  lastSignInTime: string | null;
+  tokensValidAfterTime: string | null;
+  providers: string[];
+  canRevokeSessions: boolean;
+}> {
+  return fetchAuthedJsonApi('/api/settings', '/sessions', { method: 'GET' });
+}
+
+export async function revokeAllOtherSessions(): Promise<{ revoked: boolean; revokedAt: string }> {
+  return fetchAuthedJsonApi('/api/settings', '/revoke-sessions', { method: 'POST' });
+}
+
+export async function fetchCoinCenterState(): Promise<import('../types/flick').CoinCenterStatePayload> {
+  return fetchAuthedJsonApi('/api/coins', '/center', { method: 'GET' });
+}
+
+export async function fetchCoinLeaderboard(
+  limit = 50
+): Promise<import('../types/flick').CoinLeaderboardPayload> {
+  return fetchAuthedJsonApi(
+    '/api/coins',
+    `/leaderboard?limit=${encodeURIComponent(String(limit))}`,
+    { method: 'GET' }
+  );
+}
+
+export async function startRewardedAdSession(params: {
+  taskId: string;
+  platform: 'android' | 'web';
+}): Promise<{
+  sessionId: string;
+  taskId: string;
+  provider: string;
+  gameId: string;
+  placementId: string;
+  testMode: boolean;
+  liveMonetizationEnabled: boolean;
+  supportsPause: boolean;
+  expiresAt: string;
+  sessionToken: string;
+}> {
+  return fetchAuthedJsonApi('/api/coins', '/ads/session', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function completeRewardedAdSession(params: {
+  sessionId: string;
+  sessionToken: string;
+  completionState: string;
+  placementId?: string;
+  errorMessage?: string;
+}): Promise<{
+  ok: boolean;
+  rewardEligible: boolean;
+  awaitingS2SVerification?: boolean;
+  status: string;
+  completionState: string;
+  sessionId?: string;
+  task?: import('../types/flick').DailyTaskRecord | null;
+  rewardCoins?: number;
+  message?: string;
+}> {
+  return fetchAuthedJsonApi(
+    '/api/coins',
+    `/ads/session/${encodeURIComponent(params.sessionId)}/complete`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        sessionToken: params.sessionToken,
+        completionState: params.completionState,
+        placementId: params.placementId,
+        errorMessage: params.errorMessage,
+      }),
+    }
+  );
+}
+
+export async function claimDailyTaskReward(params: {
+  taskId: string;
+  sessionId: string;
+  idempotencyKey: string;
+}): Promise<{
+  ok: boolean;
+  alreadyClaimed: boolean;
+  coins: number;
+  awarded: number;
+  transactionId: string;
+  claimedAt: string;
+}> {
+  return fetchAuthedJsonApi(
+    '/api/coins',
+    `/tasks/${encodeURIComponent(params.taskId)}/claim`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        sessionId: params.sessionId,
+        idempotencyKey: params.idempotencyKey,
+      }),
+    }
+  );
+}
+
+export async function fetchChatStreak(
+  conversationId: string
+): Promise<import('../types/flick').ChatStreakState> {
+  return fetchAuthedJsonApi(
+    '/api/coins',
+    `/streaks/${encodeURIComponent(conversationId)}`,
+    { method: 'GET' }
+  );
+}
+
+export async function fetchAllChatStreaks(): Promise<{
+  streaks: Array<Omit<import('../types/flick').ChatStreakState, 'iSentToday' | 'peerSentToday' | 'qualifiedToday' | 'historyDays'>>;
+}> {
+  return fetchAuthedJsonApi('/api/coins', '/streaks', { method: 'GET' });
+}
+
 
 

@@ -236,6 +236,10 @@ jobs:
             echo "=== aapt2 manifest & permission audit ==="
             BADGING=$("$BUILD_TOOLS/aapt2" dump badging release-apk/Flick-chat.apk)
             echo "$BADGING" | grep -E "^(package:|application-label:|application-debuggable|uses-permission:|uses-feature:)" || true
+            if ! echo "$BADGING" | grep -q "package: name='com.flickchat.app'"; then
+              echo "::error::APK package mismatch! Expected com.flickchat.app"
+              exit 1
+            fi
             if echo "$BADGING" | grep -q "application-debuggable"; then
               echo "::error::Release APK must not be debuggable!"
               exit 1

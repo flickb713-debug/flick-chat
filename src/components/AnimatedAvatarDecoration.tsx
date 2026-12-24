@@ -20,6 +20,13 @@ export interface AnimatedAvatarDecorationProps {
 }
 
 type DecorationIdKey =
+  | 'christmas_wreath'
+  | 'frozen_icicles'
+  | 'snow_forest'
+  | 'cozy_winter'
+  | 'snow_queen'
+  | 'frozen_glass'
+  | 'snowman_party'
   | 'inferno_aura'
   | 'thunder_soul'
   | 'angel_wings'
@@ -43,6 +50,83 @@ interface DecorationFrameConfig {
 }
 
 const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
+  christmas_wreath: {
+    id: 'christmas_wreath',
+    imageUrl: '/assets/decorations/christmas_wreath.png',
+    label: 'Christmas Wreath',
+    overlayScale: 1.54,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 65,
+    animClass: 'fc-dec-anim-wreath',
+    motionClass: 'fc-dec-motion-wreath',
+  },
+  frozen_icicles: {
+    id: 'frozen_icicles',
+    imageUrl: '/assets/decorations/frozen_icicles.png',
+    label: 'Frozen Icicles',
+    overlayScale: 1.98,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 50,
+    animClass: 'fc-dec-anim-icicles',
+    motionClass: 'fc-dec-motion-icicles',
+  },
+  snow_forest: {
+    id: 'snow_forest',
+    imageUrl: '/assets/decorations/snow_forest.png',
+    label: 'Snow Forest',
+    overlayScale: 1.76,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 56,
+    animClass: 'fc-dec-anim-forest',
+    motionClass: 'fc-dec-motion-forest',
+  },
+  cozy_winter: {
+    id: 'cozy_winter',
+    imageUrl: '/assets/decorations/cozy_winter.png',
+    label: 'Cozy Winter',
+    overlayScale: 2.15,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 46,
+    animClass: 'fc-dec-anim-cozy',
+    motionClass: 'fc-dec-motion-cozy',
+  },
+  snow_queen: {
+    id: 'snow_queen',
+    imageUrl: '/assets/decorations/snow_queen.png',
+    label: 'Snow Queen',
+    overlayScale: 1.78,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 56,
+    animClass: 'fc-dec-anim-snowqueen',
+    motionClass: 'fc-dec-motion-snowqueen',
+  },
+  frozen_glass: {
+    id: 'frozen_glass',
+    imageUrl: '/assets/decorations/frozen_glass.png',
+    label: 'Frozen Glass',
+    overlayScale: 1.6,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 62,
+    animClass: 'fc-dec-anim-frozenglass',
+    motionClass: 'fc-dec-motion-frozenglass',
+  },
+  snowman_party: {
+    id: 'snowman_party',
+    imageUrl: '/assets/decorations/snowman_party.png',
+    label: 'Snowman Party',
+    overlayScale: 1.46,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 68,
+    animClass: 'fc-dec-anim-snowman',
+    motionClass: 'fc-dec-motion-snowman',
+  },
   inferno_aura: {
     id: 'inferno_aura',
     imageUrl: '/assets/decorations/inferno_aura.png',
@@ -182,6 +266,78 @@ const DecorationAmbientLayer: React.FC<{
   const ringMask = `radial-gradient(closest-side circle, transparent 0% ${config.innerCutoutPct}%, black ${config.innerCutoutPct + 3}% 86%, transparent 98%)`;
 
   switch (config.id) {
+    case 'christmas_wreath':
+      return (
+        <>
+          <span className="fc-fx-holiday-light fc-fx-holiday-light-1" />
+          <span className="fc-fx-holiday-light fc-fx-holiday-light-2" />
+          <span className="fc-fx-holiday-light fc-fx-holiday-light-3" />
+          <span className="fc-fx-holiday-light fc-fx-holiday-light-4" />
+        </>
+      );
+
+    case 'frozen_icicles':
+      return (
+        <>
+          <span className="fc-fx-snow fc-fx-snow-1" />
+          <span className="fc-fx-snow fc-fx-snow-2" />
+          <span className="fc-fx-snow fc-fx-snow-3" />
+          <span className="fc-fx-ice fc-fx-ice-1" />
+        </>
+      );
+
+    case 'snow_forest':
+      return (
+        <>
+          <span className="fc-fx-snow fc-fx-snow-1" />
+          <span className="fc-fx-snow fc-fx-snow-2" />
+          <span className="fc-fx-snow fc-fx-snow-3" />
+          <span className="fc-fx-snow fc-fx-snow-4" />
+        </>
+      );
+
+    case 'cozy_winter':
+      return (
+        <>
+          <span className="fc-fx-snow fc-fx-snow-2" />
+          <span className="fc-fx-mote fc-fx-mote-1" />
+          <span className="fc-fx-mote fc-fx-mote-2" />
+          <span className="fc-fx-snow fc-fx-snow-4" />
+        </>
+      );
+
+    case 'snow_queen':
+      return (
+        <>
+          <span className="fc-fx-ice fc-fx-ice-1" />
+          <span className="fc-fx-ice fc-fx-ice-2" />
+          <span className="fc-fx-snow fc-fx-snow-3" />
+          <span className="fc-fx-ice fc-fx-ice-4" />
+        </>
+      );
+
+    case 'frozen_glass':
+      return (
+        <span
+          className="absolute inset-0 rounded-full overflow-hidden pointer-events-none"
+          style={{
+            WebkitMaskImage: ringMask,
+            maskImage: ringMask,
+          }}
+        >
+          <span className="fc-fx-ice-shimmer" />
+        </span>
+      );
+
+    case 'snowman_party':
+      return (
+        <>
+          <span className="fc-fx-snow fc-fx-snow-1" />
+          <span className="fc-fx-snow fc-fx-snow-3" />
+          <span className="fc-fx-snow fc-fx-snow-4" />
+        </>
+      );
+
     case 'inferno_aura':
       return (
         <>
@@ -297,7 +453,9 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
 }) => {
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [inViewport, setInViewport] = useState(true);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
 
   const requestedPx = resolveSizePx(size);
   const normalizedDecId = (decorationId ?? '').trim();
@@ -326,6 +484,21 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
     }
   }, [safeSrc]);
 
+  useEffect(() => {
+    if (!animated || !hasDecoration || typeof IntersectionObserver === 'undefined') return;
+    const node = containerRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) setInViewport(entry.isIntersecting);
+      },
+      { rootMargin: '80px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [animated, hasDecoration]);
+
   const initials = (name || 'F')
     .trim()
     .split(/\s+/)
@@ -337,10 +510,15 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
   const radiusClass = useCircle ? 'rounded-full' : 'rounded-xl';
   const fontSize = Math.max(10, Math.round(px * 0.34));
   const statusSize = Math.max(10, Math.min(18, Math.round(px * 0.25)));
-  const animStateClass = animated ? 'fc-dec-animated' : 'fc-dec-static';
+  const animStateClass = animated
+    ? inViewport
+      ? 'fc-dec-animated'
+      : 'fc-dec-animated fc-dec-paused'
+    : 'fc-dec-static';
 
   return (
     <div
+      ref={containerRef}
       className={`relative inline-flex items-center justify-center shrink-0 ${className}`}
       style={{ width: px, height: px }}
     >

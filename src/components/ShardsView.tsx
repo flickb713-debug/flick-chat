@@ -418,7 +418,7 @@ export const ShardsView: React.FC<ShardsViewProps> = ({
                     <ul className="space-y-2">
                       {plan.benefits.map((benefit) => (
                         <li
-                          key={benefit}
+                          key={`${plan.planId}-${benefit}`}
                           className="text-xs text-[#C7CDD9] flex items-start gap-2.5 leading-relaxed"
                         >
                           <Check className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5" />

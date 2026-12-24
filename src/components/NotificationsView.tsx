@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { BrandLogo } from './BrandLogo';
+import { dedupeById } from '../lib/dedupe';
 import { formatRelativeTime } from '../lib/validation';
 import type { AppNotification } from '../types/flick';
 
@@ -62,17 +63,19 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   const [category, setCategory] = useState<NotifCategory>('all');
 
   const filtered = useMemo(() => {
-    return notifications.filter((n) => {
-      if (category === 'all') return true;
-      if (category === 'messages') return n.type === 'dm_message';
-      if (category === 'friend_requests')
-        return n.type === 'friend_request' || n.type === 'friend_accepted';
-      if (category === 'group_invitations') return n.type === 'group_invite';
-      if (category === 'mentions') return n.type === 'mention';
-      if (category === 'system')
-        return n.type === 'system' || n.type === 'group_role' || n.type === 'voice_started';
-      return true;
-    });
+    return dedupeById(
+      notifications.filter((n) => {
+        if (category === 'all') return true;
+        if (category === 'messages') return n.type === 'dm_message';
+        if (category === 'friend_requests')
+          return n.type === 'friend_request' || n.type === 'friend_accepted';
+        if (category === 'group_invitations') return n.type === 'group_invite';
+        if (category === 'mentions') return n.type === 'mention';
+        if (category === 'system')
+          return n.type === 'system' || n.type === 'group_role' || n.type === 'voice_started';
+        return true;
+      })
+    );
   }, [notifications, category]);
 
   const getIcon = (type: AppNotification['type']) => {

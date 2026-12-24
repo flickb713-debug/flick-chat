@@ -107,6 +107,7 @@ interface ShopViewProps {
     message?: string;
   }) => Promise<void>;
   onClaimCoins: () => Promise<{ awarded: number; coins: number; nextClaimAt: string }>;
+  onOpenCoinCenter?: () => void;
 }
 
 const CoinIcon: React.FC<{ className?: string }> = ({ className = 'w-4 h-4' }) => (
@@ -296,10 +297,12 @@ export const ShopView: React.FC<ShopViewProps> = ({
   onEquip,
   onGiftDecoration,
   onClaimCoins,
+  onOpenCoinCenter,
 }) => {
   const decorations = useMemo(() => {
     const map = new Map(catalog.map((item) => [item.id, item]));
-    return DEFAULT_AVATAR_DECORATIONS.map((defItem) => map.get(defItem.id) ?? defItem);
+    const list = DEFAULT_AVATAR_DECORATIONS.map((defItem) => map.get(defItem.id) ?? defItem);
+    return list.sort((a, b) => (a.sort_order ?? 99) - (b.sort_order ?? 99));
   }, [catalog]);
 
   const [collectionView, setCollectionView] = useState<'main' | 'all_decorations' | 'nameplates' | 'effects'>(() => {
@@ -493,7 +496,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
             />
           </div>
 
-          {(equipped || owned) && (
+          {(equipped || owned) ? (
             <span className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#1C1C1C] border border-[#303030] text-[10px] font-semibold text-white">
               {equipped ? (
                 <>
@@ -504,7 +507,11 @@ export const ShopView: React.FC<ShopViewProps> = ({
                 <span>Owned</span>
               )}
             </span>
-          )}
+          ) : (dec.sort_order ?? 99) <= 7 ? (
+            <span className="absolute top-2.5 left-2.5 inline-flex items-center px-2 py-0.5 rounded-full bg-white text-black font-bold text-[9px] tracking-wider uppercase">
+              NEW
+            </span>
+          ) : null}
         </div>
 
         <div className="mt-2.5 px-1 w-full space-y-0.5">
@@ -568,15 +575,27 @@ export const ShopView: React.FC<ShopViewProps> = ({
             </h1>
           </div>
 
-          {/* Right slot: Quiet Tabular Coin Balance */}
+          {/* Right slot: Quiet Tabular Coin Balance (opens Coin Center when wired) */}
           <div className="flex items-center justify-end">
-            <div
-              aria-label={`Balance ${formatCoins(coins)} Coins`}
-              className="min-h-[36px] px-3 rounded-full bg-[#1C1C1C] border border-[#303030] inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold text-white"
-            >
-              <CoinIcon className="w-3.5 h-3.5" />
-              <span>{formatCoins(coins)}</span>
-            </div>
+            {onOpenCoinCenter ? (
+              <button
+                type="button"
+                onClick={onOpenCoinCenter}
+                aria-label={`Open Coin Center (${formatCoins(coins)} Coins)`}
+                className="min-h-[36px] px-3 rounded-full bg-[#1C1C1C] hover:bg-[#262626] border border-[#303030] hover:border-amber-400/60 inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold text-white cursor-pointer press-scale transition-colors"
+              >
+                <CoinIcon className="w-3.5 h-3.5" />
+                <span>{formatCoins(coins)}</span>
+              </button>
+            ) : (
+              <div
+                aria-label={`Balance ${formatCoins(coins)} Coins`}
+                className="min-h-[36px] px-3 rounded-full bg-[#1C1C1C] border border-[#303030] inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold text-white"
+              >
+                <CoinIcon className="w-3.5 h-3.5" />
+                <span>{formatCoins(coins)}</span>
+              </div>
+            )}
           </div>
         </motion.header>
       </div>

@@ -184,17 +184,17 @@ export function CommunityOverviewModal({
     >
       <div className="min-w-0">
         <div className="text-[15px] font-medium text-white leading-snug">{label}</div>
-        <div className="text-xs text-neutral-400 mt-0.5 leading-snug">{description}</div>
+        <div className="text-xs text-[#A0A0A0] mt-0.5 leading-snug">{description}</div>
       </div>
       <span
         aria-hidden="true"
         className={`w-12 h-7 rounded-full p-0.5 shrink-0 transition-colors duration-200 flex items-center ${
-          value ? 'bg-white justify-end' : 'bg-[#2C2C33] justify-start'
+          value ? 'bg-white justify-end' : 'bg-[#1E1E1E] justify-start'
         }`}
       >
         <span
           className={`w-6 h-6 rounded-full transition-colors duration-200 ${
-            value ? 'bg-[#0B0B0E]' : 'bg-neutral-400'
+            value ? 'bg-[#000000]' : 'bg-neutral-400'
           }`}
         />
       </span>
@@ -233,7 +233,7 @@ export function CommunityOverviewModal({
         animate={{ y: dragY }}
         transition={{ type: 'spring', damping: 32, stiffness: 320 }}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg max-h-[90vh] bg-[#0B0B0E] rounded-t-[30px] flex flex-col overflow-hidden"
+        className="w-full max-w-lg max-h-[90vh] bg-[#000000] rounded-t-[30px] flex flex-col overflow-hidden"
       >
         {/* Draggable Handle */}
         <div
@@ -251,7 +251,7 @@ export function CommunityOverviewModal({
           {/* Header: Rounded-Square Logo, Name, Member & Online Count */}
           <div className="flex items-start justify-between gap-3 pt-1">
             <div className="flex items-center gap-3.5 min-w-0">
-              <div className="w-16 h-16 rounded-[20px] bg-[#1A1A20] flex items-center justify-center overflow-hidden shrink-0 text-2xl font-bold text-white">
+              <div className="w-16 h-16 rounded-[20px] bg-[#1E1E1E] flex items-center justify-center overflow-hidden shrink-0 text-2xl font-bold text-white">
                 {group.icon_url ? (
                   <img
                     src={group.icon_url}
@@ -277,14 +277,14 @@ export function CommunityOverviewModal({
                     </span>
                   )}
                 </div>
-                <div className="flex items-center gap-2.5 text-xs text-neutral-400 mt-1 tabular-nums">
+                <div className="flex items-center gap-2.5 text-xs text-[#A0A0A0] mt-1 tabular-nums">
                   <span className="inline-flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-white" />
                     {onlineCount} Online
                   </span>
                   <span className="inline-flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-neutral-500" />
-                    {totalMembers} Members
+                    {totalMembers} {totalMembers === 1 ? 'Member' : 'Members'}
                   </span>
                 </div>
               </div>
@@ -294,7 +294,7 @@ export function CommunityOverviewModal({
               type="button"
               onClick={onClose}
               aria-label="Close community profile"
-              className="w-9 h-9 rounded-full bg-[#18181D] text-neutral-300 hover:text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+              className="w-9 h-9 rounded-full bg-[#1E1E1E] text-neutral-300 hover:text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
@@ -313,7 +313,7 @@ export function CommunityOverviewModal({
                   key={action.label}
                   type="button"
                   onClick={action.onClick}
-                  className="flex flex-col items-center justify-center gap-1.5 py-2.5 rounded-[18px] bg-[#151519] hover:bg-[#1E1E24] active:scale-[0.97] transition cursor-pointer"
+                  className="flex flex-col items-center justify-center gap-1.5 py-2.5 rounded-[18px] bg-[#151515] border border-white/[0.09] hover:bg-[#1E1E1E] hover:border-white/25 active:scale-[0.97] transition cursor-pointer"
                 >
                   <span className="w-10 h-10 rounded-full bg-white/[0.08] flex items-center justify-center text-white">
                     <Icon className="w-5 h-5" />
@@ -333,7 +333,7 @@ export function CommunityOverviewModal({
           )}
 
           {/* Mark As Read */}
-          <section className="rounded-[20px] bg-[#151519] overflow-hidden">
+          <section className="rounded-[20px] bg-[#151515] border border-white/[0.09] overflow-hidden">
             <button
               type="button"
               onClick={handleMarkReadClick}
@@ -349,7 +349,7 @@ export function CommunityOverviewModal({
 
           {/* Create & Edit Actions (Permission-Controlled) */}
           {showCreateCard && (
-            <section className="rounded-[20px] bg-[#151519] divide-y divide-white/[0.07] overflow-hidden">
+            <section className="rounded-[20px] bg-[#151515] border border-white/[0.09] divide-y divide-white/[0.06] overflow-hidden">
               {canManageChannels && (
                 <button
                   type="button"
@@ -406,7 +406,7 @@ export function CommunityOverviewModal({
           )}
 
           {/* Toggles */}
-          <section className="rounded-[20px] bg-[#151519] divide-y divide-white/[0.07] overflow-hidden">
+          <section className="rounded-[20px] bg-[#151515] border border-white/[0.09] divide-y divide-white/[0.06] overflow-hidden">
             {renderToggleRow(
               'Hide Muted Channels',
               'Collapse channels muted from the sidebar.',
@@ -431,14 +431,14 @@ export function CommunityOverviewModal({
           </section>
 
           {/* Safety: Report Raid & Security Actions */}
-          <section className="rounded-[20px] bg-[#151519] divide-y divide-white/[0.07] overflow-hidden">
+          <section className="rounded-[20px] bg-[#151515] border border-white/[0.09] divide-y divide-white/[0.06] overflow-hidden">
             <button
               type="button"
               onClick={onReportCommunity}
               className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-[15px] font-medium text-neutral-200 active:bg-white/[0.06] hover:bg-white/[0.03] transition-colors cursor-pointer"
             >
               <span className="flex items-center gap-3.5">
-                <ShieldAlert className="w-5 h-5 text-neutral-400" />
+                <ShieldAlert className="w-5 h-5 text-[#A0A0A0]" />
                 Report Raid
               </span>
               <ChevronRight className="w-4 h-4 text-neutral-500" />
@@ -460,9 +460,9 @@ export function CommunityOverviewModal({
 
           {/* Developer Mode & Server ID (when enabled) */}
           {developerMode && (
-            <section className="rounded-[20px] bg-[#151519] p-4 flex items-center justify-between gap-3">
+            <section className="rounded-[20px] bg-[#151515] border border-white/[0.09] p-4 flex items-center justify-between gap-3">
               <div className="min-w-0">
-                <div className="text-[11px] uppercase tracking-wider font-semibold text-neutral-400 flex items-center gap-1.5">
+                <div className="text-[11px] uppercase tracking-wider font-semibold text-[#A0A0A0] flex items-center gap-1.5">
                   <Code2 className="w-3.5 h-3.5" />
                   Developer Mode · Server ID
                 </div>

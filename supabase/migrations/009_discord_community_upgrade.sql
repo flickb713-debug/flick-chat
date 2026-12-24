@@ -12,6 +12,121 @@
 
 create extension if not exists pgcrypto;
 
+-- 0. Ensure prerequisite helper functions exist (safe fallback if 005/014 were partially applied)
+do $$
+begin
+  if not exists (
+    select 1 from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'set_updated_at'
+  ) then
+    execute $fn$
+      create or replace function public.set_updated_at()
+      returns trigger
+      language plpgsql
+      as $body$
+      begin
+        new.updated_at = now();
+        return new;
+      end;
+      $body$;
+    $fn$;
+  end if;
+
+  if not exists (
+    select 1 from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'get_my_profile_id'
+  ) then
+    execute $fn$
+      create or replace function public.get_my_profile_id()
+      returns uuid
+      language sql
+      stable
+      security definer
+      set search_path = ''
+      as $body$
+        select p.id from public.profiles p
+        where p.firebase_uid = coalesce(
+          case
+            when left(ltrim(coalesce(current_setting('request.jwt.claims', true), '')), 1) = '{'
+            then (current_setting('request.jwt.claims', true)::jsonb ->> 'sub')
+            else null
+          end,
+          nullif(current_setting('request.jwt.claim.sub', true), '')
+        )
+        limit 1;
+      $body$;
+    $fn$;
+  end if;
+
+  if not exists (
+    select 1 from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'is_app_admin'
+  ) then
+    execute $fn$
+      create or replace function public.is_app_admin()
+      returns boolean
+      language sql
+      stable
+      security definer
+      set search_path = ''
+      as $body$
+        select exists (
+          select 1 from public.profiles p
+          where p.id = public.get_my_profile_id()
+            and p.app_role = 'admin'
+        );
+      $body$;
+    $fn$;
+  end if;
+
+  if not exists (
+    select 1 from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'is_conversation_member'
+  ) then
+    execute $fn$
+      create or replace function public.is_conversation_member(conv_id uuid, uid uuid)
+      returns boolean
+      language sql
+      stable
+      security definer
+      set search_path = ''
+      as $body$
+        select exists (
+          select 1 from public.conversation_members cm
+          where cm.conversation_id = conv_id and cm.user_id = uid
+        );
+      $body$;
+    $fn$;
+  end if;
+
+  if not exists (
+    select 1 from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'has_group_role'
+  ) then
+    execute $fn$
+      create or replace function public.has_group_role(conv_id uuid, uid uuid, allowed_roles text[])
+      returns boolean
+      language sql
+      stable
+      security definer
+      set search_path = ''
+      as $body$
+        select exists (
+          select 1 from public.conversation_members cm
+          where cm.conversation_id = conv_id
+            and cm.user_id = uid
+            and cm.role = any(allowed_roles)
+        );
+      $body$;
+    $fn$;
+  end if;
+end $$;
+
 -- ----------------------------------------------------------------------------
 -- 1. EXTEND CONVERSATIONS WITH COMMUNITY, DISCOVERY & PRIVACY METADATA
 -- ----------------------------------------------------------------------------
@@ -20,7 +135,7 @@ alter table public.conversations add column if not exists is_verified boolean no
 alter table public.conversations add column if not exists is_featured boolean not null default false;
 alter table public.conversations add column if not exists require_approval boolean not null default false;
 alter table public.conversations add column if not exists discoverable boolean not null default true;
-alter table public.conversations add column if not exists accent_color text not null default '#DC2626';
+alter table public.conversations add column if not exists accent_color text not null default '#FFFFFF';
 alter table public.conversations add column if not exists icon_emoji text;
 alter table public.conversations add column if not exists privacy_level text not null default 'open';
 alter table public.conversations add column if not exists default_notifications text not null default 'all';
@@ -127,8 +242,7 @@ create table if not exists public.group_channels (
   name text not null check (char_length(trim(name)) between 1 and 48),
   slug text not null check (slug ~ '^[a-z0-9_-]{1,48}$'),
   description text not null default '' check (char_length(description) <= 240),
-  channel_type text not null default 'text'
-    check (channel_type in ('general', 'text', 'announcement', 'media', 'staff', 'voice')),
+  channel_type text not null default 'text',
   position integer not null default 0,
   is_private boolean not null default false,
   allowed_roles text[] not null default array['owner', 'admin', 'moderator', 'staff', 'member']::text[],
@@ -137,6 +251,25 @@ create table if not exists public.group_channels (
   updated_at timestamptz not null default now(),
   unique (conversation_id, slug)
 );
+
+-- Ensure channel_type constraint supports both 009 and 028/029 channel types ('memes' included)
+do $$
+declare
+  con_rec record;
+begin
+  for con_rec in
+    select conname
+    from pg_constraint
+    where conrelid = 'public.group_channels'::regclass
+      and contype = 'c'
+      and pg_get_constraintdef(oid) ilike '%channel_type%'
+  loop
+    execute format('alter table public.group_channels drop constraint if exists %I', con_rec.conname);
+  end loop;
+  alter table public.group_channels
+    add constraint group_channels_channel_type_check
+    check (channel_type in ('general', 'text', 'announcement', 'media', 'memes', 'staff', 'voice'));
+end $$;
 
 create index if not exists idx_group_channels_conv on public.group_channels (conversation_id, position asc);
 
@@ -226,9 +359,10 @@ begin
   end loop;
 end $$;
 
+-- Preserve 'gif' and 'sticker' from Migration 026 so re-running 009 never breaks media messages
 alter table public.messages
   add constraint messages_message_type_check
-  check (message_type in ('text', 'image', 'video', 'voice', 'file', 'announcement', 'system'));
+  check (message_type in ('text', 'image', 'video', 'voice', 'gif', 'sticker', 'file', 'announcement', 'system'));
 
 create index if not exists idx_messages_channel_created
   on public.messages (conversation_id, channel_id, created_at desc);
@@ -236,12 +370,16 @@ create index if not exists idx_messages_pinned
   on public.messages (conversation_id, pinned_at desc)
   where pinned_at is not null;
 
-alter table public.reports add column if not exists conversation_id uuid references public.conversations(id) on delete cascade;
-alter table public.reports add column if not exists resolution_note text;
-alter table public.reports add column if not exists resolved_by uuid references public.profiles(id) on delete set null;
-alter table public.reports add column if not exists resolved_at timestamptz;
-
-create index if not exists idx_reports_conv on public.reports (conversation_id, status, created_at desc);
+do $$
+begin
+  if to_regclass('public.reports') is not null then
+    alter table public.reports add column if not exists conversation_id uuid references public.conversations(id) on delete cascade;
+    alter table public.reports add column if not exists resolution_note text;
+    alter table public.reports add column if not exists resolved_by uuid references public.profiles(id) on delete set null;
+    alter table public.reports add column if not exists resolved_at timestamptz;
+    create index if not exists idx_reports_conv on public.reports (conversation_id, status, created_at desc);
+  end if;
+end $$;
 
 -- Optional safe storage bucket mime update so chat-media accepts PDF/TXT/CSV/JSON/ZIP/Docs
 do $$
@@ -297,23 +435,23 @@ begin
   insert into public.group_roles (conversation_id, name, slug, color, position, is_system, permissions)
   values
     (
-      conv_id, 'Owner', 'owner', '#FF3333', 1, true,
+      conv_id, 'Owner', 'owner', '#FFFFFF', 1, true,
       '{"manage_messages":true,"delete_messages":true,"pin_messages":true,"manage_members":true,"invite_members":true,"kick_members":true,"ban_members":true,"manage_channels":true,"manage_roles":true,"edit_group_info":true,"manage_group_settings":true,"manage_announcements":true,"view_audit_log":true,"mute_members":true}'::jsonb
     ),
     (
-      conv_id, 'Admin', 'admin', '#EF4444', 2, true,
+      conv_id, 'Admin', 'admin', '#E5E5E5', 2, true,
       '{"manage_messages":true,"delete_messages":true,"pin_messages":true,"manage_members":true,"invite_members":true,"kick_members":true,"ban_members":true,"manage_channels":true,"manage_roles":true,"edit_group_info":true,"manage_group_settings":true,"manage_announcements":true,"view_audit_log":true,"mute_members":true}'::jsonb
     ),
     (
-      conv_id, 'Moderator', 'moderator', '#F59E0B', 3, true,
+      conv_id, 'Moderator', 'moderator', '#CCCCCC', 3, true,
       '{"manage_messages":true,"delete_messages":true,"pin_messages":true,"manage_members":false,"invite_members":true,"kick_members":true,"ban_members":false,"manage_channels":false,"manage_roles":false,"edit_group_info":false,"manage_group_settings":false,"manage_announcements":true,"view_audit_log":true,"mute_members":true}'::jsonb
     ),
     (
-      conv_id, 'Staff', 'staff', '#38BDF8', 4, true,
+      conv_id, 'Staff', 'staff', '#A0A0A0', 4, true,
       '{"manage_messages":false,"delete_messages":false,"pin_messages":true,"manage_members":false,"invite_members":true,"kick_members":false,"ban_members":false,"manage_channels":false,"manage_roles":false,"edit_group_info":false,"manage_group_settings":false,"manage_announcements":true,"view_audit_log":false,"mute_members":false}'::jsonb
     ),
     (
-      conv_id, 'Member', 'member', '#B3B3B3', 5, true,
+      conv_id, 'Member', 'member', '#888888', 5, true,
       '{"manage_messages":false,"delete_messages":false,"pin_messages":false,"manage_members":false,"invite_members":false,"kick_members":false,"ban_members":false,"manage_channels":false,"manage_roles":false,"edit_group_info":false,"manage_group_settings":false,"manage_announcements":false,"view_audit_log":false,"mute_members":false}'::jsonb
     )
   on conflict (conversation_id, slug) do nothing;
@@ -408,9 +546,14 @@ as $$
 declare
   caller_id uuid := public.get_my_profile_id();
   mem record;
+  mem_json jsonb;
+  norm_role text;
   sys_perms jsonb;
   custom_perms jsonb;
+  extra_role_ids text[];
+  has_extra_perm boolean := false;
   raw_role text;
+  is_creator_owner boolean := false;
 begin
   if conv_id is null or uid is null or perm is null then
     return false;
@@ -428,6 +571,7 @@ begin
   if not (
     uid = caller_id
     or public.is_app_admin()
+    or current_user = 'service_role'
     or raw_role = 'service_role'
     or (nullif(current_setting('request.jwt.claims', true), '') is null and nullif(current_setting('request.jwt.claim.role', true), '') is null)
   ) then
@@ -438,7 +582,16 @@ begin
     return false;
   end if;
 
-  select cm.role, cm.custom_role_id, cm.can_post_announcements
+  select exists (
+    select 1 from public.conversations c
+    where c.id = conv_id and c.type = 'group' and c.created_by = uid
+  ) into is_creator_owner;
+
+  if is_creator_owner then
+    return true;
+  end if;
+
+  select cm.*
   into mem
   from public.conversation_members cm
   where cm.conversation_id = conv_id and cm.user_id = uid;
@@ -447,20 +600,26 @@ begin
     return false;
   end if;
 
-  if mem.role = 'owner' then
+  mem_json := to_jsonb(mem);
+  norm_role := lower(trim(coalesce(mem.role, 'member')));
+
+  if norm_role = 'owner' then
     return true;
   end if;
 
-  if perm = 'manage_announcements' and mem.can_post_announcements = true then
+  if perm = 'manage_announcements' and coalesce(mem.can_post_announcements, false) = true then
     return true;
   end if;
 
   select gr.permissions into sys_perms
   from public.group_roles gr
-  where gr.conversation_id = conv_id and gr.slug = mem.role
+  where gr.conversation_id = conv_id and gr.slug = norm_role
   limit 1;
 
-  if sys_perms is not null and coalesce((sys_perms ->> perm)::boolean, false) = true then
+  if sys_perms is not null and (
+    coalesce((sys_perms ->> 'administrator')::boolean, false) = true
+    or coalesce((sys_perms ->> perm)::boolean, false) = true
+  ) then
     return true;
   end if;
 
@@ -469,18 +628,41 @@ begin
     from public.group_roles gr
     where gr.id = mem.custom_role_id and gr.conversation_id = conv_id
     limit 1;
-    if custom_perms is not null and coalesce((custom_perms ->> perm)::boolean, false) = true then
+    if custom_perms is not null and (
+      coalesce((custom_perms ->> 'administrator')::boolean, false) = true
+      or coalesce((custom_perms ->> perm)::boolean, false) = true
+    ) then
       return true;
+    end if;
+  end if;
+
+  if jsonb_typeof(mem_json -> 'additional_role_ids') = 'array' then
+    select array_agg(elem) into extra_role_ids
+    from jsonb_array_elements_text(mem_json -> 'additional_role_ids') as elem;
+    if extra_role_ids is not null and array_length(extra_role_ids, 1) > 0 then
+      select exists (
+        select 1
+        from public.group_roles gr
+        where gr.conversation_id = conv_id
+          and gr.id::text = any(extra_role_ids)
+          and (
+            coalesce((gr.permissions ->> 'administrator')::boolean, false) = true
+            or coalesce((gr.permissions ->> perm)::boolean, false) = true
+          )
+      ) into has_extra_perm;
+      if has_extra_perm then
+        return true;
+      end if;
     end if;
   end if;
 
   -- Safe fallback if system role row was not seeded yet
   if sys_perms is null then
-    if mem.role = 'admin' then
+    if norm_role = 'admin' then
       return true;
-    elsif mem.role = 'moderator' and perm in ('manage_messages','delete_messages','pin_messages','invite_members','kick_members','manage_announcements','view_audit_log','mute_members') then
+    elsif norm_role = 'moderator' and perm in ('manage_messages','delete_messages','pin_messages','invite_members','kick_members','manage_announcements','view_audit_log','mute_members') then
       return true;
-    elsif mem.role = 'staff' and perm in ('pin_messages','invite_members','manage_announcements') then
+    elsif norm_role = 'staff' and perm in ('pin_messages','invite_members','manage_announcements') then
       return true;
     end if;
   end if;
@@ -792,15 +974,24 @@ begin
     nullif(claims ->> 'role', '')
   );
 
-  if (current_user = 'service_role' and jwt_role = 'service_role')
+  -- Allow verified Supabase service_role (supports both JWT and sb_secret_ keys) and DB migrations
+  if (current_user = 'service_role' and coalesce(nullif(jwt_role, ''), 'service_role') = 'service_role')
      or (current_user in ('postgres', 'supabase_admin') and coalesce(jwt_role, '') = '') then
+    return new;
+  end if;
+
+  -- Allow updated_at-only timestamp bumps without requiring owner/admin settings perms
+  if (to_jsonb(new) - 'updated_at') is not distinct from (to_jsonb(old) - 'updated_at') then
     return new;
   end if;
 
   me := public.get_my_profile_id();
   if me is null or old.type <> 'group' or not (
-    public.has_group_permission(old.id, me, 'edit_group_info')
+    old.created_by = me
+    or public.has_group_role(old.id, me, array['owner', 'admin'])
+    or public.has_group_permission(old.id, me, 'edit_group_info')
     or public.has_group_permission(old.id, me, 'manage_group_settings')
+    or public.is_app_admin()
   ) then
     raise exception 'Permission denied: insufficient group permissions'
       using errcode = '42501';
@@ -823,7 +1014,7 @@ begin
   end if;
 
   if new.invite_code is distinct from old.invite_code
-     and not public.has_group_role(old.id, me, array['owner']) then
+     and not (old.created_by = me or public.has_group_role(old.id, me, array['owner'])) then
     raise exception 'Permission denied: only group owners can modify legacy invite_code'
       using errcode = '42501';
   end if;
@@ -898,7 +1089,8 @@ begin
     nullif(claims ->> 'role', '')
   );
 
-  if (current_user = 'service_role' and jwt_role = 'service_role')
+  -- Allow verified Supabase service_role (supports both JWT and sb_secret_ keys) and DB migrations
+  if (current_user = 'service_role' and coalesce(nullif(jwt_role, ''), 'service_role') = 'service_role')
      or (current_user in ('postgres', 'supabase_admin') and coalesce(jwt_role, '') = '') then
     return new;
   end if;
@@ -926,7 +1118,7 @@ begin
   if new.muted_until is distinct from old.muted_until
      or new.muted_reason is distinct from old.muted_reason then
     caller_can_mute := public.has_group_permission(old.conversation_id, me, 'mute_members');
-    if not caller_can_mute or old.role = 'owner' then
+    if not caller_can_mute or lower(trim(coalesce(old.role, ''))) = 'owner' then
       raise exception 'Permission denied: cannot mute this member' using errcode = '42501';
     end if;
   end if;
@@ -934,7 +1126,10 @@ begin
   if new.role is distinct from old.role
      or new.custom_role_id is distinct from old.custom_role_id
      or new.can_post_announcements is distinct from old.can_post_announcements then
-    caller_is_owner := public.has_group_role(old.conversation_id, me, array['owner']);
+    caller_is_owner := exists (
+      select 1 from public.conversations c
+      where c.id = old.conversation_id and c.type = 'group' and c.created_by = me
+    ) or public.has_group_role(old.conversation_id, me, array['owner']);
     caller_can_roles := caller_is_owner or public.has_group_permission(old.conversation_id, me, 'manage_roles');
 
     if not caller_can_roles then
@@ -943,7 +1138,8 @@ begin
     end if;
 
     if not caller_is_owner then
-      if old.role in ('owner', 'admin') or new.role in ('owner', 'admin') then
+      if lower(trim(coalesce(old.role, ''))) in ('owner', 'admin')
+         or lower(trim(coalesce(new.role, ''))) in ('owner', 'admin') then
         raise exception 'Permission denied: only group owners can assign or alter owner/admin roles'
           using errcode = '42501';
       end if;
@@ -990,7 +1186,8 @@ begin
     nullif(claims ->> 'role', '')
   );
 
-  if (current_user = 'service_role' and jwt_role = 'service_role')
+  -- Allow verified Supabase service_role (supports both JWT and sb_secret_ keys) and DB migrations
+  if (current_user = 'service_role' and coalesce(nullif(jwt_role, ''), 'service_role') = 'service_role')
      or (current_user in ('postgres', 'supabase_admin') and coalesce(jwt_role, '') = '') then
     return new;
   end if;
@@ -1343,17 +1540,23 @@ create policy "group_audit_logs_insert_auth"
   );
 
 -- Update reports select policy so group moderators with manage_messages/view_audit_log can inspect group reports
-drop policy if exists "reports_select_own" on public.reports;
-create policy "reports_select_own_or_group_mod"
-  on public.reports for select to authenticated
-  using (
-    reporter_id = public.get_my_profile_id()
-    or public.is_app_admin()
-    or (
-      conversation_id is not null
-      and public.has_group_permission(conversation_id, public.get_my_profile_id(), 'manage_messages')
-    )
-  );
+do $$
+begin
+  if to_regclass('public.reports') is not null then
+    drop policy if exists "reports_select_own" on public.reports;
+    drop policy if exists "reports_select_own_or_group_mod" on public.reports;
+    create policy "reports_select_own_or_group_mod"
+      on public.reports for select to authenticated
+      using (
+        reporter_id = public.get_my_profile_id()
+        or public.is_app_admin()
+        or (
+          conversation_id is not null
+          and public.has_group_permission(conversation_id, public.get_my_profile_id(), 'manage_messages')
+        )
+      );
+  end if;
+end $$;
 
 -- ----------------------------------------------------------------------------
 -- 10. REALTIME PUBLICATION & POSTGREST SCHEMA RELOAD
@@ -1379,7 +1582,7 @@ begin
       ) then
         begin
           execute format('alter publication supabase_realtime add table public.%I', tbl);
-        exception when duplicate_object or undefined_object then
+        exception when duplicate_object or undefined_object or insufficient_privilege then
           null;
         end;
       end if;

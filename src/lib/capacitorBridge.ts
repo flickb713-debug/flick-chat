@@ -29,8 +29,56 @@ interface FlickDevicePluginInterface {
   }): Promise<{ voiceModeActive: boolean; speakerphoneOn: boolean }>;
 }
 
+export interface UnityAdsNativeStatus {
+  supported: boolean;
+  supportsPause: boolean;
+  initialized: boolean;
+  isInitializing: boolean;
+  isLoading: boolean;
+  isShowing: boolean;
+  isLoaded: boolean;
+  isOnline: boolean;
+  testMode: boolean;
+  gameId: string;
+  rewardedPlacementId: string;
+  orgCoreId: string;
+}
+
+export interface UnityAdsShowResult {
+  placementId: string;
+  completionState: 'COMPLETED' | 'SKIPPED' | string;
+  completed: boolean;
+  rewardEligible: boolean;
+}
+
+interface UnityAdsPluginInterface {
+  getStatus(): Promise<UnityAdsNativeStatus>;
+  initialize(options: { gameId: string; testMode: boolean }): Promise<{
+    initialized: boolean;
+    gameId: string;
+    testMode: boolean;
+  }>;
+  loadRewarded(options: { placementId: string }): Promise<{
+    loaded: boolean;
+    placementId: string;
+  }>;
+  showRewarded(options: { placementId: string; sessionId?: string }): Promise<UnityAdsShowResult>;
+  addListener(
+    eventName: 'onAdStarted' | 'onAdCompleted' | 'onAdLoadFailed' | 'onAdShowFailed',
+    listenerFunc: (data: Record<string, unknown>) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+}
+
 const FlickGoogleAuth = registerPlugin<FlickGoogleAuthPluginInterface>('FlickGoogleAuth');
 const FlickDevice = registerPlugin<FlickDevicePluginInterface>('FlickDevice');
+const UnityAdsNative = registerPlugin<UnityAdsPluginInterface>('UnityAds');
+
+export const UNITY_ADS_DEFAULTS = {
+  androidGameId: '800554800',
+  rewardedPlacementId: 'BP_Rewarded_Android',
+  orgCoreId: '18968577091386',
+  supportsPause: false,
+} as const;
 
 export function isNativeAndroid(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
@@ -248,3 +296,55 @@ export async function registerPushNotifications(
 
   return { status: 'unsupported' };
 }
+
+export async function getUnityAdsNativeStatus(): Promise<UnityAdsNativeStatus> {
+  if (!isNativeAndroid()) {
+    return {
+      supported: false,
+      supportsPause: false,
+      initialized: false,
+      isInitializing: false,
+      isLoading: false,
+      isShowing: false,
+      isLoaded: false,
+      isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+      testMode: true,
+      gameId: UNITY_ADS_DEFAULTS.androidGameId,
+      rewardedPlacementId: UNITY_ADS_DEFAULTS.rewardedPlacementId,
+      orgCoreId: UNITY_ADS_DEFAULTS.orgCoreId,
+    };
+  }
+  return UnityAdsNative.getStatus();
+}
+
+export async function playUnityRewardedAdOnAndroid(options: {
+  gameId: string;
+  placementId: string;
+  testMode: boolean;
+  sessionId: string;
+  onPhaseChange?: (phase: 'initializing' | 'loading' | 'showing') => void;
+}): Promise<UnityAdsShowResult> {
+  if (!isNativeAndroid()) {
+    throw new Error(
+      'Unity Rewarded Ads require the native FLICK CHAT Android app (Capacitor Android).'
+    );
+  }
+
+  options.onPhaseChange?.('initializing');
+  await UnityAdsNative.initialize({
+    gameId: options.gameId,
+    testMode: options.testMode,
+  });
+
+  options.onPhaseChange?.('loading');
+  await UnityAdsNative.loadRewarded({
+    placementId: options.placementId,
+  });
+
+  options.onPhaseChange?.('showing');
+  return UnityAdsNative.showRewarded({
+    placementId: options.placementId,
+    sessionId: options.sessionId,
+  });
+}
+

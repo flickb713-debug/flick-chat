@@ -2,7 +2,10 @@ import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowRight,
+  BadgeCheck,
   Bell,
+  Coins,
+  Gamepad2,
   Link2,
   MessageSquare,
   Plus,
@@ -12,16 +15,23 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { formatCoins } from '../data/shopCatalog';
 import { Avatar } from './Avatar';
 import { BrandLogo } from './BrandLogo';
+import { StreakFlameBadge } from './ChatStreakModal';
 import { ChatThread } from './ChatThread';
+import { dedupeById, dedupeByKey } from '../lib/dedupe';
+import { isSafeMediaUrl } from '../lib/validation';
+import type { ChannelPermissionOverrideRecord } from '../lib/channelPermissions';
 import type {
+  ChatStreakState,
   CommunityAnnouncement,
   Conversation,
   Friendship,
   GamingEvent,
   GroupCategory,
   GroupChannel,
+  GroupRoleDef,
   Message,
   Profile,
   ShardsStatePayload,
@@ -55,7 +65,9 @@ interface HomeWorkspaceProps {
   reducedMotion: boolean;
   redGlowBorders: boolean;
   shardsState?: ShardsStatePayload | null;
+  streaksByConv?: Record<string, ChatStreakState>;
   onOpenShards?: () => void;
+  onOpenCoinCenter?: () => void;
   onSelectConversation: (convId: string | null) => void;
   onSelectChannel?: (convId: string, channelId: string) => void;
   onJumpToNotifications: () => void;
@@ -90,8 +102,13 @@ interface HomeWorkspaceProps {
   onForwardMessage?: (message: Message) => void;
   onReportMessage?: (convId: string, message: Message, reason: string) => Promise<void>;
   onTypingSignal: (convId: string) => void;
-  onOpenGroupSettings: (group: Conversation) => void;
+  onOpenGroupSettings: (
+    group: Conversation,
+    initialSection?: 'menu' | 'overview' | 'channels' | 'roles' | 'members' | 'permissions' | 'invites' | 'boost' | 'moderation'
+  ) => void;
   categoriesByConv?: Record<string, GroupCategory[]>;
+  groupRolesByConv?: Record<string, GroupRoleDef[]>;
+  groupOverridesByConv?: Record<string, ChannelPermissionOverrideRecord[]>;
   hideMutedChannelsByConv?: Record<string, boolean>;
   canManageSettingsByConv?: Record<string, boolean>;
   onToggleCategoryCollapsed?: (convId: string, categoryId: string, nextCollapsed: boolean) => void;
@@ -146,7 +163,9 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   isSpeaking,
   reducedMotion,
   shardsState,
+  streaksByConv,
   onOpenShards,
+  onOpenCoinCenter,
   onSelectConversation,
   onSelectChannel,
   onJumpToNotifications,
@@ -167,6 +186,8 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   onTypingSignal,
   onOpenGroupSettings,
   categoriesByConv,
+  groupRolesByConv,
+  groupOverridesByConv,
   hideMutedChannelsByConv,
   canManageSettingsByConv,
   onToggleCategoryCollapsed,
@@ -220,17 +241,20 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   }, [activeConversation, activeChannelByConv]);
 
   const acceptedFriends = useMemo(() => {
-    return friendships
-      .filter((f) => f.status === 'accepted' && Boolean(f.peer))
-      .map((f) => f.peer as Profile);
+    return dedupeByKey(
+      friendships
+        .filter((f) => f.status === 'accepted' && Boolean(f.peer))
+        .map((f) => f.peer as Profile),
+      (friend) => friend.id
+    );
   }, [friendships]);
 
   const dmConversations = useMemo(
-    () => conversations.filter((c) => c.type === 'dm'),
+    () => dedupeById(conversations.filter((c) => c.type === 'dm')),
     [conversations]
   );
   const myGroups = useMemo(
-    () => conversations.filter((c) => c.type === 'group'),
+    () => dedupeById(conversations.filter((c) => c.type === 'group')),
     [conversations]
   );
 
@@ -267,8 +291,9 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   }, [myGroups, q]);
 
   const filteredPublicGroups = useMemo(() => {
-    if (!q) return publicGroups;
-    return publicGroups.filter((g) => {
+    const unique = dedupeById(publicGroups);
+    if (!q) return unique;
+    return unique.filter((g) => {
       return (
         (g.name || '').toLowerCase().includes(q) ||
         (g.description || '').toLowerCase().includes(q)
@@ -330,6 +355,12 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                   ? categoriesByConv[activeConversation.id]
                   : activeConversation.categories ?? []
               }
+              groupRoles={
+                groupRolesByConv?.[activeConversation.id]?.length
+                  ? groupRolesByConv[activeConversation.id]
+                  : activeConversation.roles ?? []
+              }
+              permissionOverrides={groupOverridesByConv?.[activeConversation.id] ?? []}
               activeChannelId={activeChannelId}
               hideMutedChannels={Boolean(hideMutedChannelsByConv?.[activeConversation.id])}
               canManageSettings={canManageSettingsByConv?.[activeConversation.id]}
@@ -443,13 +474,14 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               }
               onTypingSignal={() => onTypingSignal(activeConversation.id)}
               onOpenProfile={onOpenFriendProfile}
-              onOpenGroupSettings={() => onOpenGroupSettings(activeConversation)}
+              onOpenGroupSettings={(section) => onOpenGroupSettings(activeConversation, section)}
               onJoinVoice={() => onJoinVoice(activeConversation.id)}
               onLeaveVoice={onLeaveVoice}
               onToggleMute={onToggleMute}
               onToggleDeafen={onToggleDeafen}
               onPreviewMedia={onPreviewMedia}
               isVisible={isVisible}
+              chatStreak={streaksByConv?.[activeConversation.id] ?? null}
               onMessagesViewed={
                 onMessagesViewed
                   ? (ids) => onMessagesViewed(activeConversation.id, ids)
@@ -464,22 +496,36 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
             animate={{ opacity: 1 }}
             exit={reducedMotion ? undefined : { opacity: 0 }}
             transition={{ duration: reducedMotion ? 0 : 0.16, ease: [0.16, 1, 0.3, 1] }}
-            className="flex-1 flex flex-col h-full w-full bg-[#050505] overflow-hidden"
+            className="flex-1 flex flex-col h-full w-full bg-[#000000] overflow-hidden"
           >
             {/* App Top Header */}
-            <header className="px-4 sm:px-6 py-3.5 border-b border-white/[0.08] bg-[#0A0A0C]/90 backdrop-blur-md flex items-center justify-between gap-3 shrink-0">
+            <header className="px-4 sm:px-6 py-3.5 border-b border-[#303030] bg-[#000000]/95 backdrop-blur-md flex items-center justify-between gap-3 shrink-0">
               <BrandLogo size="sm" />
 
               <div className="flex items-center gap-2">
+                {onOpenCoinCenter && (
+                  <button
+                    type="button"
+                    onClick={onOpenCoinCenter}
+                    aria-label="Open Coin Center"
+                    className="min-h-[44px] px-3 rounded-[18px] bg-[#151515] border border-[#303030] hover:border-amber-400/60 text-white flex items-center justify-center gap-1.5 cursor-pointer press-scale transition-colors"
+                  >
+                    <Coins className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span className="font-mono-tabular text-xs font-bold text-white">
+                      {formatCoins(currentUser.coins ?? 1000)}
+                    </span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={onJumpToNotifications}
                   aria-label="Notification shortcut"
-                  className="relative min-h-[44px] min-w-[44px] rounded-[18px] bg-[#111111] border border-white/[0.12] hover:border-white/30 text-white flex items-center justify-center cursor-pointer press-scale"
+                  className="relative min-h-[44px] min-w-[44px] rounded-[18px] bg-[#151515] border border-[#303030] hover:border-white/40 text-white flex items-center justify-center cursor-pointer press-scale transition-colors"
                 >
                   <Bell className="w-4 h-4 text-white" />
                   {unreadNotifications > 0 && (
-                    <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-[#E51E2A] text-white font-mono-tabular text-[10px] font-bold flex items-center justify-center ring-2 ring-[#050505]">
+                    <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-white text-black font-mono-tabular text-[10px] font-bold flex items-center justify-center ring-2 ring-[#000000]">
                       {unreadNotifications > 99 ? '99+' : unreadNotifications}
                     </span>
                   )}
@@ -506,20 +552,11 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
 
             {/* Home Main Content */}
             <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 pb-28 lg:pb-10 relative">
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 opacity-35"
-                style={{
-                  background:
-                    'radial-gradient(circle at 50% 20%, rgba(229, 30, 42, 0.08), transparent 60%)',
-                }}
-              />
-
               <div className="max-w-3xl mx-auto space-y-5 relative z-10">
                 {/* Segmented Navigation: Friends | Chats | Groups */}
                 <nav
                   aria-label="Home sections"
-                  className="grid grid-cols-3 gap-1 p-1 rounded-[18px] bg-[#101014] border border-white/12"
+                  className="grid grid-cols-3 gap-1 p-1 rounded-[20px] bg-[#151515] border border-[#303030]"
                 >
                   {(
                     [
@@ -534,17 +571,17 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                         key={tab.id}
                         type="button"
                         onClick={() => setActiveTab(tab.id)}
-                        className={`min-h-[42px] rounded-[14px] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer press-scale ${
+                        className={`min-h-[42px] rounded-[15px] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer press-scale ${
                           active
-                            ? 'bg-white text-[#080808] shadow-sm'
-                            : 'text-[#A1A1AA] hover:text-white'
+                            ? 'bg-white text-[#000000]'
+                            : 'text-[#A0A0A0] hover:text-white'
                         }`}
                       >
                         <span>{tab.label}</span>
                         {tab.count > 0 && (
                           <span
                             className={`min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-mono-tabular font-bold inline-flex items-center justify-center ${
-                              active ? 'bg-[#080808] text-white' : 'bg-sky-500 text-[#031321]'
+                              active ? 'bg-[#000000] text-white' : 'bg-white/20 text-white'
                             }`}
                           >
                             {tab.count > 99 ? '99+' : tab.count}
@@ -605,17 +642,17 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                       <button
                         type="button"
                         onClick={onOpenJoinGroup}
-                        className="min-h-[46px] px-3.5 rounded-[18px] bg-[#141418] hover:bg-[#1E1E24] border border-white/15 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer press-scale"
+                        className="min-h-[46px] px-4 rounded-[18px] bg-[#151515] hover:bg-[#1E1E1E] border border-[#303030] hover:border-white/40 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer press-scale transition-colors"
                       >
-                        <Link2 className="w-4 h-4 text-sky-400" />
+                        <Link2 className="w-4 h-4 text-white" />
                         <span>Join</span>
                       </button>
                       <button
                         type="button"
                         onClick={onOpenCreateGroup}
-                        className="min-h-[46px] px-4 rounded-[18px] bg-[#E51E2A] hover:bg-[#DC2626] text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-[0_8px_22px_-6px_rgba(229,30,42,0.55)] cursor-pointer press-scale"
+                        className="min-h-[46px] px-4 rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 cursor-pointer press-scale transition-colors"
                       >
-                        <Plus className="w-4 h-4 text-white" />
+                        <Plus className="w-4 h-4 text-black" />
                         <span>Create Group</span>
                       </button>
                     </div>
@@ -803,6 +840,12 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                                 </div>
                               </div>
                               <div className="flex items-center gap-2 shrink-0">
+                                {(streaksByConv?.[conv.id]?.currentStreak ?? 0) > 0 && (
+                                  <StreakFlameBadge
+                                    streak={streaksByConv![conv.id]}
+                                    reducedMotion={reducedMotion}
+                                  />
+                                )}
                                 {unread > 0 && (
                                   <span className="min-w-[22px] h-[22px] px-1.5 rounded-full bg-sky-500 text-[#031321] text-[11px] font-mono-tabular font-bold flex items-center justify-center">
                                     {unread > 99 ? '99+' : unread}
@@ -835,6 +878,75 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                       </div>
                     )}
 
+                    {/* Servers Hero Card — matches uploaded video in pure B&W */}
+                    <section className="rounded-[22px] bg-[#121215] border border-white/[0.09] p-4 sm:p-5 space-y-4">
+                      <div>
+                        <h2 className="font-display text-lg sm:text-xl font-bold text-white tracking-tight">
+                          Create a place for you and your friends
+                        </h2>
+                        <p className="mt-1 text-xs sm:text-sm text-[#A0A0A0] leading-relaxed">
+                          Servers are where you and your friends hang out. Make yours and start talking.
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <button
+                          type="button"
+                          onClick={onOpenCreateGroup}
+                          className="p-3.5 sm:p-4 rounded-[20px] bg-[#1A1A1E] border border-white/[0.09] hover:border-white/22 text-left flex flex-col gap-2.5 cursor-pointer press-scale transition-colors"
+                        >
+                          <span className="w-10 h-10 rounded-[14px] bg-black border border-white/[0.09] flex items-center justify-center text-white">
+                            <Users className="w-5 h-5" />
+                          </span>
+                          <div>
+                            <p className="font-display text-sm font-bold text-white leading-snug">
+                              Just to hangout
+                            </p>
+                            <p className="mt-1 text-[11px] text-[#A0A0A0] leading-snug line-clamp-3">
+                              A private hangout for you and your people — no theme required.
+                            </p>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={onOpenCreateGroup}
+                          className="p-3.5 sm:p-4 rounded-[20px] bg-[#1A1A1E] border border-white/[0.09] hover:border-white/22 text-left flex flex-col gap-2.5 cursor-pointer press-scale transition-colors"
+                        >
+                          <span className="w-10 h-10 rounded-[14px] bg-black border border-white/[0.09] flex items-center justify-center text-white">
+                            <Gamepad2 className="w-5 h-5" />
+                          </span>
+                          <div>
+                            <p className="font-display text-sm font-bold text-white leading-snug">
+                              For gaming
+                            </p>
+                            <p className="mt-1 text-[11px] text-[#A0A0A0] leading-snug line-clamp-3">
+                              A home base for your squad to squad up, share clips, and talk strats.
+                            </p>
+                          </div>
+                        </button>
+                      </div>
+
+                      <div className="space-y-2">
+                        <button
+                          type="button"
+                          onClick={onOpenCreateGroup}
+                          className="w-full min-h-[46px] px-4 rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black text-sm font-bold flex items-center justify-center gap-2 cursor-pointer press-scale transition-colors"
+                        >
+                          <Plus className="w-4 h-4 text-black" />
+                          <span>Create a server</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={onOpenJoinGroup}
+                          className="w-full min-h-[44px] px-4 rounded-[18px] bg-[#1A1A1E] hover:bg-[#242429] border border-white/[0.09] hover:border-white/22 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer press-scale transition-colors"
+                        >
+                          <Link2 className="w-4 h-4 text-white" />
+                          <span>I have an invite link</span>
+                        </button>
+                      </div>
+                    </section>
+
                     {/* My Groups */}
                     <section className="space-y-3">
                       <div className="flex items-center justify-between px-1">
@@ -844,34 +956,13 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                       </div>
 
                       {filteredGroups.length === 0 ? (
-                        <div className="rounded-[22px] bg-[#111111] border border-white/15 p-7 text-center space-y-3">
-                          <div className="w-12 h-12 rounded-2xl bg-white/[0.06] border border-white/12 flex items-center justify-center mx-auto text-white">
-                            <Users className="w-6 h-6" />
-                          </div>
-                          <div>
-                            <p className="font-display text-base font-bold text-white">
-                              No groups yet
-                            </p>
-                            <p className="mt-1 text-xs text-[#9E9EA8]">
-                              Create your own squad group or join with an invite code/link.
-                            </p>
-                          </div>
-                          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                            <button
-                              type="button"
-                              onClick={onOpenCreateGroup}
-                              className="min-h-[42px] px-4 rounded-xl bg-white text-[#080808] text-xs font-bold cursor-pointer press-scale"
-                            >
-                              Create Group
-                            </button>
-                            <button
-                              type="button"
-                              onClick={onOpenJoinGroup}
-                              className="min-h-[42px] px-4 rounded-xl bg-[#18181D] border border-white/15 text-white text-xs font-bold cursor-pointer press-scale"
-                            >
-                              Join by Invite
-                            </button>
-                          </div>
+                        <div className="rounded-[20px] bg-[#121215] border border-white/[0.09] p-6 text-center space-y-2">
+                          <p className="font-display text-sm font-bold text-white">
+                            No groups yet
+                          </p>
+                          <p className="text-xs text-[#A0A0A0]">
+                            Create your first server above or join with an invite link.
+                          </p>
                         </div>
                       ) : (
                         <div className="space-y-2.5">
@@ -881,7 +972,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                             return (
                               <div
                                 key={group.id}
-                                className="p-4 rounded-[20px] bg-[#111111] border border-white/15 hover:border-white/40 flex items-center justify-between gap-3 transition-colors"
+                                className="p-4 rounded-[20px] bg-[#121215] border border-white/[0.09] hover:border-white/22 flex items-center justify-between gap-3 transition-colors"
                               >
                                 <button
                                   type="button"
@@ -905,7 +996,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                                         </span>
                                       )}
                                     </div>
-                                    <p className="text-xs text-[#9E9EA8] truncate">
+                                    <p className="text-xs text-[#A0A0A0] truncate">
                                       {memberCount} member{memberCount === 1 ? '' : 's'}
                                       {group.description ? ` · ${group.description}` : ''}
                                     </p>
@@ -917,7 +1008,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                                     type="button"
                                     onClick={() => onOpenGroupSettings(group)}
                                     aria-label={`Group settings for ${group.name}`}
-                                    className="min-h-[40px] min-w-[40px] rounded-xl bg-[#18181D] hover:bg-[#222229] border border-white/12 text-[#C7CDD9] hover:text-white flex items-center justify-center cursor-pointer"
+                                    className="min-h-[40px] min-w-[40px] rounded-[14px] bg-[#1E1E1E] hover:bg-[#2A2A2A] border border-[#303030] hover:border-white/35 text-[#A0A0A0] hover:text-white flex items-center justify-center cursor-pointer transition-colors"
                                   >
                                     <Settings className="w-4 h-4" />
                                   </button>
@@ -938,44 +1029,86 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                       )}
                     </section>
 
-                    {/* Discover Public Groups */}
+                    {/* Join communities (Public Discovery) */}
                     {filteredPublicGroups.length > 0 && (
                       <section className="space-y-3">
-                        <h2 className="font-display text-sm font-bold uppercase tracking-wider text-white px-1">
-                          Discover Public Groups
-                        </h2>
-                        <div className="space-y-2.5">
-                          {filteredPublicGroups.map((group) => (
-                            <div
-                              key={group.id}
-                              className="p-4 rounded-[20px] bg-[#111111] border border-white/12 flex items-center justify-between gap-3"
-                            >
-                              <div className="flex items-center gap-3 min-w-0">
-                                <Avatar
-                                  src={group.icon_url ?? null}
-                                  name={group.name || 'Group'}
-                                  size="md"
-                                  shape="rounded"
-                                />
-                                <div className="min-w-0">
-                                  <p className="font-display font-bold text-white text-sm truncate">
-                                    {group.name}
-                                  </p>
-                                  <p className="text-xs text-[#9E9EA8] truncate">
-                                    {group.description || 'Public FLICK CHAT group'}
-                                  </p>
+                        <div className="px-1">
+                          <h2 className="font-display text-base font-bold text-white">
+                            Join communities
+                          </h2>
+                          <p className="text-xs text-[#A0A0A0] mt-0.5">
+                            Check out these servers we think you&apos;ll like. Find tips, teammates, and more.
+                          </p>
+                        </div>
+                        <div className="space-y-3">
+                          {filteredPublicGroups.map((group) => {
+                            const pubMemberCount = group.members?.length ?? 0;
+                            const pubOnlineCount = (group.members ?? []).filter(
+                              (m) => m.profile?.show_online_status && m.profile?.status === 'online'
+                            ).length;
+                            const hasBanner = isSafeMediaUrl(group.banner_url);
+                            return (
+                              <div
+                                key={group.id}
+                                className="rounded-[20px] bg-[#151515] border border-[#303030] overflow-hidden hover:border-white/35 transition-colors"
+                              >
+                                {hasBanner && (
+                                  <div className="h-24 w-full relative overflow-hidden border-b border-[#303030]">
+                                    <img
+                                      src={group.banner_url!}
+                                      alt={`${group.name || 'Community'} banner`}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                    />
+                                    <div className="absolute inset-0 bg-gradient-to-t from-[#151515] via-black/25 to-transparent" />
+                                  </div>
+                                )}
+                                <div className="p-4 space-y-3">
+                                  <div className="flex items-start gap-3">
+                                    <Avatar
+                                      src={group.icon_url ?? null}
+                                      name={group.name || 'Group'}
+                                      size="md"
+                                      shape="rounded"
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <p className="font-display font-bold text-white text-base truncate">
+                                          {group.name}
+                                        </p>
+                                        {group.is_verified && (
+                                          <BadgeCheck className="w-4 h-4 text-white shrink-0" />
+                                        )}
+                                      </div>
+                                      <p className="text-xs text-[#A0A0A0] line-clamp-2 mt-0.5">
+                                        {group.description || 'Public FLICK CHAT community server.'}
+                                      </p>
+                                      {pubMemberCount > 0 && (
+                                        <div className="flex items-center gap-3 mt-1.5 text-[11px] text-[#A0A0A0] font-mono-tabular">
+                                          <span className="inline-flex items-center gap-1">
+                                            <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                                            {pubOnlineCount} Online
+                                          </span>
+                                          <span className="inline-flex items-center gap-1">
+                                            <span className="w-1.5 h-1.5 rounded-full bg-neutral-500" />
+                                            {pubMemberCount} {pubMemberCount === 1 ? 'Member' : 'Members'}
+                                          </span>
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={joiningGroupId === group.id}
+                                    onClick={() => void handleJoinPublic(group)}
+                                    className="w-full min-h-[40px] px-4 rounded-[14px] bg-[#1E1E1E] hover:bg-white border border-[#303030] hover:border-white text-white hover:text-black text-xs font-bold cursor-pointer press-scale transition-colors disabled:opacity-50"
+                                  >
+                                    {joiningGroupId === group.id ? 'Joining...' : 'Join'}
+                                  </button>
                                 </div>
                               </div>
-                              <button
-                                type="button"
-                                disabled={joiningGroupId === group.id}
-                                onClick={() => void handleJoinPublic(group)}
-                                className="min-h-[38px] px-3.5 rounded-xl bg-white hover:bg-neutral-200 text-black text-xs font-bold cursor-pointer press-scale shrink-0 disabled:opacity-50"
-                              >
-                                {joiningGroupId === group.id ? 'Joining...' : 'Join'}
-                              </button>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       </section>
                     )}

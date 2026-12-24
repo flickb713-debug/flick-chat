@@ -10,6 +10,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(FlickGoogleAuthPlugin.class);
         registerPlugin(ScreenSharePlugin.class);
         registerPlugin(VoiceRecorderPlugin.class);
+        registerPlugin(UnityAdsPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

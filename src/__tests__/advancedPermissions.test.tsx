@@ -944,8 +944,8 @@ describe('Complete Discord-Level Community Rebuild (Migration 029, Create Server
     expect(html).toContain('Create Role');
     expect(html).toContain('Step 1 of 3');
     expect(html).toContain('Display Separately');
-    expect(html).toContain('Allow Anyone to @Mention This Role');
-    expect(html).toContain('Next: Set Permissions');
+    expect(html).toContain('Allow Anyone to Mention This Role');
+    expect(html).toContain('Next: Role Templates');
   });
 
   it('renders Overview Settings with BLUE selected notification radio card, Inactive Settings, System Messages, and Boost Progress Bar', () => {
@@ -998,7 +998,8 @@ describe('Complete Discord-Level Community Rebuild (Migration 029, Create Server
     expect(html).toContain('Default Notification Settings');
     expect(html).toContain('All Messages');
     expect(html).toContain('Only @mentions');
-    expect(html).toContain('bg-[#2563EB]');
+    expect(html).not.toContain('bg-[#2563EB]');
+    expect(html).toContain('border-white/50');
     expect(html).toContain('Inactive Settings');
     expect(html).toContain('System Messages');
     expect(html).toContain('Welcome Sticker Prompts');

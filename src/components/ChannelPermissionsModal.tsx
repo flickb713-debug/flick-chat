@@ -15,6 +15,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import {
   CHANNEL_PERMISSION_META,
   resolveChannelPermissions,
@@ -344,7 +345,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
       aria-label={`Manage permissions for ${target.name}`}
     >
       <div
-        className="w-full sm:max-w-2xl max-h-[92vh] bg-[#0B0B0E] border border-white/15 rounded-t-[28px] sm:rounded-[24px] flex flex-col overflow-hidden text-white shadow-2xl"
+        className="w-full sm:max-w-2xl max-h-[92vh] bg-[#000000] border border-[#303030] rounded-t-[28px] sm:rounded-[24px] flex flex-col overflow-hidden text-white shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Grab Handle (mobile) */}
@@ -353,9 +354,9 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
         </div>
 
         {/* Header */}
-        <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 py-4 border-b border-[#303030] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-[14px] bg-[#151519] border border-white/12 flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 rounded-[14px] bg-[#151515] border border-[#303030] flex items-center justify-center shrink-0">
               {isCh ? (
                 target.channel_type === 'voice' ? (
                   <Volume2 className="w-5 h-5 text-white" />
@@ -369,7 +370,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
               )}
             </div>
             <div className="min-w-0">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-neutral-400">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-[#A0A0A0]">
                 {isCh ? 'Channel Permissions' : 'Category Permissions'}
               </p>
               <h2 className="text-base font-bold text-white truncate">
@@ -381,21 +382,21 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
             type="button"
             onClick={onClose}
             aria-label="Close permissions dialog"
-            className="w-9 h-9 rounded-full bg-[#151519] border border-white/12 flex items-center justify-center text-neutral-300 hover:text-white cursor-pointer"
+            className="w-9 h-9 rounded-full bg-[#151515] border border-[#303030] flex items-center justify-center text-neutral-300 hover:text-white cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Tabs */}
-        <div className="px-5 pt-3 pb-2 flex items-center gap-2 shrink-0 border-b border-white/10">
+        <div className="px-5 pt-3 pb-2 flex items-center gap-2 shrink-0 border-b border-[#303030]">
           <button
             type="button"
             onClick={() => setActiveTab('overrides')}
             className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
               activeTab === 'overrides'
                 ? 'bg-white text-black'
-                : 'bg-[#151519] text-neutral-300 border border-white/10 hover:text-white'
+                : 'bg-[#151515] text-neutral-300 border border-[#303030] hover:text-white'
             }`}
           >
             Overrides ({targetOverrides.length})
@@ -406,7 +407,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
             className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
               activeTab === 'settings'
                 ? 'bg-white text-black'
-                : 'bg-[#151519] text-neutral-300 border border-white/10 hover:text-white'
+                : 'bg-[#151515] text-neutral-300 border border-[#303030] hover:text-white'
             }`}
           >
             {isCh ? 'Channel Setup' : 'Category Setup'}
@@ -417,7 +418,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
             className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 ${
               activeTab === 'preview'
                 ? 'bg-white text-black'
-                : 'bg-[#151519] text-neutral-300 border border-white/10 hover:text-white'
+                : 'bg-[#151515] text-neutral-300 border border-[#303030] hover:text-white'
             }`}
           >
             <Eye className="w-3.5 h-3.5" />
@@ -428,13 +429,13 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {!migration028Applied && (
-            <div className="p-3 rounded-[16px] bg-[#151519] border border-white/20 text-xs text-neutral-200">
-              Run Migration 028 in Supabase SQL Editor to persist granular role and member overrides across restarts.
+            <div className="p-3 rounded-[16px] bg-[#151515] border border-white/20 text-xs text-neutral-200">
+              Run Migration 029 (<code className="text-white">supabase/migrations/029_complete_community_rebuild.sql</code>) in Supabase SQL Editor to persist granular role and member overrides across restarts.
             </div>
           )}
 
           {errorMsg && (
-            <div className="p-3 rounded-[16px] bg-[#1A1A1F] border border-white/25 text-xs text-white">
+            <div className="p-3 rounded-[16px] bg-[#1E1E1E] border border-white/25 text-xs text-white">
               {errorMsg}
             </div>
           )}
@@ -447,16 +448,16 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
           {activeTab === 'overrides' && (
             <div className="space-y-4">
               {/* Subject Picker Card */}
-              <div className="p-3.5 rounded-[18px] bg-[#151519] border border-white/10 space-y-3">
+              <div className="p-3.5 rounded-[18px] bg-[#151515] border border-[#303030] space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-neutral-400">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#A0A0A0]">
                     Roles & Members
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => setAddSubjectMode(addSubjectMode === 'role' ? 'none' : 'role')}
-                      className="h-7 px-2.5 rounded-lg bg-black border border-white/15 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer hover:border-white/40"
+                      className="h-7 px-2.5 rounded-lg bg-black border border-[#303030] text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer hover:border-white/40"
                     >
                       <Plus className="w-3 h-3" />
                       Role
@@ -464,7 +465,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                     <button
                       type="button"
                       onClick={() => setAddSubjectMode(addSubjectMode === 'member' ? 'none' : 'member')}
-                      className="h-7 px-2.5 rounded-lg bg-black border border-white/15 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer hover:border-white/40"
+                      className="h-7 px-2.5 rounded-lg bg-black border border-[#303030] text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer hover:border-white/40"
                     >
                       <UserPlus className="w-3 h-3" />
                       Member
@@ -486,7 +487,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                               setSelectedSubject({ subject_type: 'role', subject_id: sid });
                               setAddSubjectMode('none');
                             }}
-                            className="px-2.5 py-1.5 rounded-lg bg-black border border-white/15 text-[11px] text-white hover:bg-white hover:text-black transition cursor-pointer"
+                            className="px-2.5 py-1.5 rounded-lg bg-black border border-[#303030] text-[11px] text-white hover:bg-white hover:text-black transition cursor-pointer"
                           >
                             {r.icon_emoji ? `${r.icon_emoji} ` : ''}
                             {r.name}
@@ -506,12 +507,12 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                           setSelectedSubject({ subject_type: 'member', subject_id: m.user_id });
                           setAddSubjectMode('none');
                         }}
-                        className="w-full px-3 py-2 rounded-lg bg-black border border-white/10 text-left text-xs text-white hover:border-white/40 flex items-center justify-between cursor-pointer"
+                        className="w-full px-3 py-2 rounded-lg bg-black border border-[#303030] text-left text-xs text-white hover:border-white/40 flex items-center justify-between cursor-pointer"
                       >
                         <span className="truncate">
                           {m.profile?.display_name || m.profile?.username || m.user_id.slice(0, 8)}
                         </span>
-                        <span className="text-[10px] text-neutral-400 capitalize">{m.role}</span>
+                        <span className="text-[10px] text-[#A0A0A0] capitalize">{m.role}</span>
                       </button>
                     ))}
                   </div>
@@ -529,7 +530,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                         className={`flex items-center gap-1 rounded-xl border text-xs font-semibold transition ${
                           isSelected
                             ? 'bg-white text-black border-white'
-                            : 'bg-black text-neutral-200 border-white/12'
+                            : 'bg-black text-neutral-200 border-[#303030]'
                         }`}
                       >
                         <button
@@ -551,7 +552,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                             aria-label={`Remove override for ${subjectLabel(st, sid)}`}
                             onClick={() => void handleRemoveSubjectOverride(rec)}
                             className={`pr-2 py-1.5 cursor-pointer opacity-70 hover:opacity-100 ${
-                              isSelected ? 'text-black' : 'text-neutral-400'
+                              isSelected ? 'text-black' : 'text-[#A0A0A0]'
                             }`}
                           >
                             <Trash2 className="w-3 h-3" />
@@ -565,12 +566,12 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
 
               {/* 12 Permission Matrix */}
               {selectedSubject && (
-                <div className="rounded-[18px] bg-[#151519] border border-white/10 divide-y divide-white/8 overflow-hidden">
-                  <div className="px-4 py-3 flex items-center justify-between gap-2 bg-[#1A1A1F]">
+                <div className="rounded-[18px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                  <div className="px-4 py-3 flex items-center justify-between gap-2 bg-[#1E1E1E]">
                     <span className="text-xs font-bold text-white">
                       {subjectLabel(selectedSubject.subject_type, selectedSubject.subject_id)}
                     </span>
-                    <span className="text-[10px] text-neutral-400">
+                    <span className="text-[10px] text-[#A0A0A0]">
                       Deny overrides conflicting role grants (Owner bypasses all)
                     </span>
                   </div>
@@ -584,9 +585,9 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                       >
                         <div className="min-w-0">
                           <p className="text-xs font-semibold text-white">{item.label}</p>
-                          <p className="text-[11px] text-neutral-400">{item.description}</p>
+                          <p className="text-[11px] text-[#A0A0A0]">{item.description}</p>
                         </div>
-                        <div className="flex items-center rounded-xl bg-black border border-white/12 p-0.5 shrink-0">
+                        <div className="flex items-center rounded-xl bg-black border border-[#303030] p-0.5 shrink-0">
                           <button
                             type="button"
                             disabled={saving}
@@ -608,7 +609,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                             onClick={() => void handleSetState(item.key, 'inherit')}
                             className={`w-8 h-7 rounded-[9px] flex items-center justify-center transition cursor-pointer ${
                               currentState === 'inherit'
-                                ? 'bg-[#26262C] text-white'
+                                ? 'bg-[#1E1E1E] text-white'
                                 : 'text-neutral-500 hover:text-white'
                             }`}
                             title="Inherit"
@@ -652,20 +653,20 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
 
           {activeTab === 'settings' && (
             <form onSubmit={handleSaveSettings} className="space-y-4">
-              <div className="p-4 rounded-[18px] bg-[#151519] border border-white/10 space-y-3">
+              <div className="p-4 rounded-[18px] bg-[#151515] border border-[#303030] space-y-3">
                 <div>
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-neutral-400 mb-1.5">
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-[#A0A0A0] mb-1.5">
                     {isCh ? 'Channel Name' : 'Category Name'}
                   </label>
                   <input
                     type="text"
                     value={nameInput}
                     onChange={(e) => setNameInput(e.target.value)}
-                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-black border border-white/15 text-sm text-white focus:outline-none focus:border-white"
+                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-black border border-[#303030] text-sm text-white focus:outline-none focus:border-white"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-neutral-400 mb-1.5">
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-[#A0A0A0] mb-1.5">
                     Description
                   </label>
                   <textarea
@@ -673,15 +674,15 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                     value={descInput}
                     onChange={(e) => setDescInput(e.target.value)}
                     placeholder={isCh ? 'What is this channel about?' : 'Optional category summary'}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-white/15 text-sm text-white focus:outline-none focus:border-white resize-none"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-[#303030] text-sm text-white focus:outline-none focus:border-white resize-none"
                   />
                 </div>
-                <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black border border-white/10 cursor-pointer">
+                <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black border border-[#303030] cursor-pointer">
                   <div>
                     <p className="text-xs font-semibold text-white">
                       {isCh ? 'Private Channel' : 'Private Category'}
                     </p>
-                    <p className="text-[11px] text-neutral-400">
+                    <p className="text-[11px] text-[#A0A0A0]">
                       Only allowed roles and members can view it
                     </p>
                   </div>
@@ -695,7 +696,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
 
                 {isCh && (
                   <>
-                    <div className="p-3 rounded-xl bg-black border border-white/10 space-y-2">
+                    <div className="p-3 rounded-xl bg-black border border-[#303030] space-y-2">
                       <div className="flex items-center gap-2 text-xs font-semibold text-white">
                         <Bell className="w-3.5 h-3.5" />
                         Default Notification Settings
@@ -709,7 +710,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                             className={`min-h-[36px] rounded-lg text-[11px] font-semibold capitalize border cursor-pointer transition ${
                               notifyDefaultInput === opt
                                 ? 'bg-white text-black border-white'
-                                : 'bg-[#151519] text-neutral-300 border-white/10'
+                                : 'bg-[#151515] text-neutral-300 border-[#303030]'
                             }`}
                           >
                             {opt === 'all' ? 'All Messages' : opt === 'mentions' ? 'Mentions' : 'Muted'}
@@ -719,12 +720,12 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                     </div>
 
                     {parentCategory && (
-                      <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black border border-white/10 cursor-pointer">
+                      <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black border border-[#303030] cursor-pointer">
                         <div>
                           <p className="text-xs font-semibold text-white">
                             Synced with {parentCategory.name}
                           </p>
-                          <p className="text-[11px] text-neutral-400">
+                          <p className="text-[11px] text-[#A0A0A0]">
                             Follow category permission updates automatically
                           </p>
                         </div>
@@ -752,14 +753,14 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
 
           {activeTab === 'preview' && previewResult && (
             <div className="space-y-4">
-              <div className="p-3.5 rounded-[18px] bg-[#151519] border border-white/10 space-y-2">
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-neutral-400">
+              <div className="p-3.5 rounded-[18px] bg-[#151515] border border-[#303030] space-y-2">
+                <label className="block text-[11px] font-bold uppercase tracking-wider text-[#A0A0A0]">
                   Preview Effective Permissions For Member
                 </label>
                 <select
                   value={previewUserId}
                   onChange={(e) => setPreviewUserId(e.target.value)}
-                  className="w-full min-h-[40px] px-3 rounded-xl bg-black border border-white/15 text-xs text-white"
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-black border border-[#303030] text-xs text-white"
                 >
                   {members.map((m) => (
                     <option key={m.user_id} value={m.user_id}>
@@ -774,7 +775,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                 </select>
               </div>
 
-              <div className="rounded-[18px] bg-[#151519] border border-white/10 divide-y divide-white/8 overflow-hidden">
+              <div className="rounded-[18px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
                 {CHANNEL_PERMISSION_META.map((item) => {
                   const allowed = previewResult.permissions[item.key];
                   const source = previewResult.sources[item.key];
@@ -785,14 +786,14 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                     >
                       <span className="text-xs font-medium text-white">{item.label}</span>
                       <div className="flex items-center gap-2">
-                        <span className="text-[10px] text-neutral-400 px-2 py-0.5 rounded-md bg-black border border-white/10">
+                        <span className="text-[10px] text-[#A0A0A0] px-2 py-0.5 rounded-md bg-black border border-[#303030]">
                           {SOURCE_LABELS[source]}
                         </span>
                         <span
                           className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
                             allowed
                               ? 'bg-white text-black'
-                              : 'bg-black text-neutral-400 border border-white/15'
+                              : 'bg-black text-[#A0A0A0] border border-[#303030]'
                           }`}
                         >
                           {allowed ? 'Allow' : 'Deny'}

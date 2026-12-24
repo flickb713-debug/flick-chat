@@ -1,0 +1,1451 @@
+import crypto from 'node:crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import type {
+  CoinCenterStatePayload,
+  CoinLeaderboardEntry,
+  CoinLeaderboardPayload,
+  CoinTransactionRecord,
+  DailyTaskCompletionRecord,
+  DailyTaskRecord,
+  ChatStreakCalendarDay,
+  ChatStreakState,
+  UnityRewardedAdsStatus,
+} from '../src/types/flick.ts';
+
+export interface CoinsVerifiedUser {
+  uid: string;
+  email: string | null;
+  emailVerified: boolean;
+  name: string | null;
+  picture: string | null;
+  role?: string | null;
+}
+
+export interface CoinsAuthenticatedRequest extends Request {
+  firebaseUser?: CoinsVerifiedUser;
+}
+
+export const KARACHI_TIMEZONE = 'Asia/Karachi';
+export const DAILY_TASK_REWARD_COINS = 250;
+export const FIRST_DAY_TASK_QUOTA = 20;
+export const SUBSEQUENT_DAY_TASK_QUOTA = 10;
+export const INITIAL_STARTER_COINS = 1000;
+export const UNITY_ANDROID_GAME_ID =
+  (process.env.UNITY_ANDROID_GAME_ID || '800554800').trim() || '800554800';
+export const UNITY_REWARDED_PLACEMENT_ID =
+  (process.env.UNITY_REWARDED_PLACEMENT_ID || 'BP_Rewarded_Android').trim() ||
+  'BP_Rewarded_Android';
+export const UNITY_ORG_CORE_ID = '18968577091386';
+
+const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getSessionHmacSecret(): string {
+  return (
+    process.env.COINS_SESSION_HMAC_SECRET?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    EPHEMERAL_SESSION_SECRET
+  );
+}
+
+export function isUnityLiveMonetizationEnabled(): boolean {
+  return process.env.UNITY_LIVE_MONETIZATION_ENABLED?.trim().toLowerCase() === 'true';
+}
+
+export function isUnityTestModeEnabled(): boolean {
+  const liveEnabled = isUnityLiveMonetizationEnabled();
+  const rawTestMode = process.env.UNITY_ADS_TEST_MODE?.trim().toLowerCase();
+  if (!liveEnabled) return true;
+  if (rawTestMode === 'false') return false;
+  return true;
+}
+
+export function isUnityS2SRequired(): boolean {
+  const secretConfigured = Boolean(process.env.UNITY_ADS_S2S_SECRET?.trim());
+  const requireFlag = process.env.UNITY_REQUIRE_S2S_FOR_REWARD?.trim().toLowerCase() === 'true';
+  return secretConfigured && (requireFlag || isUnityLiveMonetizationEnabled());
+}
+
+export function getUnityAdsPublicStatus(): UnityRewardedAdsStatus {
+  const s2sConfigured = Boolean(process.env.UNITY_ADS_S2S_SECRET?.trim());
+  return {
+    provider: 'unity_ads',
+    androidGameId: UNITY_ANDROID_GAME_ID,
+    rewardedPlacementId: UNITY_REWARDED_PLACEMENT_ID,
+    orgCoreId: UNITY_ORG_CORE_ID,
+    testMode: isUnityTestModeEnabled(),
+    liveMonetizationEnabled: isUnityLiveMonetizationEnabled(),
+    s2sConfigured,
+    statsApiConfigured: false,
+    supportsPause: false,
+    requiresNativeAndroid: true,
+  };
+}
+
+/**
+ * Compute YYYY-MM-DD in Asia/Karachi (UTC+05:00, no DST).
+ */
+export function getKarachiDateString(date: Date | string | number = new Date()): string {
+  const d = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(d.getTime())) {
+    return getKarachiDateString(new Date());
+  }
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: KARACHI_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  return formatter.format(d);
+}
+
+/**
+ * Compute UTC ISO timestamp for the next 00:00:00 Asia/Karachi (+05:00) cutoff.
+ */
+export function getNextKarachiMidnightIso(karachiDateStr: string): string {
+  const startOfDayUtcMs = Date.parse(`${karachiDateStr}T00:00:00+05:00`);
+  if (Number.isNaN(startOfDayUtcMs)) {
+    const today = getKarachiDateString();
+    return new Date(Date.parse(`${today}T00:00:00+05:00`) + 24 * 60 * 60 * 1000).toISOString();
+  }
+  return new Date(startOfDayUtcMs + 24 * 60 * 60 * 1000).toISOString();
+}
+
+export function addDaysToDateString(dateStr: string, deltaDays: number): string {
+  const baseMs = Date.parse(`${dateStr}T12:00:00Z`);
+  if (Number.isNaN(baseMs)) return dateStr;
+  return new Date(baseMs + deltaDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+export function diffDateDays(earlierDateStr: string, laterDateStr: string): number {
+  const a = Date.parse(`${earlierDateStr}T00:00:00Z`);
+  const b = Date.parse(`${laterDateStr}T00:00:00Z`);
+  if (Number.isNaN(a) || Number.isNaN(b)) return 9999;
+  return Math.round((b - a) / (24 * 60 * 60 * 1000));
+}
+
+export function signAdSessionToken(payload: {
+  sessionId: string;
+  userId: string;
+  taskId: string;
+  nonce: string;
+  expiresAt: string;
+}): string {
+  const canonical = [
+    payload.sessionId,
+    payload.userId,
+    payload.taskId,
+    payload.nonce,
+    payload.expiresAt,
+  ].join('|');
+  return crypto.createHmac('sha256', getSessionHmacSecret()).update(canonical).digest('hex');
+}
+
+export function verifyAdSessionToken(
+  payload: {
+    sessionId: string;
+    userId: string;
+    taskId: string;
+    nonce: string;
+    expiresAt: string;
+  },
+  signature: string
+): boolean {
+  if (!signature || typeof signature !== 'string') return false;
+  const expected = signAdSessionToken(payload);
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(signature.trim(), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Official Unity Ads S2S Redeem Callback HMAC-MD5 verification:
+ * Exclude `hmac`, sort remaining query params alphabetically by key, join `k=v` with commas,
+ * and verify `hmac_md5(paramString, secret)` using constant-time comparison.
+ */
+export function verifyUnityAdsS2SSignature(
+  query: Record<string, unknown>,
+  secretKey: string
+): boolean {
+  if (!secretKey || !query || typeof query !== 'object') return false;
+  const incomingRaw = query.hmac;
+  const incoming = Array.isArray(incomingRaw)
+    ? String(incomingRaw[0] ?? '')
+    : typeof incomingRaw === 'string'
+    ? incomingRaw
+    : '';
+  if (!incoming) return false;
+
+  const keys = Object.keys(query)
+    .filter((k) => k !== 'hmac')
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const paramString = keys
+    .map((key) => {
+      const val = query[key];
+      const normalized = Array.isArray(val) ? String(val[0] ?? '') : String(val ?? '');
+      return `${key}=${normalized}`;
+    })
+    .join(',');
+
+  const expectedHex = crypto
+    .createHmac('md5', secretKey)
+    .update(paramString, 'utf8')
+    .digest('hex');
+
+  const a = Buffer.from(expectedHex.toLowerCase(), 'utf8');
+  const b = Buffer.from(incoming.trim().toLowerCase(), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isMissingCoinsSchemaError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const obj = err as { code?: unknown; message?: unknown };
+  const code = typeof obj.code === 'string' ? obj.code : '';
+  const msg = typeof obj.message === 'string' ? obj.message.toLowerCase() : '';
+  return (
+    code === '42P01' ||
+    code === '42883' ||
+    code === 'PGRST202' ||
+    code === 'PGRST205' ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache')
+  );
+}
+
+async function resolveProfileByFirebaseUid(
+  supabaseAdmin: SupabaseClient,
+  fbUser: CoinsVerifiedUser
+): Promise<{
+  id: string;
+  username: string | null;
+  display_name: string | null;
+  avatar_url: string | null;
+  coins: number | null;
+  created_at: string;
+} | null> {
+  const byUid = await supabaseAdmin
+    .from('profiles')
+    .select('id, username, display_name, avatar_url, coins, created_at')
+    .eq('firebase_uid', fbUser.uid)
+    .maybeSingle();
+
+  if (byUid.data) {
+    return byUid.data as {
+      id: string;
+      username: string | null;
+      display_name: string | null;
+      avatar_url: string | null;
+      coins: number | null;
+      created_at: string;
+    };
+  }
+
+  if (fbUser.email) {
+    const normalizedEmail = fbUser.email.trim().toLowerCase();
+    const byEmail = await supabaseAdmin
+      .from('profiles')
+      .select('id, username, display_name, avatar_url, coins, created_at')
+      .eq('email', normalizedEmail)
+      .maybeSingle();
+    if (byEmail.data) {
+      return byEmail.data as {
+        id: string;
+        username: string | null;
+        display_name: string | null;
+        avatar_url: string | null;
+        coins: number | null;
+        created_at: string;
+      };
+    }
+  }
+
+  return null;
+}
+
+async function generateOrFetchTodaysTasks(
+  supabaseAdmin: SupabaseClient,
+  userProfile: { id: string; created_at: string },
+  now: Date = new Date()
+): Promise<{
+  tasks: DailyTaskRecord[];
+  karachiDate: string;
+  nextResetAt: string;
+  isAccountCreationDay: boolean;
+  dailyQuota: number;
+  migration032Applied: boolean;
+}> {
+  const karachiDate = getKarachiDateString(now);
+  const nextResetAt = getNextKarachiMidnightIso(karachiDate);
+  const createdDay = getKarachiDateString(userProfile.created_at || now);
+  const isAccountCreationDay = createdDay === karachiDate;
+  const dailyQuota = isAccountCreationDay
+    ? FIRST_DAY_TASK_QUOTA
+    : SUBSEQUENT_DAY_TASK_QUOTA;
+
+  // Attempt atomic DB RPC first
+  const rpcRes = await supabaseAdmin.rpc('generate_daily_tasks_karachi', {
+    p_user_id: userProfile.id,
+  });
+
+  if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+    const rows = (rpcRes.data as DailyTaskRecord[])
+      .filter((t) => t.task_date === karachiDate && t.status !== 'expired')
+      .sort((a, b) => a.task_index - b.task_index);
+    return {
+      tasks: rows,
+      karachiDate,
+      nextResetAt,
+      isAccountCreationDay,
+      dailyQuota,
+      migration032Applied: true,
+    };
+  }
+
+  if (rpcRes.error && isMissingCoinsSchemaError(rpcRes.error)) {
+    // Check if daily_tasks table exists directly even if RPC missing (e.g., partial/mock DB)
+    const tableProbe = await supabaseAdmin
+      .from('daily_tasks')
+      .select('*')
+      .eq('user_id', userProfile.id)
+      .eq('task_date', karachiDate)
+      .order('task_index', { ascending: true });
+
+    if (tableProbe.error && isMissingCoinsSchemaError(tableProbe.error)) {
+      return {
+        tasks: [],
+        karachiDate,
+        nextResetAt,
+        isAccountCreationDay,
+        dailyQuota,
+        migration032Applied: false,
+      };
+    }
+
+    // Expire previous-day pending/completed tasks cleanly
+    await supabaseAdmin
+      .from('daily_tasks')
+      .update({ status: 'expired', updated_at: now.toISOString() })
+      .eq('user_id', userProfile.id)
+      .lt('task_date', karachiDate)
+      .in('status', ['pending', 'completed']);
+
+    const existing = Array.isArray(tableProbe.data)
+      ? (tableProbe.data as DailyTaskRecord[])
+      : [];
+    const existingIndexes = new Set(existing.map((t) => t.task_index));
+    const missingPayloads: Array<Record<string, unknown>> = [];
+
+    for (let idx = 1; idx <= dailyQuota; idx += 1) {
+      if (!existingIndexes.has(idx)) {
+        missingPayloads.push({
+          user_id: userProfile.id,
+          task_date: karachiDate,
+          task_index: idx,
+          task_type: 'rewarded_video',
+          title: `Daily Video Challenge #${idx}`,
+          description: 'Watch a verified Unity rewarded video to unlock 250 Coins.',
+          reward_coins: DAILY_TASK_REWARD_COINS,
+          provider: 'unity_ads',
+          placement_id: UNITY_REWARDED_PLACEMENT_ID,
+          status: 'pending',
+          expires_at: nextResetAt,
+        });
+      }
+    }
+
+    if (missingPayloads.length > 0) {
+      await supabaseAdmin
+        .from('daily_tasks')
+        .upsert(missingPayloads, { onConflict: 'user_id,task_date,task_index', ignoreDuplicates: true });
+    }
+
+    const refreshed = await supabaseAdmin
+      .from('daily_tasks')
+      .select('*')
+      .eq('user_id', userProfile.id)
+      .eq('task_date', karachiDate)
+      .neq('status', 'expired')
+      .order('task_index', { ascending: true });
+
+    const finalRows = Array.isArray(refreshed.data)
+      ? (refreshed.data as DailyTaskRecord[]).filter((t) => t.status !== 'expired')
+      : existing.filter((t) => t.status !== 'expired');
+
+    return {
+      tasks: finalRows,
+      karachiDate,
+      nextResetAt,
+      isAccountCreationDay,
+      dailyQuota,
+      migration032Applied: true,
+    };
+  }
+
+  // Unexpected RPC error fallback: query direct table cleanly
+  const direct = await supabaseAdmin
+    .from('daily_tasks')
+    .select('*')
+    .eq('user_id', userProfile.id)
+    .eq('task_date', karachiDate)
+    .neq('status', 'expired')
+    .order('task_index', { ascending: true });
+
+  return {
+    tasks: Array.isArray(direct.data) ? (direct.data as DailyTaskRecord[]) : [],
+    karachiDate,
+    nextResetAt,
+    isAccountCreationDay,
+    dailyQuota,
+    migration032Applied: !direct.error,
+  };
+}
+
+function buildStreakCalendarDays(
+  todayKarachi: string,
+  myUserId: string,
+  userAId: string,
+  activityRows: Array<{
+    activity_date: string;
+    user_a_sent_at: string | null;
+    user_b_sent_at: string | null;
+    qualified: boolean;
+    streak_after_day: number | null;
+  }>,
+  daysCount = 28
+): ChatStreakCalendarDay[] {
+  const byDate = new Map(activityRows.map((row) => [row.activity_date, row]));
+  const iAmA = myUserId === userAId;
+  const days: ChatStreakCalendarDay[] = [];
+  for (let offset = -(daysCount - 1); offset <= 0; offset += 1) {
+    const date = addDaysToDateString(todayKarachi, offset);
+    const row = byDate.get(date);
+    const iSent = Boolean(row && (iAmA ? row.user_a_sent_at : row.user_b_sent_at));
+    const peerSent = Boolean(row && (iAmA ? row.user_b_sent_at : row.user_a_sent_at));
+    days.push({
+      date,
+      iSent,
+      peerSent,
+      qualified: Boolean(row?.qualified),
+      streakAfterDay: row?.streak_after_day ?? null,
+    });
+  }
+  return days;
+}
+
+export function createCoinsRouter(deps: {
+  authMiddleware: (req: CoinsAuthenticatedRequest, res: Response, next: NextFunction) => void;
+  resolveSupabaseAdmin: () => SupabaseClient | null;
+}) {
+  const router = express.Router();
+
+  // --------------------------------------------------------------------------
+  // PUBLIC S2S CALLBACK FOR UNITY ADS (Verified strictly with HMAC-MD5)
+  // GET /api/coins/ads/unity-callback?sid=...&oid=...&hmac=...
+  // --------------------------------------------------------------------------
+  router.get('/ads/unity-callback', async (req, res) => {
+    try {
+      const secret = process.env.UNITY_ADS_S2S_SECRET?.trim();
+      if (!secret) {
+        res.status(503).send('Unity S2S secret not configured');
+        return;
+      }
+
+      if (!verifyUnityAdsS2SSignature(req.query as Record<string, unknown>, secret)) {
+        res.status(403).send('Invalid HMAC signature');
+        return;
+      }
+
+      const supabaseAdmin = deps.resolveSupabaseAdmin();
+      if (!supabaseAdmin) {
+        res.status(503).send('Database unavailable');
+        return;
+      }
+
+      const oid = String(req.query.oid ?? '').trim();
+      const sid = String(req.query.sid ?? '').trim();
+      if (!oid || !sid) {
+        res.status(400).send('Missing oid or sid');
+        return;
+      }
+
+      // Check oid idempotency
+      const existingOid = await supabaseAdmin
+        .from('rewarded_ad_sessions')
+        .select('id, status')
+        .eq('s2s_oid', oid)
+        .maybeSingle();
+
+      if (existingOid.data) {
+        res.status(200).send('1');
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const sessionRes = await supabaseAdmin
+        .from('rewarded_ad_sessions')
+        .select('id, task_id, user_id, status')
+        .eq('id', sid)
+        .maybeSingle();
+
+      if (!sessionRes.data) {
+        res.status(404).send('Session not found');
+        return;
+      }
+
+      const sessionRow = sessionRes.data as {
+        id: string;
+        task_id: string;
+        user_id: string;
+        status: string;
+      };
+
+      await supabaseAdmin
+        .from('rewarded_ad_sessions')
+        .update({
+          s2s_verified: true,
+          s2s_oid: oid,
+          status: sessionRow.status === 'claimed' ? 'claimed' : 'completed',
+          completion_state: 'COMPLETED',
+          completed_at: nowIso,
+          provider_payload: req.query,
+        })
+        .eq('id', sessionRow.id);
+
+      await supabaseAdmin
+        .from('daily_tasks')
+        .update({
+          status: 'completed',
+          completed_at: nowIso,
+          ad_session_id: sessionRow.id,
+          updated_at: nowIso,
+        })
+        .eq('id', sessionRow.task_id)
+        .eq('status', 'pending');
+
+      res.status(200).send('1');
+    } catch (err) {
+      console.error('[Coins] Unity S2S callback failed:', err);
+      res.status(500).send('Callback error');
+    }
+  });
+
+  // Require Firebase Authentication on all user Coin Center, Leaderboard, Ad & Streak endpoints
+  router.use(deps.authMiddleware);
+
+  // --------------------------------------------------------------------------
+  // MODULE 1 & 4: COIN CENTER STATE + ASIA/KARACHI DAILY TASKS
+  // GET /api/coins/center
+  // --------------------------------------------------------------------------
+  router.get('/center', async (req: CoinsAuthenticatedRequest, res) => {
+    try {
+      const supabaseAdmin = deps.resolveSupabaseAdmin();
+      const fbUser = req.firebaseUser;
+      if (!supabaseAdmin || !fbUser) {
+        res.status(503).json({ error: 'Database or authentication unavailable.' });
+        return;
+      }
+
+      const profile = await resolveProfileByFirebaseUid(supabaseAdmin, fbUser);
+      if (!profile) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+
+      const balance =
+        typeof profile.coins === 'number' && Number.isFinite(profile.coins)
+          ? Math.max(0, Math.floor(profile.coins))
+          : INITIAL_STARTER_COINS;
+
+      const dailyState = await generateOrFetchTodaysTasks(supabaseAdmin, {
+        id: profile.id,
+        created_at: profile.created_at,
+      });
+
+      const [completionsRes, txRes] = await Promise.all([
+        supabaseAdmin
+          .from('daily_task_completions')
+          .select('*')
+          .eq('user_id', profile.id)
+          .order('claimed_at', { ascending: false })
+          .limit(30),
+        supabaseAdmin
+          .from('coin_transactions')
+          .select('*')
+          .eq('user_id', profile.id)
+          .order('created_at', { ascending: false })
+          .limit(25),
+      ]);
+
+      const payload: CoinCenterStatePayload = {
+        balance,
+        karachiDate: dailyState.karachiDate,
+        nextResetAt: dailyState.nextResetAt,
+        isAccountCreationDay: dailyState.isAccountCreationDay,
+        dailyQuota: dailyState.dailyQuota,
+        tasks: dailyState.tasks,
+        claimedHistory: Array.isArray(completionsRes.data)
+          ? (completionsRes.data as DailyTaskCompletionRecord[])
+          : [],
+        transactions: Array.isArray(txRes.data)
+          ? (txRes.data as CoinTransactionRecord[])
+          : [],
+        unityAds: getUnityAdsPublicStatus(),
+        migration032Applied: dailyState.migration032Applied,
+      };
+
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load Coin Center.',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // MODULE 5: COIN LEADERBOARD (Privacy-safe — zero email/phone/UID exposed)
+  // GET /api/coins/leaderboard
+  // --------------------------------------------------------------------------
+  router.get('/leaderboard', async (req: CoinsAuthenticatedRequest, res) => {
+    try {
+      const supabaseAdmin = deps.resolveSupabaseAdmin();
+      const fbUser = req.firebaseUser;
+      if (!supabaseAdmin || !fbUser) {
+        res.status(503).json({ error: 'Database or authentication unavailable.' });
+        return;
+      }
+
+      const me = await resolveProfileByFirebaseUid(supabaseAdmin, fbUser);
+      if (!me) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+
+      const limit = Math.min(100, Math.max(10, Number(req.query.limit) || 50));
+
+      const profilesRes = await supabaseAdmin
+        .from('profiles')
+        .select('id, username, display_name, avatar_url, equipped_decoration_id, coins, created_at')
+        .order('coins', { ascending: false })
+        .order('created_at', { ascending: true })
+        .limit(limit);
+
+      if (profilesRes.error) throw profilesRes.error;
+
+      const rows = (profilesRes.data ?? []) as Array<{
+        id: string;
+        username: string | null;
+        display_name: string | null;
+        avatar_url: string | null;
+        equipped_decoration_id: string | null;
+        coins: number | null;
+      }>;
+
+      const entries: CoinLeaderboardEntry[] = rows.map((row, idx) => ({
+        rank: idx + 1,
+        userId: row.id,
+        username: row.username || 'player',
+        displayName: row.display_name || row.username || 'FLICK Player',
+        avatarUrl: row.avatar_url ?? null,
+        equippedDecorationId: row.equipped_decoration_id ?? null,
+        coins:
+          typeof row.coins === 'number' && Number.isFinite(row.coins)
+            ? Math.max(0, Math.floor(row.coins))
+            : INITIAL_STARTER_COINS,
+        isCurrentUser: row.id === me.id,
+      }));
+
+      let myRank: number | null = entries.find((e) => e.isCurrentUser)?.rank ?? null;
+      const myCoins =
+        typeof me.coins === 'number' && Number.isFinite(me.coins)
+          ? Math.max(0, Math.floor(me.coins))
+          : INITIAL_STARTER_COINS;
+
+      if (myRank === null) {
+        const higherCountRes = await supabaseAdmin
+          .from('profiles')
+          .select('id', { count: 'exact', head: true })
+          .gt('coins', myCoins);
+        if (!higherCountRes.error && typeof higherCountRes.count === 'number') {
+          myRank = higherCountRes.count + 1;
+        }
+      }
+
+      const payload: CoinLeaderboardPayload = {
+        entries,
+        myPosition: {
+          rank: myRank ?? entries.length + 1,
+          userId: me.id,
+          username: me.username || 'player',
+          displayName: me.display_name || me.username || 'You',
+          avatarUrl: me.avatar_url ?? null,
+          equippedDecorationId: null,
+          coins: myCoins,
+          isCurrentUser: true,
+        },
+        totalRanked: entries.length,
+        updatedAt: new Date().toISOString(),
+      };
+
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load Coin Leaderboard.',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // MODULE 2: CREATE REWARDED AD SESSION (Prevents replay/fake completions)
+  // POST /api/coins/ads/session
+  // --------------------------------------------------------------------------
+  router.post('/ads/session', async (req: CoinsAuthenticatedRequest, res) => {
+    try {
+      const supabaseAdmin = deps.resolveSupabaseAdmin();
+      const fbUser = req.firebaseUser;
+      if (!supabaseAdmin || !fbUser) {
+        res.status(503).json({ error: 'Database or authentication unavailable.' });
+        return;
+      }
+
+      const me = await resolveProfileByFirebaseUid(supabaseAdmin, fbUser);
+      if (!me) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+
+      const taskId = typeof req.body?.taskId === 'string' ? req.body.taskId.trim() : '';
+      const platform = typeof req.body?.platform === 'string' ? req.body.platform.trim() : 'android';
+      if (!taskId) {
+        res.status(400).json({ error: 'taskId is required.' });
+        return;
+      }
+
+      if (platform !== 'android') {
+        res.status(422).json({
+          error:
+            'Unity Rewarded Ads require the native FLICK CHAT Android app. Web browsers cannot simulate rewarded ads.',
+          code: 'UNSUPPORTED_PLATFORM',
+        });
+        return;
+      }
+
+      const taskRes = await supabaseAdmin
+        .from('daily_tasks')
+        .select('*')
+        .eq('id', taskId)
+        .eq('user_id', me.id)
+        .maybeSingle();
+
+      if (taskRes.error) throw taskRes.error;
+      const task = taskRes.data as DailyTaskRecord | null;
+      if (!task) {
+        res.status(404).json({ error: 'Daily task not found.' });
+        return;
+      }
+
+      const todayKarachi = getKarachiDateString();
+      if (task.status === 'claimed') {
+        res.status(409).json({ error: 'This task reward has already been claimed.', code: 'ALREADY_CLAIMED' });
+        return;
+      }
+      if (task.status === 'expired' || task.task_date < todayKarachi || Date.parse(task.expires_at) <= Date.now()) {
+        res.status(410).json({ error: 'This daily task has expired.', code: 'TASK_EXPIRED' });
+        return;
+      }
+      if (task.status === 'completed') {
+        res.status(409).json({
+          error: 'Task already completed — claim your 250 Coins reward.',
+          code: 'ALREADY_COMPLETED',
+        });
+        return;
+      }
+
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + 5 * 60 * 1000).toISOString();
+      const nonce = crypto.randomBytes(16).toString('hex');
+      const sessionId = crypto.randomUUID();
+      const testMode = isUnityTestModeEnabled();
+
+      const insertRes = await supabaseAdmin
+        .from('rewarded_ad_sessions')
+        .insert({
+          id: sessionId,
+          user_id: me.id,
+          task_id: task.id,
+          provider: 'unity_ads',
+          game_id: UNITY_ANDROID_GAME_ID,
+          placement_id: UNITY_REWARDED_PLACEMENT_ID,
+          test_mode: testMode,
+          nonce,
+          status: 'started',
+          expires_at: expiresAt,
+          created_at: now.toISOString(),
+        })
+        .select('*')
+        .single();
+
+      if (insertRes.error) throw insertRes.error;
+
+      const sessionToken = signAdSessionToken({
+        sessionId,
+        userId: me.id,
+        taskId: task.id,
+        nonce,
+        expiresAt,
+      });
+
+      res.status(201).json({
+        sessionId,
+        taskId: task.id,
+        provider: 'unity_ads',
+        gameId: UNITY_ANDROID_GAME_ID,
+        placementId: UNITY_REWARDED_PLACEMENT_ID,
+        testMode,
+        liveMonetizationEnabled: isUnityLiveMonetizationEnabled(),
+        supportsPause: false,
+        expiresAt,
+        sessionToken,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to start rewarded ad session.',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // MODULE 2: VERIFY REWARDED AD COMPLETION CALLBACK
+  // POST /api/coins/ads/session/:sessionId/complete
+  // --------------------------------------------------------------------------
+  router.post('/ads/session/:sessionId/complete', async (req: CoinsAuthenticatedRequest, res) => {
+    try {
+      const supabaseAdmin = deps.resolveSupabaseAdmin();
+      const fbUser = req.firebaseUser;
+      if (!supabaseAdmin || !fbUser) {
+        res.status(503).json({ error: 'Database or authentication unavailable.' });
+        return;
+      }
+
+      const me = await resolveProfileByFirebaseUid(supabaseAdmin, fbUser);
+      if (!me) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+
+      const sessionId = req.params.sessionId;
+      const completionState = String(req.body?.completionState ?? '').trim().toUpperCase();
+      const sessionToken = String(req.body?.sessionToken ?? '').trim();
+      const placementId = String(req.body?.placementId ?? '').trim();
+      const providerError = typeof req.body?.errorMessage === 'string' ? req.body.errorMessage : null;
+
+      const sessRes = await supabaseAdmin
+        .from('rewarded_ad_sessions')
+        .select('*')
+        .eq('id', sessionId)
+        .eq('user_id', me.id)
+        .maybeSingle();
+
+      if (sessRes.error) throw sessRes.error;
+      const session = sessRes.data as {
+        id: string;
+        user_id: string;
+        task_id: string;
+        placement_id: string;
+        nonce: string;
+        status: string;
+        s2s_verified: boolean;
+        expires_at: string;
+        created_at: string;
+      } | null;
+
+      if (!session) {
+        res.status(404).json({ error: 'Ad session not found.' });
+        return;
+      }
+
+      const validToken = verifyAdSessionToken(
+        {
+          sessionId: session.id,
+          userId: session.user_id,
+          taskId: session.task_id,
+          nonce: session.nonce,
+          expiresAt: session.expires_at,
+        },
+        sessionToken
+      );
+
+      if (!validToken) {
+        res.status(403).json({ error: 'Invalid ad session verification token.' });
+        return;
+      }
+
+      if (Date.parse(session.expires_at) <= Date.now()) {
+        await supabaseAdmin
+          .from('rewarded_ad_sessions')
+          .update({ status: 'expired', completion_state: 'EXPIRED' })
+          .eq('id', session.id);
+        res.status(410).json({ error: 'Ad session expired.', rewardEligible: false });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+
+      // Strictly reject any incomplete, skipped, cancelled, or failed ad
+      if (completionState !== 'COMPLETED') {
+        const failedStatus = completionState === 'SKIPPED' ? 'skipped' : 'failed';
+        await supabaseAdmin
+          .from('rewarded_ad_sessions')
+          .update({
+            status: failedStatus,
+            completion_state: completionState || 'FAILED',
+            provider_payload: {
+              placementId,
+              providerError,
+              reportedAt: nowIso,
+            },
+          })
+          .eq('id', session.id);
+
+        res.json({
+          ok: true,
+          rewardEligible: false,
+          status: failedStatus,
+          completionState: completionState || 'FAILED',
+          message:
+            completionState === 'SKIPPED'
+              ? 'Ad was skipped before completion. No coins were rewarded.'
+              : providerError || 'Advertisement did not complete. No coins were rewarded.',
+        });
+        return;
+      }
+
+      if (placementId && placementId !== session.placement_id) {
+        res.status(400).json({ error: 'Placement mismatch.', rewardEligible: false });
+        return;
+      }
+
+      if (isUnityS2SRequired() && !session.s2s_verified) {
+        res.status(202).json({
+          ok: false,
+          rewardEligible: false,
+          awaitingS2SVerification: true,
+          message: 'Awaiting Unity Server-to-Server (S2S) completion confirmation.',
+        });
+        return;
+      }
+
+      if (session.status === 'claimed') {
+        res.status(409).json({
+          error: 'This ad session reward has already been claimed.',
+          code: 'ALREADY_CLAIMED',
+          rewardEligible: false,
+        });
+        return;
+      }
+
+      await supabaseAdmin
+        .from('rewarded_ad_sessions')
+        .update({
+          status: 'completed',
+          completion_state: 'COMPLETED',
+          completed_at: nowIso,
+          provider_payload: {
+            placementId: placementId || session.placement_id,
+            reportedAt: nowIso,
+          },
+        })
+        .eq('id', session.id);
+
+      const updatedTaskRes = await supabaseAdmin
+        .from('daily_tasks')
+        .update({
+          status: 'completed',
+          completed_at: nowIso,
+          ad_session_id: session.id,
+          updated_at: nowIso,
+        })
+        .eq('id', session.task_id)
+        .eq('user_id', me.id)
+        .eq('status', 'pending')
+        .select('*')
+        .maybeSingle();
+
+      res.json({
+        ok: true,
+        rewardEligible: true,
+        status: 'completed',
+        completionState: 'COMPLETED',
+        sessionId: session.id,
+        task: updatedTaskRes.data ?? null,
+        rewardCoins: DAILY_TASK_REWARD_COINS,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to verify ad completion.',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // MODULE 3: CLAIM TASK REWARD (250 COINS, ATOMIC & IDEMPOTENT)
+  // POST /api/coins/tasks/:taskId/claim
+  // --------------------------------------------------------------------------
+  router.post('/tasks/:taskId/claim', async (req: CoinsAuthenticatedRequest, res) => {
+    try {
+      const supabaseAdmin = deps.resolveSupabaseAdmin();
+      const fbUser = req.firebaseUser;
+      if (!supabaseAdmin || !fbUser) {
+        res.status(503).json({ error: 'Database or authentication unavailable.' });
+        return;
+      }
+
+      const me = await resolveProfileByFirebaseUid(supabaseAdmin, fbUser);
+      if (!me) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+
+      const taskId = req.params.taskId;
+      const idempotencyKey =
+        typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
+      const sessionId =
+        typeof req.body?.sessionId === 'string' && req.body.sessionId.trim()
+          ? req.body.sessionId.trim()
+          : null;
+
+      if (!idempotencyKey || idempotencyKey.length < 8) {
+        res.status(400).json({
+          error: 'A valid idempotencyKey (min 8 chars) is required to claim coins.',
+          code: 'INVALID_IDEMPOTENCY_KEY',
+        });
+        return;
+      }
+
+      // 1. Try atomic Postgres RPC first
+      const rpcRes = await supabaseAdmin.rpc('claim_daily_task_reward', {
+        p_user_id: me.id,
+        p_task_id: taskId,
+        p_idempotency_key: idempotencyKey,
+        p_ad_session_id: sessionId,
+      });
+
+      if (!rpcRes.error && rpcRes.data) {
+        const rpcData = rpcRes.data as {
+          alreadyClaimed?: boolean;
+          coins: number;
+          awarded: number;
+          transactionId: string;
+          claimedAt: string;
+        };
+        res.json({
+          ok: true,
+          ...rpcData,
+        });
+        return;
+      }
+
+      if (rpcRes.error && !isMissingCoinsSchemaError(rpcRes.error)) {
+        const errMsg = rpcRes.error.message || 'Unable to claim task reward.';
+        if (errMsg.includes('TASK_ALREADY_CLAIMED')) {
+          res.status(409).json({ error: 'Task reward has already been claimed.', code: 'TASK_ALREADY_CLAIMED' });
+          return;
+        }
+        if (errMsg.includes('TASK_EXPIRED')) {
+          res.status(410).json({ error: 'Daily task has expired.', code: 'TASK_EXPIRED' });
+          return;
+        }
+        if (errMsg.includes('TASK_NOT_COMPLETED') || errMsg.includes('AD_NOT_COMPLETED')) {
+          res.status(400).json({ error: 'Watch and finish the rewarded video before claiming coins.', code: 'TASK_NOT_COMPLETED' });
+          return;
+        }
+        if (errMsg.includes('IDEMPOTENCY_KEY_CONFLICT')) {
+          res.status(409).json({ error: 'Idempotency key belongs to another transaction.', code: 'IDEMPOTENCY_KEY_CONFLICT' });
+          return;
+        }
+        if (errMsg.includes('TASK_NOT_FOUND') || errMsg.includes('AD_SESSION_NOT_FOUND')) {
+          res.status(404).json({ error: 'Task or ad session was not found.', code: 'NOT_FOUND' });
+          return;
+        }
+        res.status(400).json({ error: errMsg });
+        return;
+      }
+
+      // 2. Fallback transactional-style CAS path for mocked / legacy test DBs
+      const existingTx = await supabaseAdmin
+        .from('coin_transactions')
+        .select('*')
+        .eq('idempotency_key', idempotencyKey)
+        .maybeSingle();
+
+      if (existingTx.data) {
+        const tx = existingTx.data as CoinTransactionRecord;
+        if (tx.user_id !== me.id || tx.source_id !== taskId) {
+          res.status(409).json({
+            error: 'Idempotency key belongs to another transaction.',
+            code: 'IDEMPOTENCY_KEY_CONFLICT',
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          alreadyClaimed: true,
+          coins: tx.balance_after,
+          awarded: tx.amount,
+          transactionId: tx.id,
+          claimedAt: tx.created_at,
+        });
+        return;
+      }
+
+      const taskRes = await supabaseAdmin
+        .from('daily_tasks')
+        .select('*')
+        .eq('id', taskId)
+        .eq('user_id', me.id)
+        .maybeSingle();
+      const task = taskRes.data as DailyTaskRecord | null;
+      if (!task) {
+        res.status(404).json({ error: 'Task not found.', code: 'TASK_NOT_FOUND' });
+        return;
+      }
+      if (task.status === 'claimed') {
+        res.status(409).json({ error: 'Task reward has already been claimed.', code: 'TASK_ALREADY_CLAIMED' });
+        return;
+      }
+      const todayKarachi = getKarachiDateString();
+      if (task.status === 'expired' || task.task_date < todayKarachi) {
+        res.status(410).json({ error: 'Daily task has expired.', code: 'TASK_EXPIRED' });
+        return;
+      }
+      if (task.status !== 'completed') {
+        res.status(400).json({ error: 'Complete the rewarded ad before claiming.', code: 'TASK_NOT_COMPLETED' });
+        return;
+      }
+
+      const effectiveSessionId = sessionId || task.ad_session_id;
+      if (!effectiveSessionId) {
+        res.status(400).json({ error: 'Verified ad session is required.', code: 'AD_SESSION_REQUIRED' });
+        return;
+      }
+
+      const sessRes = await supabaseAdmin
+        .from('rewarded_ad_sessions')
+        .select('*')
+        .eq('id', effectiveSessionId)
+        .eq('user_id', me.id)
+        .eq('task_id', task.id)
+        .maybeSingle();
+
+      const sess = sessRes.data as { status: string; completion_state: string | null } | null;
+      if (!sess || sess.status !== 'completed' || sess.completion_state !== 'COMPLETED') {
+        res.status(400).json({ error: 'Advertisement completion could not be verified.', code: 'AD_NOT_COMPLETED' });
+        return;
+      }
+
+      const rewardCoins = Math.min(DAILY_TASK_REWARD_COINS, Math.max(1, Number(task.reward_coins || DAILY_TASK_REWARD_COINS)));
+      const prevCoins =
+        typeof me.coins === 'number' && Number.isFinite(me.coins)
+          ? Math.max(0, Math.floor(me.coins))
+          : INITIAL_STARTER_COINS;
+      const nextCoins = prevCoins + rewardCoins;
+      const nowIso = new Date().toISOString();
+
+      const claimedTaskUpdate = await supabaseAdmin
+        .from('daily_tasks')
+        .update({ status: 'claimed', claimed_at: nowIso, updated_at: nowIso })
+        .eq('id', task.id)
+        .eq('status', 'completed')
+        .select('id')
+        .maybeSingle();
+
+      if (!claimedTaskUpdate.data) {
+        res.status(409).json({ error: 'Task reward has already been claimed.', code: 'TASK_ALREADY_CLAIMED' });
+        return;
+      }
+
+      const profUpd = await supabaseAdmin
+        .from('profiles')
+        .update({ coins: nextCoins, updated_at: nowIso })
+        .eq('id', me.id)
+        .eq('coins', prevCoins)
+        .select('coins')
+        .maybeSingle();
+
+      if (profUpd.error || !profUpd.data) {
+        await supabaseAdmin
+          .from('daily_tasks')
+          .update({ status: 'completed', claimed_at: null, updated_at: nowIso })
+          .eq('id', task.id);
+        res.status(409).json({ error: 'Balance changed concurrently. Please retry.', code: 'BALANCE_CONFLICT' });
+        return;
+      }
+
+      const txId = crypto.randomUUID();
+      await supabaseAdmin.from('coin_transactions').insert({
+        id: txId,
+        user_id: me.id,
+        amount: rewardCoins,
+        balance_before: prevCoins,
+        balance_after: nextCoins,
+        tx_type: 'rewarded_ad',
+        source_type: 'daily_task',
+        source_id: task.id,
+        idempotency_key: idempotencyKey,
+        metadata: {
+          task_date: task.task_date,
+          task_index: task.task_index,
+          ad_session_id: effectiveSessionId,
+        },
+        created_at: nowIso,
+      });
+
+      await supabaseAdmin
+        .from('rewarded_ad_sessions')
+        .update({ status: 'claimed', claimed_at: nowIso })
+        .eq('id', effectiveSessionId);
+
+      await supabaseAdmin.from('daily_task_completions').insert({
+        task_id: task.id,
+        user_id: me.id,
+        task_date: task.task_date,
+        reward_coins: rewardCoins,
+        ad_session_id: effectiveSessionId,
+        transaction_id: txId,
+        idempotency_key: idempotencyKey,
+        completed_at: task.completed_at || nowIso,
+        claimed_at: nowIso,
+      });
+
+      res.json({
+        ok: true,
+        alreadyClaimed: false,
+        coins: nextCoins,
+        awarded: rewardCoins,
+        transactionId: txId,
+        claimedAt: nowIso,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to claim task reward.',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // MODULE 6 & 7: MUTUAL CHAT STREAKS (DM conversations)
+  // GET /api/coins/streaks/:conversationId
+  // --------------------------------------------------------------------------
+  router.get('/streaks/:conversationId', async (req: CoinsAuthenticatedRequest, res) => {
+    try {
+      const supabaseAdmin = deps.resolveSupabaseAdmin();
+      const fbUser = req.firebaseUser;
+      if (!supabaseAdmin || !fbUser) {
+        res.status(503).json({ error: 'Database or authentication unavailable.' });
+        return;
+      }
+
+      const me = await resolveProfileByFirebaseUid(supabaseAdmin, fbUser);
+      if (!me) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+
+      const convId = req.params.conversationId;
+      const convRes = await supabaseAdmin
+        .from('conversations')
+        .select('id, type')
+        .eq('id', convId)
+        .maybeSingle();
+
+      const conv = convRes.data as { id: string; type: string } | null;
+      if (!conv || conv.type !== 'dm') {
+        res.status(404).json({ error: 'Direct message conversation not found.' });
+        return;
+      }
+
+      const membersRes = await supabaseAdmin
+        .from('conversation_members')
+        .select('user_id')
+        .eq('conversation_id', convId);
+
+      const memberIds = Array.isArray(membersRes.data)
+        ? (membersRes.data as Array<{ user_id: string }>).map((m) => m.user_id).sort()
+        : [];
+
+      if (!memberIds.includes(me.id) || memberIds.length < 2) {
+        res.status(403).json({ error: 'You are not a participant in this DM.' });
+        return;
+      }
+
+      const [userAId, userBId] = [memberIds[0], memberIds[1]];
+      const todayKarachi = getKarachiDateString();
+
+      const [streakRes, activityRes] = await Promise.all([
+        supabaseAdmin
+          .from('chat_streaks')
+          .select('*')
+          .eq('conversation_id', convId)
+          .maybeSingle(),
+        supabaseAdmin
+          .from('chat_streak_daily_activity')
+          .select('*')
+          .eq('conversation_id', convId)
+          .order('activity_date', { ascending: false })
+          .limit(35),
+      ]);
+
+      let streakRow = streakRes.data as {
+        id: string;
+        conversation_id: string;
+        user_a_id: string;
+        user_b_id: string;
+        current_streak: number;
+        best_streak: number;
+        last_qualified_date: string | null;
+        streak_started_date: string | null;
+        is_purple: boolean;
+        status: 'active' | 'pending_today' | 'broken' | 'inactive';
+        updated_at: string;
+      } | null;
+
+      // Read-time rollover: reset streak to 0 if a full Karachi day has passed without mutual activity
+      if (
+        streakRow &&
+        streakRow.last_qualified_date &&
+        streakRow.current_streak > 0 &&
+        diffDateDays(streakRow.last_qualified_date, todayKarachi) > 1
+      ) {
+        const nowIso = new Date().toISOString();
+        await supabaseAdmin
+          .from('chat_streaks')
+          .update({
+            current_streak: 0,
+            is_purple: false,
+            status: 'broken',
+            updated_at: nowIso,
+          })
+          .eq('id', streakRow.id);
+
+        streakRow = {
+          ...streakRow,
+          current_streak: 0,
+          is_purple: false,
+          status: 'broken',
+          updated_at: nowIso,
+        };
+      }
+
+      const activityRows = Array.isArray(activityRes.data)
+        ? (activityRes.data as Array<{
+            activity_date: string;
+            user_a_sent_at: string | null;
+            user_b_sent_at: string | null;
+            qualified: boolean;
+            streak_after_day: number | null;
+          }>)
+        : [];
+
+      const todayRow = activityRows.find((r) => r.activity_date === todayKarachi) ?? null;
+      const iAmA = me.id === userAId;
+      const iSentToday = Boolean(todayRow && (iAmA ? todayRow.user_a_sent_at : todayRow.user_b_sent_at));
+      const peerSentToday = Boolean(todayRow && (iAmA ? todayRow.user_b_sent_at : todayRow.user_a_sent_at));
+
+      const payload: ChatStreakState = {
+        conversationId: convId,
+        currentStreak: streakRow?.current_streak ?? 0,
+        bestStreak: streakRow?.best_streak ?? 0,
+        lastQualifiedDate: streakRow?.last_qualified_date ?? null,
+        streakStartedDate: streakRow?.streak_started_date ?? null,
+        isPurple: (streakRow?.current_streak ?? 0) >= 100 || Boolean(streakRow?.is_purple),
+        status: streakRow?.status ?? 'inactive',
+        todayDate: todayKarachi,
+        iSentToday,
+        peerSentToday,
+        qualifiedToday: Boolean(todayRow?.qualified),
+        historyDays: buildStreakCalendarDays(todayKarachi, me.id, userAId, activityRows, 28),
+        updatedAt: streakRow?.updated_at ?? new Date().toISOString(),
+      };
+
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load chat streak.',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // BATCH SUMMARY OF MY DM STREAKS (for DM list & quick lookup)
+  // GET /api/coins/streaks
+  // --------------------------------------------------------------------------
+  router.get('/streaks', async (req: CoinsAuthenticatedRequest, res) => {
+    try {
+      const supabaseAdmin = deps.resolveSupabaseAdmin();
+      const fbUser = req.firebaseUser;
+      if (!supabaseAdmin || !fbUser) {
+        res.status(503).json({ error: 'Database or authentication unavailable.' });
+        return;
+      }
+
+      const me = await resolveProfileByFirebaseUid(supabaseAdmin, fbUser);
+      if (!me) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+
+      const todayKarachi = getKarachiDateString();
+      const streaksRes = await supabaseAdmin
+        .from('chat_streaks')
+        .select('*')
+        .or(`user_a_id.eq.${me.id},user_b_id.eq.${me.id}`);
+
+      if (streaksRes.error && isMissingCoinsSchemaError(streaksRes.error)) {
+        res.json({ streaks: [] });
+        return;
+      }
+      if (streaksRes.error) throw streaksRes.error;
+
+      const list = Array.isArray(streaksRes.data)
+        ? (streaksRes.data as Array<{
+            id: string;
+            conversation_id: string;
+            current_streak: number;
+            best_streak: number;
+            last_qualified_date: string | null;
+            streak_started_date: string | null;
+            is_purple: boolean;
+            status: 'active' | 'pending_today' | 'broken' | 'inactive';
+            updated_at: string;
+          }>).map((row) => {
+            const expired =
+              Boolean(row.last_qualified_date) &&
+              row.current_streak > 0 &&
+              diffDateDays(row.last_qualified_date!, todayKarachi) > 1;
+            const currentStreak = expired ? 0 : row.current_streak;
+            return {
+              conversationId: row.conversation_id,
+              currentStreak,
+              bestStreak: row.best_streak,
+              lastQualifiedDate: row.last_qualified_date,
+              streakStartedDate: row.streak_started_date,
+              isPurple: currentStreak >= 100,
+              status: expired ? ('broken' as const) : row.status,
+              todayDate: todayKarachi,
+              updatedAt: row.updated_at,
+            };
+          })
+        : [];
+
+      res.json({ streaks: list });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load chat streaks.',
+      });
+    }
+  });
+
+  return router;
+}

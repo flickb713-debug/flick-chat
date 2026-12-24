@@ -72,6 +72,18 @@ function formatErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+function dedupeByKey<T>(items: T[], getKey: (item: T) => string): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of items) {
+    const k = getKey(item);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(item);
+  }
+  return out;
+}
+
 interface ChatMediaPickerProps {
   open: boolean;
   initialTab?: MediaPickerTab;
@@ -239,26 +251,52 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
   }, [open, showEmojiOverlay, stickerQuery, stickerCategory, stickerPack, stickerReloadNonce, loadStickers]);
 
   const recentGifs = useMemo(
-    () => recentMedia.filter((r) => r.kind === 'gif').slice(0, 6),
+    () => dedupeByKey(recentMedia.filter((r) => r.kind === 'gif'), (r) => r.id).slice(0, 6),
     [recentMedia]
   );
   const recentStickers = useMemo(
-    () => recentMedia.filter((r) => r.kind === 'sticker').slice(0, 6),
+    () => dedupeByKey(recentMedia.filter((r) => r.kind === 'sticker'), (r) => r.id).slice(0, 6),
     [recentMedia]
   );
 
   const gifCategories = useMemo(() => {
     if (klipyGifCategories.length > 0) {
-      return ['Trending', ...klipyGifCategories.map((c) => c.category).slice(0, 8)];
+      return dedupeByKey(
+        ['Trending', ...klipyGifCategories.map((c) => c.category.trim()).filter(Boolean)],
+        (c) => c.toLowerCase()
+      ).slice(0, 9);
     }
     return GIF_CATEGORIES;
   }, [klipyGifCategories]);
 
   const stickerCategories = useMemo(() => {
-    const klipyLabels = klipyStickerCategories.map((c) => c.category).slice(0, 6);
-    const merged = new Set([...DEFAULT_STICKER_CATEGORIES, ...klipyLabels, ...stickerPacks]);
-    return Array.from(merged);
+    const klipyLabels = klipyStickerCategories.map((c) => c.category.trim()).filter(Boolean).slice(0, 6);
+    return dedupeByKey(
+      [...DEFAULT_STICKER_CATEGORIES, ...klipyLabels, ...stickerPacks.map((p) => p.trim()).filter(Boolean)],
+      (c) => c.toLowerCase()
+    );
   }, [klipyStickerCategories, stickerPacks]);
+
+  const uniqueTrendingGifs = useMemo(
+    () => dedupeByKey(trendingGifs, (item) => item.id),
+    [trendingGifs]
+  );
+  const uniqueCustomGifs = useMemo(
+    () => dedupeByKey(customGifs, (item) => item.id),
+    [customGifs]
+  );
+  const uniqueCustomStickers = useMemo(
+    () => dedupeByKey(customStickers, (item) => item.id),
+    [customStickers]
+  );
+  const uniqueExternalStickers = useMemo(
+    () => dedupeByKey(externalStickers, (item) => item.id),
+    [externalStickers]
+  );
+  const visibleStickersForTrending = useMemo(
+    () => dedupeByKey(trendingStickers.length > 0 ? trendingStickers : allStickers, (item) => item.id),
+    [trendingStickers, allStickers]
+  );
 
   if (!open) return null;
 
@@ -332,9 +370,6 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
       else setUploadingSticker(false);
     }
   };
-
-  const visibleStickersForTrending =
-    trendingStickers.length > 0 ? trendingStickers : allStickers;
 
   return (
     <div
@@ -418,7 +453,7 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
             ))}
           </div>
           <div className="grid grid-cols-8 gap-1">
-            {(EMOJI_CATEGORIES[emojiCategory] ?? EMOJI_CATEGORIES.Popular).map((em) => (
+            {dedupeByKey(EMOJI_CATEGORIES[emojiCategory] ?? EMOJI_CATEGORIES.Popular, (em) => em).map((em) => (
               <button
                 key={em}
                 type="button"
@@ -544,11 +579,11 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
                   </p>
                 )}
 
-                {customGifs.length > 0 && (
+                {uniqueCustomGifs.length > 0 && (
                   <div className="grid grid-cols-2 gap-1.5">
-                    {customGifs.map((item) => (
+                    {uniqueCustomGifs.map((item) => (
                       <button
-                        key={item.id}
+                        key={`cgif-${item.id}`}
                         type="button"
                         onClick={() =>
                           setSelectedItem({ kind: 'gif', url: item.url, title: item.title })
@@ -580,7 +615,7 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
                   <div className="grid grid-cols-2 gap-1.5">
                     {recentGifs.map((item) => (
                       <button
-                        key={item.id}
+                        key={`rgif-${item.id}`}
                         type="button"
                         onClick={() =>
                           setSelectedItem({ kind: 'gif', url: item.url, title: item.title })
@@ -657,11 +692,11 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
                       <span>Retry</span>
                     </button>
                   </div>
-                ) : trendingGifs.length > 0 ? (
+                ) : uniqueTrendingGifs.length > 0 ? (
                   <div className="grid grid-cols-2 gap-1.5">
-                    {trendingGifs.map((item) => (
+                    {uniqueTrendingGifs.map((item) => (
                       <button
-                        key={item.id}
+                        key={`tgif-${item.id}`}
                         type="button"
                         onClick={() =>
                           setSelectedItem({ kind: 'gif', url: item.url, title: item.title })
@@ -816,11 +851,11 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
                   </p>
                 )}
 
-                {customStickers.length > 0 && (
+                {uniqueCustomStickers.length > 0 && (
                   <div className="grid grid-cols-2 gap-1.5">
-                    {customStickers.map((item) => (
+                    {uniqueCustomStickers.map((item) => (
                       <button
-                        key={item.id}
+                        key={`cstk-${item.id}`}
                         type="button"
                         onClick={() =>
                           setSelectedItem({ kind: 'sticker', url: item.url, title: item.title })
@@ -848,7 +883,7 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
                   <div className="grid grid-cols-2 gap-1.5">
                     {recentStickers.map((item) => (
                       <button
-                        key={item.id}
+                        key={`rstk-${item.id}`}
                         type="button"
                         onClick={() =>
                           setSelectedItem({ kind: 'sticker', url: item.url, title: item.title })
@@ -937,15 +972,15 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
                       <span>Retry</span>
                     </button>
                   </div>
-                ) : externalStickers.length > 0 || visibleStickersForTrending.length > 0 ? (
+                ) : uniqueExternalStickers.length > 0 || visibleStickersForTrending.length > 0 ? (
                   <div className="space-y-2">
                     {stickerProviderError && (
                       <p className="text-[10px] text-[#B3B3B3]">{stickerProviderError}</p>
                     )}
                     <div className="grid grid-cols-2 gap-1.5">
-                      {externalStickers.map((item) => (
+                      {uniqueExternalStickers.map((item) => (
                         <button
-                          key={item.id}
+                          key={`ext-${item.id}`}
                           type="button"
                           onClick={() =>
                             setSelectedItem({ kind: 'sticker', url: item.url, title: item.title })
@@ -967,7 +1002,7 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
                       ))}
                       {visibleStickersForTrending.map((item) => (
                         <button
-                          key={item.id}
+                          key={`stk-${item.id}`}
                           type="button"
                           onClick={() =>
                             setSelectedItem({ kind: 'sticker', url: item.url, title: item.title })

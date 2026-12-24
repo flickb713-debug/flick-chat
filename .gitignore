@@ -3,6 +3,7 @@ build/
 dist/
 coverage/
 release-apk/
+debug-apk/
 android/app/build/
 android/.gradle/
 *.apk

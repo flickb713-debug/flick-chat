@@ -59,7 +59,25 @@ export type GroupPermissionKey =
   | 'manage_group_settings'
   | 'manage_announcements'
   | 'view_audit_log'
-  | 'mute_members';
+  | 'mute_members'
+  // Extended canonical 28-permission keys
+  | 'view_channels'
+  | 'change_nicknames'
+  | 'send_messages'
+  | 'read_messages'
+  | 'edit_messages'
+  | 'attach_files'
+  | 'embed_links'
+  | 'add_reactions'
+  | 'use_emojis'
+  | 'connect_voice'
+  | 'speak_voice'
+  | 'voice_mute_members'
+  | 'voice_deafen_members'
+  | 'voice_move_members'
+  | 'administrator'
+  | 'manage_webhooks'
+  | 'mention_everyone';
 
 export type GroupPermissions = Record<GroupPermissionKey, boolean>;
 
@@ -100,6 +118,8 @@ export interface Profile {
   show_online_status: boolean;
   notification_prefs: NotificationPrefs;
   push_token?: string | null;
+  phone_number?: string | null;
+  chat_background_url?: string | null;
   app_role?: 'user' | 'admin';
   coins?: number;
   shards?: number;
@@ -306,7 +326,9 @@ export interface GroupRoleDef {
   position: number;
   is_system: boolean;
   permissions: GroupPermissions;
+  member_count?: number;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface GroupCategory {
@@ -480,6 +502,7 @@ export interface ConversationMember {
   user_id: string;
   role: GroupRole;
   custom_role_id?: string | null;
+  additional_role_ids?: string[] | null;
   custom_role?: GroupRoleDef | null;
   joined_at: string;
   last_read_at: string;
@@ -700,3 +723,128 @@ export interface MotionPreferences {
   redGlowBorders: boolean;
   soundEffects: boolean;
 }
+
+export type DailyTaskStatus = 'pending' | 'completed' | 'claimed' | 'expired';
+
+export interface DailyTaskRecord {
+  id: string;
+  user_id: string;
+  task_date: string;
+  task_index: number;
+  task_type: 'rewarded_video';
+  title: string;
+  description: string;
+  reward_coins: number;
+  provider: string;
+  placement_id: string;
+  status: DailyTaskStatus;
+  expires_at: string;
+  completed_at: string | null;
+  claimed_at: string | null;
+  ad_session_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DailyTaskCompletionRecord {
+  id: string;
+  task_id: string;
+  user_id: string;
+  task_date: string;
+  reward_coins: number;
+  ad_session_id: string | null;
+  transaction_id: string | null;
+  idempotency_key: string;
+  completed_at: string;
+  claimed_at: string;
+}
+
+export interface CoinTransactionRecord {
+  id: string;
+  user_id: string;
+  amount: number;
+  balance_before: number;
+  balance_after: number;
+  tx_type:
+    | 'rewarded_ad'
+    | 'daily_task'
+    | 'shop_purchase'
+    | 'shop_gift'
+    | 'daily_bonus'
+    | 'admin_adjustment'
+    | 'refund';
+  source_type: string;
+  source_id: string | null;
+  idempotency_key: string;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface UnityRewardedAdsStatus {
+  provider: 'unity_ads';
+  androidGameId: string;
+  rewardedPlacementId: string;
+  orgCoreId: string;
+  testMode: boolean;
+  liveMonetizationEnabled: boolean;
+  s2sConfigured: boolean;
+  statsApiConfigured: boolean;
+  supportsPause: boolean;
+  requiresNativeAndroid: boolean;
+}
+
+export interface CoinCenterStatePayload {
+  balance: number;
+  karachiDate: string;
+  nextResetAt: string;
+  isAccountCreationDay: boolean;
+  dailyQuota: number;
+  tasks: DailyTaskRecord[];
+  claimedHistory: DailyTaskCompletionRecord[];
+  transactions: CoinTransactionRecord[];
+  unityAds: UnityRewardedAdsStatus;
+  migration032Applied: boolean;
+}
+
+export interface CoinLeaderboardEntry {
+  rank: number;
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  equippedDecorationId: string | null;
+  coins: number;
+  isCurrentUser: boolean;
+}
+
+export interface CoinLeaderboardPayload {
+  entries: CoinLeaderboardEntry[];
+  myPosition: CoinLeaderboardEntry;
+  totalRanked: number;
+  updatedAt: string;
+}
+
+export interface ChatStreakCalendarDay {
+  date: string;
+  iSent: boolean;
+  peerSent: boolean;
+  qualified: boolean;
+  streakAfterDay: number | null;
+}
+
+export interface ChatStreakState {
+  conversationId: string;
+  currentStreak: number;
+  bestStreak: number;
+  lastQualifiedDate: string | null;
+  streakStartedDate: string | null;
+  isPurple: boolean;
+  status: 'active' | 'pending_today' | 'broken' | 'inactive';
+  todayDate: string;
+  iSentToday: boolean;
+  peerSentToday: boolean;
+  qualifiedToday: boolean;
+  historyDays: ChatStreakCalendarDay[];
+  updatedAt: string;
+}
+

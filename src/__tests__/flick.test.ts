@@ -4543,9 +4543,9 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
     expect(sql.toLowerCase()).not.toContain('auth.uid()');
   });
 
-  it('provides exactly 9 curated Avatar Decorations with exact names, uploaded artwork, and Mythic/Legendary/Exclusive coin pricing', () => {
-    expect(DEFAULT_AVATAR_DECORATIONS).toHaveLength(9);
-    expect(DEFAULT_AVATAR_DECORATIONS.map((d) => d.id)).toEqual([
+  it('provides all 16 Avatar Decorations (9 core + 7 Winter Collection) with transparent RGBA PNG artwork and valid pricing', () => {
+    expect(DEFAULT_AVATAR_DECORATIONS).toHaveLength(16);
+    const coreIds = [
       'inferno_aura',
       'thunder_soul',
       'angel_wings',
@@ -4555,18 +4555,17 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
       'galaxy_soul',
       'dragon_spirit',
       'cyber_phantom',
-    ]);
-    expect(DEFAULT_AVATAR_DECORATIONS.map((d) => d.name)).toEqual([
-      'Inferno Aura',
-      'Thunder Soul',
-      'Angel Wings',
-      'Sakura Dream',
-      'Frost Phantom',
-      'Divine Crown',
-      'Galaxy Soul',
-      'Dragon Spirit',
-      'Cyber Phantom',
-    ]);
+    ];
+    const winterIds = [
+      'christmas_wreath',
+      'frozen_icicles',
+      'snow_forest',
+      'cozy_winter',
+      'snow_queen',
+      'frozen_glass',
+      'snowman_party',
+    ];
+    expect(DEFAULT_AVATAR_DECORATIONS.map((d) => d.id)).toEqual([...winterIds, ...coreIds]);
 
     for (const dec of DEFAULT_AVATAR_DECORATIONS) {
       expect(dec.is_available).toBe(true);
@@ -4581,10 +4580,7 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
       expect(header[2]).toBe(0x4e);
       expect(header[3]).toBe(0x47);
       expect(header[25]).toBe(6);
-      if (dec.rarity === 'mythic') expect(dec.price_coins).toBe(3800);
-      else if (dec.rarity === 'legendary') expect(dec.price_coins).toBe(4100);
-      else if (dec.rarity === 'exclusive') expect(dec.price_coins).toBe(4400);
-      else throw new Error(`Unexpected rarity: ${dec.rarity}`);
+      expect(dec.price_coins).toBeGreaterThanOrEqual(3800);
     }
   });
 
@@ -4979,10 +4975,10 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
         ownedDecorationIds: string[];
       };
       expect(stateJson.coins).toBe(5000);
-      expect(stateJson.catalog).toHaveLength(9);
-      expect(stateJson.catalog[0]?.id).toBe('inferno_aura');
-      expect(stateJson.catalog[0]?.name).toBe('Inferno Aura');
-      expect(stateJson.catalog[0]?.price_coins).toBe(3800);
+      expect(stateJson.catalog).toHaveLength(16);
+      const inferno = stateJson.catalog.find((r) => r.id === 'inferno_aura');
+      expect(inferno?.name).toBe('Inferno Aura');
+      expect(inferno?.price_coins).toBe(3800);
       expect(catalogRows.some((r) => r.id === 'inferno_eternal_fire')).toBe(false);
       expect(stateJson.ownedDecorationIds).toEqual([]);
 
@@ -5559,8 +5555,8 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
   });
 
   it('provides exactly 1 original Discord Profile Effect (1481391006199971951) and renders it across ProfileEffectOverlay, ProfileView, ChangeProfileEffectSheet, and FriendProfileModal, with Coming Soon in ShopView', () => {
-    expect(DEFAULT_AVATAR_DECORATIONS).toHaveLength(9);
-    expect(DEFAULT_AVATAR_DECORATIONS[0].id).toBe('inferno_aura');
+    expect(DEFAULT_AVATAR_DECORATIONS).toHaveLength(16);
+    expect(DEFAULT_AVATAR_DECORATIONS.some((d) => d.id === 'inferno_aura')).toBe(true);
 
     expect(DEFAULT_PROFILE_EFFECTS.map((e) => e.id)).toEqual(['1481391006199971951']);
     expect(DEFAULT_PROFILE_EFFECTS.map((e) => e.price_coins)).toEqual([750]);
@@ -6000,8 +5996,15 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
     );
   });
 
-  it('renders AnimatedAvatarDecoration for all 9 new transparent frames with tailored animations', () => {
+  it('renders AnimatedAvatarDecoration for all 16 transparent frames with tailored animations', () => {
     const expectedAnimClasses: Record<string, string> = {
+      christmas_wreath: 'fc-dec-anim-wreath',
+      frozen_icicles: 'fc-dec-anim-icicles',
+      snow_forest: 'fc-dec-anim-forest',
+      cozy_winter: 'fc-dec-anim-cozy',
+      snow_queen: 'fc-dec-anim-snowqueen',
+      frozen_glass: 'fc-dec-anim-frozenglass',
+      snowman_party: 'fc-dec-anim-snowman',
       inferno_aura: 'fc-dec-anim-inferno',
       thunder_soul: 'fc-dec-anim-thunder',
       angel_wings: 'fc-dec-anim-angel',

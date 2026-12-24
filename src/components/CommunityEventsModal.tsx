@@ -162,16 +162,16 @@ export function CommunityEventsModal({
       onClick={onClose}
     >
       <div
-        className="w-full h-full sm:h-auto sm:max-h-[88vh] sm:max-w-xl bg-[#050506] sm:rounded-3xl border border-white/15 flex flex-col overflow-hidden"
+        className="w-full h-full sm:h-auto sm:max-h-[88vh] sm:max-w-xl bg-[#000000] sm:rounded-3xl border border-[#303030] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 py-4 border-b border-[#303030] flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h2 className="text-lg font-bold text-white flex items-center gap-2 truncate">
               <CalendarDays className="w-5 h-5 shrink-0" />
               Community Events
             </h2>
-            <p className="text-xs text-neutral-400 truncate mt-0.5">{groupName}</p>
+            <p className="text-xs text-[#A0A0A0] truncate mt-0.5">{groupName}</p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             {canManageEvents && !showForm && (
@@ -187,7 +187,7 @@ export function CommunityEventsModal({
             <button
               type="button"
               onClick={onClose}
-              className="h-10 w-10 rounded-xl flex items-center justify-center text-neutral-400 hover:text-white hover:bg-white/10 transition cursor-pointer"
+              className="h-10 w-10 rounded-xl flex items-center justify-center text-[#A0A0A0] hover:text-white hover:bg-white/10 transition cursor-pointer"
               aria-label="Close events"
             >
               <X className="w-5 h-5" />
@@ -210,13 +210,13 @@ export function CommunityEventsModal({
           )}
 
           {!migrationReady && (
-            <div className="rounded-2xl border border-white/20 bg-[#0D0D10] p-4 text-xs text-neutral-300">
-              Events require database Migration 027 to be applied in Supabase SQL Editor.
+            <div className="rounded-2xl border border-white/20 bg-[#000000] p-4 text-xs text-neutral-300">
+              Events require database Migration 029 (<code className="text-white">supabase/migrations/029_complete_community_rebuild.sql</code>) to be applied in Supabase SQL Editor.
             </div>
           )}
 
           {showForm && canManageEvents && (
-            <div className="rounded-2xl border border-white/20 bg-[#0D0D10] p-4 space-y-3">
+            <div className="rounded-2xl border border-white/20 bg-[#000000] p-4 space-y-3">
               <div className="text-sm font-semibold text-white">
                 {editingId ? 'Edit Event' : 'New Event'}
               </div>
@@ -226,7 +226,7 @@ export function CommunityEventsModal({
                 onChange={(e) => setTitle(e.target.value)}
                 maxLength={100}
                 placeholder="Event title"
-                className="w-full h-11 rounded-xl bg-black border border-white/15 px-3 text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:border-white"
+                className="w-full h-11 rounded-xl bg-black border border-[#303030] px-3 text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:border-white"
               />
               <textarea
                 value={description}
@@ -234,14 +234,14 @@ export function CommunityEventsModal({
                 maxLength={600}
                 rows={3}
                 placeholder="Event description, rules, or agenda"
-                className="w-full rounded-xl bg-black border border-white/15 p-3 text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:border-white resize-none"
+                className="w-full rounded-xl bg-black border border-[#303030] p-3 text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:border-white resize-none"
               />
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input
                   type="datetime-local"
                   value={startsAt}
                   onChange={(e) => setStartsAt(e.target.value)}
-                  className="h-11 rounded-xl bg-black border border-white/15 px-3 text-xs text-white focus:outline-none focus:border-white"
+                  className="h-11 rounded-xl bg-black border border-[#303030] px-3 text-xs text-white focus:outline-none focus:border-white"
                 />
                 <input
                   type="text"
@@ -249,14 +249,14 @@ export function CommunityEventsModal({
                   onChange={(e) => setLocation(e.target.value)}
                   maxLength={120}
                   placeholder="Voice Room 1 or link"
-                  className="h-11 rounded-xl bg-black border border-white/15 px-3 text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-white"
+                  className="h-11 rounded-xl bg-black border border-[#303030] px-3 text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-white"
                 />
               </div>
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
                   onClick={resetForm}
-                  className="h-10 px-4 rounded-xl border border-white/15 text-xs font-semibold text-neutral-300 hover:bg-white/10 transition cursor-pointer"
+                  className="h-10 px-4 rounded-xl border border-[#303030] text-xs font-semibold text-neutral-300 hover:bg-white/10 transition cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -278,15 +278,15 @@ export function CommunityEventsModal({
               {[1, 2].map((i) => (
                 <div
                   key={i}
-                  className="h-28 rounded-2xl border border-white/10 bg-[#0D0D10] animate-pulse"
+                  className="h-28 rounded-2xl border border-[#303030] bg-[#000000] animate-pulse"
                 />
               ))}
             </div>
           ) : events.length === 0 ? (
-            <div className="rounded-2xl border border-white/10 bg-[#0D0D10] p-8 text-center">
+            <div className="rounded-2xl border border-[#303030] bg-[#000000] p-8 text-center">
               <CalendarDays className="w-8 h-8 text-neutral-500 mx-auto mb-2.5" />
               <div className="text-sm font-semibold text-white">No events scheduled yet</div>
-              <p className="text-xs text-neutral-400 mt-1">
+              <p className="text-xs text-[#A0A0A0] mt-1">
                 {canManageEvents
                   ? 'Create a voice hangout, watch party, or tournament event.'
                   : 'Check back soon for upcoming community events.'}
@@ -301,8 +301,8 @@ export function CommunityEventsModal({
                     key={ev.id}
                     className={`rounded-2xl border p-4 space-y-3 ${
                       isCancelled
-                        ? 'border-white/10 bg-[#09090B] opacity-65'
-                        : 'border-white/15 bg-[#0D0D10]'
+                        ? 'border-[#303030] bg-[#000000] opacity-65'
+                        : 'border-[#303030] bg-[#000000]'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-3">
@@ -315,7 +315,7 @@ export function CommunityEventsModal({
                             </span>
                           )}
                         </div>
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-neutral-400 mt-1.5">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#A0A0A0] mt-1.5">
                           <span className="flex items-center gap-1 tabular-nums">
                             <Clock className="w-3.5 h-3.5" />
                             {new Date(ev.starts_at).toLocaleString()}
@@ -328,7 +328,7 @@ export function CommunityEventsModal({
                           )}
                         </div>
                       </div>
-                      <span className="px-2.5 py-1 rounded-xl border border-white/12 bg-black text-xs text-white flex items-center gap-1 tabular-nums shrink-0">
+                      <span className="px-2.5 py-1 rounded-xl border border-[#303030] bg-black text-xs text-white flex items-center gap-1 tabular-nums shrink-0">
                         <Users className="w-3.5 h-3.5" />
                         {ev.attendees_count ?? 0}
                       </span>
@@ -386,7 +386,7 @@ export function CommunityEventsModal({
                               setStartsAt(new Date(ev.starts_at).toISOString().slice(0, 16));
                               setShowForm(true);
                             }}
-                            className="h-9 w-9 rounded-xl border border-white/12 text-neutral-300 hover:text-white hover:bg-white/10 flex items-center justify-center transition cursor-pointer"
+                            className="h-9 w-9 rounded-xl border border-[#303030] text-neutral-300 hover:text-white hover:bg-white/10 flex items-center justify-center transition cursor-pointer"
                             aria-label="Edit event"
                           >
                             <Edit3 className="w-3.5 h-3.5" />
@@ -395,7 +395,7 @@ export function CommunityEventsModal({
                             <button
                               type="button"
                               onClick={() => void handleCancelEvent(ev)}
-                              className="h-9 px-2.5 rounded-xl border border-white/12 text-[11px] text-neutral-300 hover:text-white hover:bg-white/10 transition cursor-pointer"
+                              className="h-9 px-2.5 rounded-xl border border-[#303030] text-[11px] text-neutral-300 hover:text-white hover:bg-white/10 transition cursor-pointer"
                             >
                               Cancel
                             </button>
@@ -403,7 +403,7 @@ export function CommunityEventsModal({
                           <button
                             type="button"
                             onClick={() => void handleDeleteEvent(ev.id)}
-                            className="h-9 w-9 rounded-xl border border-white/12 text-neutral-400 hover:text-white hover:bg-white/10 flex items-center justify-center transition cursor-pointer"
+                            className="h-9 w-9 rounded-xl border border-[#303030] text-[#A0A0A0] hover:text-white hover:bg-white/10 flex items-center justify-center transition cursor-pointer"
                             aria-label="Delete event"
                           >
                             <Trash2 className="w-3.5 h-3.5" />

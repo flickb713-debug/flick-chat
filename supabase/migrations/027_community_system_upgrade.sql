@@ -15,6 +15,89 @@
 --   7. Adds strict Row Level Security (RLS), indexes, and Realtime publication.
 -- ============================================================================
 
+create extension if not exists pgcrypto;
+
+-- 0. Ensure helper functions & prerequisite tables exist (safe fallback if 005/009/014 were skipped)
+do $$
+begin
+  if not exists (
+    select 1 from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'get_my_profile_id'
+  ) then
+    execute $fn$
+      create or replace function public.get_my_profile_id()
+      returns uuid
+      language sql
+      stable
+      security definer
+      set search_path = ''
+      as $body$
+        select p.id from public.profiles p
+        where p.firebase_uid = coalesce(
+          case
+            when left(ltrim(coalesce(current_setting('request.jwt.claims', true), '')), 1) = '{'
+            then (current_setting('request.jwt.claims', true)::jsonb ->> 'sub')
+            else null
+          end,
+          nullif(current_setting('request.jwt.claim.sub', true), '')
+        )
+        limit 1;
+      $body$;
+    $fn$;
+  end if;
+
+  if not exists (
+    select 1 from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'is_conversation_member'
+  ) then
+    execute $fn$
+      create or replace function public.is_conversation_member(conv_id uuid, uid uuid)
+      returns boolean
+      language sql
+      stable
+      security definer
+      set search_path = ''
+      as $body$
+        select exists (
+          select 1 from public.conversation_members cm
+          where cm.conversation_id = conv_id and cm.user_id = uid
+        );
+      $body$;
+    $fn$;
+  end if;
+end $$;
+
+create table if not exists public.group_roles (
+  id uuid primary key default pg_catalog.gen_random_uuid(),
+  conversation_id uuid not null references public.conversations(id) on delete cascade,
+  name text not null check (char_length(trim(name)) between 2 and 32),
+  slug text not null check (slug ~ '^[a-z0-9_-]{2,32}$'),
+  color text not null default '#FFFFFF',
+  position integer not null default 10,
+  is_system boolean not null default false,
+  permissions jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  unique (conversation_id, slug)
+);
+
+create table if not exists public.group_channels (
+  id uuid primary key default pg_catalog.gen_random_uuid(),
+  conversation_id uuid not null references public.conversations(id) on delete cascade,
+  name text not null check (char_length(trim(name)) between 1 and 48),
+  slug text not null check (slug ~ '^[a-z0-9_-]{1,48}$'),
+  description text not null default '' check (char_length(description) <= 240),
+  channel_type text not null default 'text',
+  position integer not null default 0,
+  is_private boolean not null default false,
+  allowed_roles text[] not null default array['owner', 'admin', 'moderator', 'staff', 'member']::text[],
+  is_readonly boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (conversation_id, slug)
+);
+
 -- 1. Extend public.conversations with community customization, security & boost fields
 alter table public.conversations
   add column if not exists community_type text default 'custom_community',
@@ -95,6 +178,11 @@ create policy "group_categories_manage_staff"
         and cm.user_id = public.get_my_profile_id()
         and cm.role in ('owner', 'admin')
     )
+    or exists (
+      select 1 from public.conversations c
+      where c.id = group_categories.conversation_id
+        and c.created_by = public.get_my_profile_id()
+    )
   )
   with check (
     exists (
@@ -102,6 +190,11 @@ create policy "group_categories_manage_staff"
       where cm.conversation_id = group_categories.conversation_id
         and cm.user_id = public.get_my_profile_id()
         and cm.role in ('owner', 'admin')
+    )
+    or exists (
+      select 1 from public.conversations c
+      where c.id = group_categories.conversation_id
+        and c.created_by = public.get_my_profile_id()
     )
   );
 
@@ -150,6 +243,28 @@ create policy "community_events_insert_member"
 drop policy if exists "community_events_update_owner_or_staff" on public.community_events;
 create policy "community_events_update_owner_or_staff"
   on public.community_events for update to authenticated
+  using (
+    creator_id = public.get_my_profile_id()
+    or exists (
+      select 1 from public.conversation_members cm
+      where cm.conversation_id = community_events.conversation_id
+        and cm.user_id = public.get_my_profile_id()
+        and cm.role in ('owner', 'admin', 'moderator')
+    )
+  )
+  with check (
+    creator_id = public.get_my_profile_id()
+    or exists (
+      select 1 from public.conversation_members cm
+      where cm.conversation_id = community_events.conversation_id
+        and cm.user_id = public.get_my_profile_id()
+        and cm.role in ('owner', 'admin', 'moderator')
+    )
+  );
+
+drop policy if exists "community_events_delete_owner_or_staff" on public.community_events;
+create policy "community_events_delete_owner_or_staff"
+  on public.community_events for delete to authenticated
   using (
     creator_id = public.get_my_profile_id()
     or exists (
@@ -237,6 +352,36 @@ create policy "community_expressions_select_member"
   on public.community_expressions for select to authenticated
   using (public.is_conversation_member(conversation_id, public.get_my_profile_id()));
 
+drop policy if exists "community_expressions_manage_staff" on public.community_expressions;
+create policy "community_expressions_manage_staff"
+  on public.community_expressions for all to authenticated
+  using (
+    exists (
+      select 1 from public.conversation_members cm
+      where cm.conversation_id = community_expressions.conversation_id
+        and cm.user_id = public.get_my_profile_id()
+        and cm.role in ('owner', 'admin', 'moderator')
+    )
+    or exists (
+      select 1 from public.conversations c
+      where c.id = community_expressions.conversation_id
+        and c.created_by = public.get_my_profile_id()
+    )
+  )
+  with check (
+    exists (
+      select 1 from public.conversation_members cm
+      where cm.conversation_id = community_expressions.conversation_id
+        and cm.user_id = public.get_my_profile_id()
+        and cm.role in ('owner', 'admin', 'moderator')
+    )
+    or exists (
+      select 1 from public.conversations c
+      where c.id = community_expressions.conversation_id
+        and c.created_by = public.get_my_profile_id()
+    )
+  );
+
 -- 6. Community Polls (used by /poll slash command)
 create table if not exists public.community_polls (
   id uuid primary key default gen_random_uuid(),
@@ -259,6 +404,20 @@ create policy "community_polls_select_member"
   on public.community_polls for select to authenticated
   using (public.is_conversation_member(conversation_id, public.get_my_profile_id()));
 
+drop policy if exists "community_polls_insert_member" on public.community_polls;
+create policy "community_polls_insert_member"
+  on public.community_polls for insert to authenticated
+  with check (
+    created_by = public.get_my_profile_id()
+    and public.is_conversation_member(conversation_id, public.get_my_profile_id())
+  );
+
+drop policy if exists "community_polls_update_member" on public.community_polls;
+create policy "community_polls_update_member"
+  on public.community_polls for update to authenticated
+  using (public.is_conversation_member(conversation_id, public.get_my_profile_id()))
+  with check (public.is_conversation_member(conversation_id, public.get_my_profile_id()));
+
 -- 7. Register new community tables in Realtime publication safely
 do $$
 declare
@@ -279,8 +438,14 @@ begin
           and schemaname = 'public'
           and tablename = tbl
       ) then
-        execute format('alter publication supabase_realtime add table public.%I', tbl);
+        begin
+          execute format('alter publication supabase_realtime add table public.%I', tbl);
+        exception when duplicate_object or undefined_object or insufficient_privilege then
+          null;
+        end;
       end if;
     end loop;
   end if;
 end $$;
+
+notify pgrst, 'reload schema';

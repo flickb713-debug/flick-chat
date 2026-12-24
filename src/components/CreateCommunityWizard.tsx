@@ -31,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import type { CommunityTemplateType, Friendship } from '../types/flick';
+import { dedupeByKey } from '../lib/dedupe';
 import * as api from '../services/flickApi';
 
 export interface CreateCommunitySubmitParams {
@@ -207,12 +208,14 @@ export function CreateCommunityWizard({
   onCreate,
   onFinish,
   onInviteFriend,
+  onOpenJoinServer,
   friends = [],
 }: {
   onClose: () => void;
   onCreate: (params: CreateCommunitySubmitParams) => Promise<CreatedCommunityResult | void>;
   onFinish?: (conversationId: string) => Promise<void> | void;
   onInviteFriend?: (conversationId: string, friendUserId: string) => Promise<void>;
+  onOpenJoinServer?: () => void;
   friends?: Friendship[];
 }) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -254,16 +257,19 @@ export function CreateCommunityWizard({
 
   const acceptedFriends = useMemo(() => {
     const q = inviteSearch.trim().toLowerCase();
-    return friends
-      .filter((f) => f.status === 'accepted' && f.peer)
-      .filter((f) => {
-        if (!q) return true;
-        const p = f.peer!;
-        return (
-          p.display_name.toLowerCase().includes(q) ||
-          (p.username || '').toLowerCase().includes(q)
-        );
-      });
+    return dedupeByKey(
+      friends
+        .filter((f) => f.status === 'accepted' && f.peer)
+        .filter((f) => {
+          if (!q) return true;
+          const p = f.peer!;
+          return (
+            p.display_name.toLowerCase().includes(q) ||
+            (p.username || '').toLowerCase().includes(q)
+          );
+        }),
+      (f) => f.peer!.id
+    );
   }, [friends, inviteSearch]);
 
   const activeInviteUrl = useMemo(() => {
@@ -450,7 +456,7 @@ export function CreateCommunityWizard({
   return (
     <div className="fixed inset-0 z-50 bg-black flex flex-col">
       {/* Top Bar */}
-      <div className="flex items-center justify-between px-4 py-3.5 border-b border-white/10 bg-[#070708] shrink-0">
+      <div className="flex items-center justify-between px-4 py-3.5 border-b border-white/[0.08] bg-[#070708] shrink-0">
         <button
           type="button"
           onClick={() => {
@@ -483,7 +489,7 @@ export function CreateCommunityWizard({
         <button
           type="button"
           onClick={() => (step === 3 ? void handleComplete() : onClose())}
-          className="h-11 w-11 rounded-[14px] flex items-center justify-center text-neutral-400 hover:text-white hover:bg-white/10 transition cursor-pointer shrink-0"
+          className="h-11 w-11 rounded-[14px] flex items-center justify-center text-[#A0A0A0] hover:text-white hover:bg-white/10 transition cursor-pointer shrink-0"
           aria-label="Close create server"
         >
           <X className="w-5 h-5" />
@@ -504,14 +510,14 @@ export function CreateCommunityWizard({
                 className="space-y-5"
               >
                 <div className="text-center">
-                  <p className="text-xs font-medium text-neutral-400 mb-1.5">
+                  <p className="text-xs font-medium text-[#A0A0A0] mb-1.5">
                     What would you like to create?
                   </p>
                   <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
                     Create Your Server
                   </h2>
-                  <p className="text-sm text-neutral-400 mt-2 max-w-md mx-auto leading-relaxed">
-                    Your new server is where you and your friends hang out. Make your own and start talking.
+                  <p className="text-sm text-[#A0A0A0] mt-2 max-w-md mx-auto leading-relaxed">
+                    Your server is where you and your friends hang out. Make yours and start talking.
                   </p>
                 </div>
 
@@ -522,15 +528,15 @@ export function CreateCommunityWizard({
                   onClick={() => handleSelectTemplate(CREATE_MY_OWN_TEMPLATE, true)}
                   className={`w-full p-4 rounded-[22px] border flex items-center justify-between gap-3.5 text-left transition cursor-pointer ${
                     selectedTemplate === 'create_my_own'
-                      ? 'bg-white text-black border-white'
-                      : 'bg-[#121216] text-white border-white/12 hover:bg-[#19191F] hover:border-white/25'
+                      ? 'bg-[#18181C] text-white border-white/35 hover:border-white/50'
+                      : 'bg-[#121215] text-white border-white/[0.09] hover:bg-[#18181C] hover:border-white/20'
                   }`}
                 >
                   <div className="flex items-center gap-3.5 min-w-0">
                     <span
                       className={`w-12 h-12 rounded-[16px] flex items-center justify-center shrink-0 ${
                         selectedTemplate === 'create_my_own'
-                          ? 'bg-black text-white'
+                          ? 'bg-white text-black'
                           : 'bg-white/10 text-white'
                       }`}
                     >
@@ -538,30 +544,24 @@ export function CreateCommunityWizard({
                     </span>
                     <div className="min-w-0">
                       <div className="font-bold text-[15px] tracking-tight">CREATE MY OWN</div>
-                      <div
-                        className={`text-xs mt-0.5 truncate ${
-                          selectedTemplate === 'create_my_own'
-                            ? 'text-neutral-700'
-                            : 'text-neutral-400'
-                        }`}
-                      >
+                      <div className="text-xs mt-0.5 truncate text-[#A0A0A0]">
                         Full customization with default roles and 9 starter channels
                       </div>
                     </div>
                   </div>
                   <ChevronRight
                     className={`w-5 h-5 shrink-0 ${
-                      selectedTemplate === 'create_my_own' ? 'text-black' : 'text-neutral-500'
+                      selectedTemplate === 'create_my_own' ? 'text-white' : 'text-neutral-500'
                     }`}
                   />
                 </motion.button>
 
                 {/* Start from a template */}
                 <div>
-                  <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-neutral-400 px-1 mb-2.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#A0A0A0] px-1 mb-2.5">
                     Start From a Template
                   </p>
-                  <div className="rounded-[22px] bg-[#0E0E12] border border-white/10 divide-y divide-white/[0.06] overflow-hidden">
+                  <div className="rounded-[22px] bg-[#121215] border border-white/[0.09] p-2 space-y-1.5 overflow-hidden">
                     {DISCORD_SERVER_TEMPLATES.map((tpl) => {
                       const Icon = tpl.icon;
                       const active = selectedTemplate === tpl.id;
@@ -571,35 +571,35 @@ export function CreateCommunityWizard({
                           type="button"
                           whileTap={{ scale: 0.99 }}
                           onClick={() => handleSelectTemplate(tpl, false)}
-                          className={`w-full px-4 py-3.5 flex items-center justify-between gap-3.5 text-left transition cursor-pointer ${
-                            active ? 'bg-white text-black' : 'text-white hover:bg-white/[0.04]'
+                          className={`w-full px-3.5 py-3 rounded-[16px] border flex items-center justify-between gap-3.5 text-left transition cursor-pointer ${
+                            active
+                              ? 'bg-white/[0.12] border-white/30 text-white'
+                              : 'border-transparent text-white hover:bg-white/[0.05]'
                           }`}
                         >
                           <div className="flex items-center gap-3.5 min-w-0">
                             <span
                               className={`w-11 h-11 rounded-[15px] flex items-center justify-center shrink-0 transition ${
-                                active ? 'bg-black text-white' : 'bg-white/[0.08] text-white'
+                                active
+                                  ? 'bg-white text-black'
+                                  : 'bg-[#1A1A1E] border border-white/[0.08] text-white'
                               }`}
                             >
                               <Icon className="w-5 h-5" />
                             </span>
                             <div className="min-w-0">
                               <div className="font-semibold text-[15px] leading-tight">{tpl.title}</div>
-                              <div
-                                className={`text-xs mt-0.5 line-clamp-1 ${
-                                  active ? 'text-neutral-700' : 'text-neutral-400'
-                                }`}
-                              >
+                              <div className="text-xs mt-0.5 line-clamp-1 text-[#A0A0A0]">
                                 {tpl.description}
                               </div>
                             </div>
                           </div>
                           {active ? (
-                            <span className="w-6 h-6 rounded-full bg-black text-white flex items-center justify-center shrink-0">
+                            <span className="w-6 h-6 rounded-full bg-white text-black flex items-center justify-center shrink-0">
                               <Check className="w-3.5 h-3.5" />
                             </span>
                           ) : (
-                            <ChevronRight className="w-4 h-4 text-neutral-500 shrink-0" />
+                            <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0" />
                           )}
                         </motion.button>
                       );
@@ -608,44 +608,41 @@ export function CreateCommunityWizard({
                 </div>
 
                 {/* Additional starter presets (collapsed by default) */}
-                <details className="rounded-[20px] bg-[#0C0C0E] border border-white/10 overflow-hidden group">
-                  <summary className="px-4 py-3.5 text-xs font-semibold text-neutral-300 cursor-pointer list-none flex items-center justify-between hover:bg-white/[0.03]">
+                <details className="rounded-[20px] bg-[#121215] border border-white/[0.09] overflow-hidden group">
+                  <summary className="px-4 py-3.5 text-xs font-semibold text-[#A0A0A0] cursor-pointer list-none flex items-center justify-between hover:bg-white/[0.04] hover:text-white transition-colors">
                     <span>More Community Presets</span>
-                    <ChevronRight className="w-4 h-4 text-neutral-500 transition-transform group-open:rotate-90" />
+                    <ChevronRight className="w-4 h-4 text-[#A0A0A0] transition-transform group-open:rotate-90" />
                   </summary>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-3 border-t border-white/[0.06]">
                     {COMMUNITY_TEMPLATES.map((tpl) => {
                       const Icon = tpl.icon;
                       const active = selectedTemplate === tpl.id;
                       return (
-                        <button
+                        <motion.button
                           key={tpl.id}
                           type="button"
+                          whileTap={{ scale: 0.98 }}
                           onClick={() => handleSelectTemplate(tpl, false)}
                           className={`p-3 rounded-[16px] border text-left flex items-center gap-3 transition cursor-pointer ${
                             active
-                              ? 'bg-white text-black border-white'
-                              : 'bg-black text-white border-white/10 hover:border-white/25'
+                              ? 'bg-white/[0.12] text-white border-white/30'
+                              : 'bg-[#0B0B0D] text-white border-white/[0.08] hover:border-white/20'
                           }`}
                         >
                           <span
                             className={`w-9 h-9 rounded-[12px] flex items-center justify-center shrink-0 ${
-                              active ? 'bg-black text-white' : 'bg-white/10 text-white'
+                              active ? 'bg-white text-black' : 'bg-white/10 text-white'
                             }`}
                           >
                             <Icon className="w-4 h-4" />
                           </span>
                           <span className="min-w-0">
                             <span className="block text-xs font-semibold truncate">{tpl.title}</span>
-                            <span
-                              className={`block text-[11px] truncate ${
-                                active ? 'text-neutral-700' : 'text-neutral-500'
-                              }`}
-                            >
+                            <span className="block text-[11px] truncate text-[#A0A0A0]">
                               {tpl.category}
                             </span>
                           </span>
-                        </button>
+                        </motion.button>
                       );
                     })}
                   </div>
@@ -663,19 +660,19 @@ export function CreateCommunityWizard({
                 className="space-y-4"
               >
                 <div className="text-center mb-2">
-                  <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-neutral-400">
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#A0A0A0]">
                     {currentTemplate.title}
                   </p>
                   <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight mt-1">
                     Customize Your Server
                   </h2>
-                  <p className="text-sm text-neutral-400 mt-1.5 max-w-md mx-auto">
+                  <p className="text-sm text-[#A0A0A0] mt-1.5 max-w-md mx-auto">
                     Give your new server a personality with a name and icon. You can always change it later.
                   </p>
                 </div>
 
                 {/* Server Logo Upload Preview */}
-                <div className="rounded-[22px] bg-[#0E0E12] border border-white/10 overflow-hidden">
+                <div className="rounded-[22px] bg-[#121215] border border-white/[0.09] overflow-hidden">
                   <div className="relative h-28 bg-[#16161C] flex items-center justify-center overflow-hidden">
                     {bannerPreview ? (
                       <img
@@ -695,7 +692,7 @@ export function CreateCommunityWizard({
                           type="button"
                           onClick={handleRemoveBanner}
                           aria-label="Remove banner"
-                          className="h-9 w-9 rounded-[12px] bg-black/80 border border-white/20 text-white flex items-center justify-center hover:bg-black cursor-pointer"
+                          className="h-9 w-9 rounded-[12px] bg-black/80 border border-white/15 text-white flex items-center justify-center hover:bg-black cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -703,7 +700,7 @@ export function CreateCommunityWizard({
                       <button
                         type="button"
                         onClick={() => bannerInputRef.current?.click()}
-                        className="h-9 px-3 rounded-[12px] bg-black/80 border border-white/20 text-white text-xs font-medium hover:bg-black flex items-center gap-1.5 cursor-pointer"
+                        className="h-9 px-3 rounded-[12px] bg-black/80 border border-white/15 text-white text-xs font-medium hover:bg-black flex items-center gap-1.5 cursor-pointer"
                       >
                         <ImagePlus className="w-3.5 h-3.5" />
                         {bannerPreview ? 'Replace' : 'Banner'}
@@ -784,8 +781,8 @@ export function CreateCommunityWizard({
                             }}
                             className={`h-9 rounded-[12px] border text-base flex items-center justify-center transition cursor-pointer ${
                               !iconFile && iconEmoji === em
-                                ? 'bg-white text-black border-white'
-                                : 'bg-black border-white/10 text-white hover:border-white/30'
+                                ? 'bg-white/[0.14] text-white border-white/40'
+                                : 'bg-black border-white/[0.08] text-white hover:border-white/20'
                             }`}
                           >
                             {em}
@@ -797,9 +794,9 @@ export function CreateCommunityWizard({
                 </div>
 
                 {/* Server Name & Description */}
-                <div className="rounded-[22px] bg-[#0E0E12] border border-white/10 p-4 space-y-4">
+                <div className="rounded-[22px] bg-[#121215] border border-white/[0.09] p-4 space-y-4">
                   <div>
-                    <label className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-2">
+                    <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0] mb-2">
                       Server Name
                     </label>
                     <input
@@ -809,7 +806,7 @@ export function CreateCommunityWizard({
                       maxLength={48}
                       placeholder="e.g., Night Owls Hub"
                       autoFocus
-                      className="w-full h-12 rounded-[14px] bg-black border border-white/15 px-3.5 text-white text-sm placeholder:text-neutral-500 focus:outline-none focus:border-white"
+                      className="w-full h-12 rounded-[14px] bg-black border border-white/[0.1] px-3.5 text-white text-sm placeholder:text-neutral-500 focus:outline-none focus:border-white/40"
                     />
                     <div className="text-[11px] text-neutral-500 text-right mt-1 tabular-nums">
                       {name.trim().length}/48
@@ -817,7 +814,7 @@ export function CreateCommunityWizard({
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-2">
+                    <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0] mb-2">
                       Description
                     </label>
                     <textarea
@@ -826,7 +823,7 @@ export function CreateCommunityWizard({
                       maxLength={300}
                       rows={3}
                       placeholder="Tell members what your server is about..."
-                      className="w-full rounded-[14px] bg-black border border-white/15 p-3.5 text-white text-sm placeholder:text-neutral-500 focus:outline-none focus:border-white resize-none"
+                      className="w-full rounded-[14px] bg-black border border-white/[0.1] p-3.5 text-white text-sm placeholder:text-neutral-500 focus:outline-none focus:border-white/40 resize-none"
                     />
                     <div className="text-[11px] text-neutral-500 text-right mt-1 tabular-nums">
                       {description.length}/300
@@ -835,15 +832,15 @@ export function CreateCommunityWizard({
                 </div>
 
                 {/* Privacy & Defaults */}
-                <div className="rounded-[22px] bg-[#0E0E12] border border-white/10 p-4 space-y-3">
+                <div className="rounded-[22px] bg-[#121215] border border-white/[0.09] p-4 space-y-3">
                   <div className="grid grid-cols-2 gap-2.5">
                     <button
                       type="button"
                       onClick={() => setIsPublic(true)}
                       className={`h-12 px-3 rounded-[14px] border flex items-center justify-center gap-2 text-xs font-semibold transition cursor-pointer ${
                         isPublic
-                          ? 'bg-white text-black border-white'
-                          : 'bg-black text-neutral-300 border-white/12 hover:border-white/30'
+                          ? 'bg-white/[0.14] text-white border-white/40'
+                          : 'bg-black text-neutral-300 border-white/[0.08] hover:border-white/20'
                       }`}
                     >
                       <Globe className="w-4 h-4" />
@@ -854,8 +851,8 @@ export function CreateCommunityWizard({
                       onClick={() => setIsPublic(false)}
                       className={`h-12 px-3 rounded-[14px] border flex items-center justify-center gap-2 text-xs font-semibold transition cursor-pointer ${
                         !isPublic
-                          ? 'bg-white text-black border-white'
-                          : 'bg-black text-neutral-300 border-white/12 hover:border-white/30'
+                          ? 'bg-white/[0.14] text-white border-white/40'
+                          : 'bg-black text-neutral-300 border-white/[0.08] hover:border-white/20'
                       }`}
                     >
                       <Lock className="w-4 h-4" />
@@ -865,14 +862,14 @@ export function CreateCommunityWizard({
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                     <div>
-                      <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0] mb-1.5">
                         <Eye className="w-3.5 h-3.5" />
                         Member Visibility
                       </div>
                       <select
                         value={memberVisibility}
                         onChange={(e) => setMemberVisibility(e.target.value as 'all' | 'admins' | 'hidden')}
-                        className="w-full h-11 rounded-[14px] bg-black border border-white/15 px-3 text-xs text-white focus:outline-none focus:border-white"
+                        className="w-full h-11 rounded-[14px] bg-black border border-white/[0.1] px-3 text-xs text-white focus:outline-none focus:border-white/40"
                       >
                         <option value="all">All Members</option>
                         <option value="admins">Admins & Staff Only</option>
@@ -880,7 +877,7 @@ export function CreateCommunityWizard({
                       </select>
                     </div>
                     <div>
-                      <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0] mb-1.5">
                         <Bell className="w-3.5 h-3.5" />
                         Default Notifications
                       </div>
@@ -889,7 +886,7 @@ export function CreateCommunityWizard({
                         onChange={(e) =>
                           setDefaultNotifications(e.target.value as 'all' | 'mentions' | 'none')
                         }
-                        className="w-full h-11 rounded-[14px] bg-black border border-white/15 px-3 text-xs text-white focus:outline-none focus:border-white"
+                        className="w-full h-11 rounded-[14px] bg-black border border-white/[0.1] px-3 text-xs text-white focus:outline-none focus:border-white/40"
                       >
                         <option value="all">All Messages</option>
                         <option value="mentions">Only @mentions</option>
@@ -900,8 +897,8 @@ export function CreateCommunityWizard({
                 </div>
 
                 {/* Starter Structure Preview */}
-                <div className="rounded-[20px] bg-[#0C0C0E] border border-white/10 p-4">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-2">
+                <div className="rounded-[20px] bg-[#0C0C0E] border border-white/[0.08] p-4">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0] mb-2">
                     Created Automatically
                   </div>
                   <div className="text-xs text-neutral-300 space-y-1">
@@ -923,7 +920,7 @@ export function CreateCommunityWizard({
                 className="space-y-4"
               >
                 <div className="text-center">
-                  <div className="w-16 h-16 rounded-[20px] bg-[#16161C] border border-white/15 mx-auto mb-3 flex items-center justify-center text-3xl overflow-hidden">
+                  <div className="w-16 h-16 rounded-[20px] bg-[#16161C] border border-white/[0.1] mx-auto mb-3 flex items-center justify-center text-3xl overflow-hidden">
                     {iconPreview ? (
                       <img src={iconPreview} alt={name} className="w-full h-full object-cover" />
                     ) : (
@@ -933,15 +930,15 @@ export function CreateCommunityWizard({
                   <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
                     Add Some People
                   </h2>
-                  <p className="text-sm text-neutral-400 mt-1.5">
+                  <p className="text-sm text-[#A0A0A0] mt-1.5">
                     {name.trim() || 'Your server'} is ready with default categories and channels. Share your link or invite friends.
                   </p>
                 </div>
 
                 {/* Invite Link Card */}
-                <div className="rounded-[22px] bg-[#0E0E12] border border-white/10 p-4 space-y-3">
+                <div className="rounded-[22px] bg-[#121215] border border-white/[0.09] p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0] flex items-center gap-1.5">
                       <Link2 className="w-3.5 h-3.5" />
                       Community Invite Link
                     </span>
@@ -950,14 +947,14 @@ export function CreateCommunityWizard({
                         type="button"
                         onClick={handleRevokeInvite}
                         disabled={inviteActionBusy}
-                        className="text-[11px] font-semibold text-neutral-400 hover:text-white cursor-pointer"
+                        className="text-[11px] font-semibold text-[#A0A0A0] hover:text-white cursor-pointer"
                       >
                         Revoke Link
                       </button>
                     )}
                   </div>
 
-                  <div className="h-12 rounded-[14px] bg-black border border-white/15 px-3.5 flex items-center justify-between gap-2">
+                  <div className="h-12 rounded-[14px] bg-black border border-white/[0.1] px-3.5 flex items-center justify-between gap-2">
                     <span className="text-xs font-mono text-white truncate">
                       {activeInviteUrl || 'No active link — generate one below'}
                     </span>
@@ -993,7 +990,7 @@ export function CreateCommunityWizard({
                       <select
                         value={inviteExpiryHours}
                         onChange={(e) => setInviteExpiryHours(Number(e.target.value))}
-                        className="w-full h-10 rounded-[12px] bg-black border border-white/15 px-2.5 text-xs text-white focus:outline-none"
+                        className="w-full h-10 rounded-[12px] bg-black border border-white/[0.1] px-2.5 text-xs text-white focus:outline-none"
                       >
                         <option value={1}>1 hour</option>
                         <option value={24}>24 hours</option>
@@ -1013,7 +1010,7 @@ export function CreateCommunityWizard({
                         placeholder="Unlimited"
                         value={inviteMaxUses}
                         onChange={(e) => setInviteMaxUses(e.target.value)}
-                        className="w-full h-10 rounded-[12px] bg-black border border-white/15 px-2.5 text-xs text-white placeholder:text-neutral-600 focus:outline-none"
+                        className="w-full h-10 rounded-[12px] bg-black border border-white/[0.1] px-2.5 text-xs text-white placeholder:text-neutral-600 focus:outline-none"
                       />
                     </div>
                   </div>
@@ -1021,7 +1018,7 @@ export function CreateCommunityWizard({
                     type="button"
                     onClick={handleGenerateInvite}
                     disabled={inviteActionBusy}
-                    className="w-full h-10 rounded-[12px] border border-white/15 text-xs font-semibold text-neutral-200 hover:bg-white/10 transition cursor-pointer flex items-center justify-center gap-1.5"
+                    className="w-full h-10 rounded-[12px] border border-white/[0.12] text-xs font-semibold text-neutral-200 hover:bg-white/10 transition cursor-pointer flex items-center justify-center gap-1.5"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${inviteActionBusy ? 'animate-spin' : ''}`} />
                     Generate Custom Invite Link
@@ -1029,8 +1026,8 @@ export function CreateCommunityWizard({
                 </div>
 
                 {/* Invite Friends */}
-                <div className="rounded-[22px] bg-[#0E0E12] border border-white/10 p-4 space-y-3">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5">
+                <div className="rounded-[22px] bg-[#121215] border border-white/[0.09] p-4 space-y-3">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0] flex items-center gap-1.5">
                     <UserPlus className="w-3.5 h-3.5" />
                     Invite Friends
                   </div>
@@ -1041,10 +1038,10 @@ export function CreateCommunityWizard({
                       value={inviteSearch}
                       onChange={(e) => setInviteSearch(e.target.value)}
                       placeholder="Search friends..."
-                      className="w-full h-11 rounded-[14px] bg-black border border-white/15 pl-9 pr-3 text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-white"
+                      className="w-full h-11 rounded-[14px] bg-black border border-white/[0.1] pl-9 pr-3 text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-white/40"
                     />
                   </div>
-                  <div className="max-h-56 overflow-y-auto divide-y divide-white/[0.06]">
+                  <div className="max-h-56 overflow-y-auto space-y-1.5">
                     {acceptedFriends.length === 0 ? (
                       <div className="py-6 text-center text-xs text-neutral-500">
                         {friends.length === 0
@@ -1135,17 +1132,31 @@ export function CreateCommunityWizard({
       </div>
 
       {/* Footer CTA */}
-      <div className="px-4 sm:px-6 py-4 border-t border-white/10 bg-[#070708] shrink-0">
+      <div className="px-4 sm:px-6 py-4 border-t border-white/[0.08] bg-[#000000] shrink-0">
         <div className="max-w-2xl mx-auto">
           {step === 1 && (
-            <button
-              type="button"
-              onClick={() => setStep(2)}
-              className="w-full h-12 rounded-[18px] bg-white text-black font-semibold text-sm flex items-center justify-center gap-2 hover:bg-neutral-200 transition cursor-pointer"
-            >
-              Continue
-              <ArrowRight className="w-4 h-4" />
-            </button>
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                onClick={() => setStep(2)}
+                className="w-full h-12 rounded-[18px] bg-white text-black font-semibold text-sm flex items-center justify-center gap-2 hover:bg-neutral-200 transition cursor-pointer"
+              >
+                Continue
+                <ArrowRight className="w-4 h-4" />
+              </button>
+              {onOpenJoinServer && (
+                <div className="pt-1 space-y-1.5 text-center">
+                  <p className="text-xs font-semibold text-[#A0A0A0]">Have an invite already?</p>
+                  <button
+                    type="button"
+                    onClick={onOpenJoinServer}
+                    className="w-full h-11 rounded-[18px] bg-[#121215] hover:bg-[#1A1A1E] border border-white/[0.1] hover:border-white/25 text-white font-semibold text-sm transition cursor-pointer"
+                  >
+                    Join a Server
+                  </button>
+                </div>
+              )}
+            </div>
           )}
           {step === 2 && (
             <button
