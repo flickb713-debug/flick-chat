@@ -509,6 +509,8 @@ describe('Shards, Media, and Shop Gift backend routes', () => {
       ],
     });
 
+    let activeUid = 'fb_sender';
+
     await withServer(
       (app) => {
         app.use(
@@ -516,10 +518,10 @@ describe('Shards, Media, and Shop Gift backend routes', () => {
           createShopRouter({
             authMiddleware: async (req, _res, next) => {
               (req as any).firebaseUser = {
-                uid: 'fb_sender',
-                email: 's@test.com',
+                uid: activeUid,
+                email: activeUid === 'fb_sender' ? 's@test.com' : 'r@test.com',
                 emailVerified: true,
-                name: 'Sender',
+                name: activeUid === 'fb_sender' ? 'Sender' : 'Recipient',
                 picture: null,
               };
               next();
@@ -542,7 +544,7 @@ describe('Shards, Media, and Shop Gift backend routes', () => {
         });
         expect(selfRes.status).toBe(400);
 
-        // Valid gift succeeds, deducts coins, grants ownership, notifies recipient
+        // Valid gift succeeds, deducts coins, marks pending, notifies recipient without auto-granting
         const validRes = await fetch(`${baseUrl}/api/shop/gift`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -555,12 +557,14 @@ describe('Shards, Media, and Shop Gift backend routes', () => {
           }),
         });
         expect(validRes.status).toBe(200);
+        const validJson = await validRes.json();
+        expect(validJson.gift.status).toBe('pending');
         expect(fake.db.profiles.find((p) => p.id === 'sender_1')!.coins).toBe(50);
         expect(
           fake.db.user_decorations.some(
             (d) => d.user_id === 'recip_1' && d.decoration_id === deco.id
           )
-        ).toBe(true);
+        ).toBe(false);
         expect(fake.db.notifications.some((n) => n.user_id === 'recip_1')).toBe(true);
 
         // Duplicate idempotencyKey blocked
@@ -576,7 +580,27 @@ describe('Shards, Media, and Shop Gift backend routes', () => {
         });
         expect(dupRes.status).toBe(409);
 
-        // Recipient already owns blocked with new key
+        // Recipient claims the pending gift via Receive endpoint
+        activeUid = 'fb_recip';
+        const receiveRes = await fetch(`${baseUrl}/api/shop/gifts/${validJson.gift.id}/receive`, {
+          method: 'POST',
+        });
+        expect(receiveRes.status).toBe(200);
+        expect(
+          fake.db.user_decorations.some(
+            (d) => d.user_id === 'recip_1' && d.decoration_id === deco.id
+          )
+        ).toBe(true);
+
+        // Repeat claim blocked 409
+        const repeatReceive = await fetch(
+          `${baseUrl}/api/shop/gifts/${validJson.gift.id}/receive`,
+          { method: 'POST' }
+        );
+        expect(repeatReceive.status).toBe(409);
+
+        // Sender cannot re-gift already owned item
+        activeUid = 'fb_sender';
         const ownedRes = await fetch(`${baseUrl}/api/shop/gift`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

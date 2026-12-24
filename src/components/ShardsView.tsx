@@ -27,9 +27,8 @@ import {
 import {
   fetchShardsConfig,
   restoreShardsPurchase,
-  startShardsCheckout,
 } from '../services/flickApi';
-import { GiftModal } from './GiftModal';
+import { NextUpdateNoticeModal } from './NextUpdateNoticeModal';
 import type {
   Profile,
   ShardsConfigPayload,
@@ -96,7 +95,7 @@ export const ShardsView: React.FC<ShardsViewProps> = ({
   const [notice, setNotice] = useState<{ kind: 'info' | 'error' | 'success'; text: string } | null>(
     null
   );
-  const [giftPlan, setGiftPlan] = useState<ShardsPlanPricing | null>(null);
+  const [nextUpdateModalOpen, setNextUpdateModalOpen] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -153,40 +152,9 @@ export const ShardsView: React.FC<ShardsViewProps> = ({
     return `${formatted} / ${plan.billingCycle === 'yearly' ? 'yr' : 'mo'}`;
   };
 
-  const handleSubscribe = async (plan: ShardsPlanPricing) => {
-    if (!plan.pricingConfigured || !plan.amountMinor) {
-      setNotice({
-        kind: 'info',
-        text: `Price unavailable for ${countryLabel}. Please wait for an administrator to configure pricing for this country.`,
-      });
-      return;
-    }
-    setBusyAction(`sub_${plan.planId}`);
+  const handleSubscribe = (_plan: ShardsPlanPricing) => {
     setNotice(null);
-    try {
-      const result = await startShardsCheckout({
-        planId: plan.planId,
-        countryCode: activeCountryCode,
-      });
-      if (result.checkoutUrl && typeof window !== 'undefined') {
-        window.location.href = result.checkoutUrl;
-        return;
-      }
-      setNotice({
-        kind: 'info',
-        text: result.message || 'Checkout initiated. Complete payment with the provider.',
-      });
-    } catch (err) {
-      setNotice({
-        kind: 'error',
-        text:
-          err instanceof Error
-            ? err.message
-            : 'Real payment billing is not configured on this server yet.',
-      });
-    } finally {
-      setBusyAction(null);
-    }
+    setNextUpdateModalOpen(true);
   };
 
   const handleRestore = async () => {
@@ -325,7 +293,7 @@ export const ShardsView: React.FC<ShardsViewProps> = ({
             {selectedPlan && (
               <button
                 type="button"
-                onClick={() => setGiftPlan(selectedPlan)}
+                onClick={() => setNextUpdateModalOpen(true)}
                 className="min-h-[42px] px-4 rounded-2xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/45 text-sky-200 text-xs font-semibold inline-flex items-center gap-2 cursor-pointer press-scale"
               >
                 <Gift className="w-4 h-4 text-sky-300" />
@@ -459,7 +427,7 @@ export const ShardsView: React.FC<ShardsViewProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setGiftPlan(plan);
+                        setNextUpdateModalOpen(true);
                       }}
                       aria-label={`Gift ${plan.name}`}
                       title={`Gift ${plan.name}`}
@@ -550,29 +518,10 @@ export const ShardsView: React.FC<ShardsViewProps> = ({
         </section>
       </main>
 
-      <GiftModal
-        open={Boolean(giftPlan)}
-        mode="subscription"
-        currentUserId={profile.id}
-        itemName={giftPlan?.name || 'Shards'}
-        planDuration={giftPlan?.durationLabel}
-        countryLabel={countryLabel}
-        priceLabel={giftPlan ? formatPlanPrice(giftPlan) : 'Price unavailable'}
-        priceAvailable={Boolean(giftPlan?.pricingConfigured && giftPlan?.amountMinor)}
+      <NextUpdateNoticeModal
+        open={nextUpdateModalOpen}
         reducedMotion={reducedMotion}
-        onClose={() => setGiftPlan(null)}
-        onConfirmGift={async ({ recipient, message }) => {
-          if (!giftPlan) return;
-          const res = await startShardsCheckout({
-            planId: giftPlan.planId,
-            countryCode: activeCountryCode,
-            recipientUserId: recipient.id,
-            giftMessage: message,
-          });
-          if (res.checkoutUrl && typeof window !== 'undefined') {
-            window.location.href = res.checkoutUrl;
-          }
-        }}
+        onClose={() => setNextUpdateModalOpen(false)}
       />
     </div>
   );

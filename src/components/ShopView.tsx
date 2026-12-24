@@ -7,6 +7,7 @@ import {
   Clock,
   Coins,
   Gift,
+  History,
   Lock,
   Orbit,
   Sparkles,
@@ -15,9 +16,10 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { DEFAULT_AVATAR_DECORATIONS, formatCoins, RARITY_LABEL } from '../data/shopCatalog';
 import { giftShopItem } from '../services/flickApi';
-import type { AvatarDecoration, Profile, ProfileEffect } from '../types/flick';
+import type { AvatarDecoration, Profile, ProfileEffect, ShopGiftRecord } from '../types/flick';
 import { AnimatedAvatarDecoration } from './AnimatedAvatarDecoration';
 import { BrandLogo } from './BrandLogo';
+import { GiftHistoryModal } from './GiftHistoryModal';
 import { GiftModal } from './GiftModal';
 
 export type ShopSubView =
@@ -105,7 +107,11 @@ interface ShopViewProps {
     decorationId: string;
     recipientUserId: string;
     message?: string;
+    idempotencyKey?: string;
   }) => Promise<void>;
+  gifts?: ShopGiftRecord[];
+  onReceiveGift?: (giftId: string) => Promise<void>;
+  onOpenGiftPopup?: (gift: ShopGiftRecord) => void;
   onClaimCoins: () => Promise<{ awarded: number; coins: number; nextClaimAt: string }>;
   onOpenCoinCenter?: () => void;
 }
@@ -296,6 +302,9 @@ export const ShopView: React.FC<ShopViewProps> = ({
   onPurchase,
   onEquip,
   onGiftDecoration,
+  gifts = [],
+  onReceiveGift,
+  onOpenGiftPopup,
   onClaimCoins,
   onOpenCoinCenter,
 }) => {
@@ -330,9 +339,16 @@ export const ShopView: React.FC<ShopViewProps> = ({
 
   const [confirmingPurchase, setConfirmingPurchase] = useState(false);
   const [giftTargetDecoration, setGiftTargetDecoration] = useState<AvatarDecoration | null>(null);
+  const [giftHistoryOpen, setGiftHistoryOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<'buy' | 'equip' | 'claim' | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
+  );
+
+  const pendingGiftsCount = useMemo(
+    () =>
+      gifts.filter((g) => g.recipient_id === profile.id && g.status === 'pending').length,
+    [gifts, profile.id]
   );
 
   useEffect(() => {
@@ -613,6 +629,52 @@ export const ShopView: React.FC<ShopViewProps> = ({
                 transition={{ duration: reducedMotion ? 0 : 0.22, ease: [0.16, 1, 0.3, 1] }}
                 className="space-y-8"
               >
+                {/* GIFTING & HISTORY QUICK BAR */}
+                <div className="rounded-[24px] bg-[#151515] border border-[#303030] p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-[14px] bg-black border border-white/60 flex items-center justify-center text-white shrink-0">
+                      <Gift className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-display text-sm font-bold text-white truncate">
+                        Send &amp; Receive Gifts
+                      </p>
+                      <p className="text-xs text-[#A0A0A0] truncate">
+                        {pendingGiftsCount > 0
+                          ? `${pendingGiftsCount} pending gift${pendingGiftsCount > 1 ? 's' : ''} ready to claim`
+                          : 'Gift decorations by @username with a personal note'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setGiftHistoryOpen(true)}
+                      className="min-h-[40px] px-3.5 rounded-[14px] bg-[#0B0B0B] hover:bg-[#1C1C1C] border border-white/35 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale"
+                    >
+                      <History className="w-3.5 h-3.5" />
+                      <span>Gift History</span>
+                      {pendingGiftsCount > 0 && (
+                        <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-white text-black font-mono-tabular text-[10px] font-bold">
+                          {pendingGiftsCount}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const firstAvailable =
+                          decorations.find((d) => d.is_available) ?? decorations[0] ?? null;
+                        if (firstAvailable) setGiftTargetDecoration(firstAvailable);
+                      }}
+                      className="min-h-[40px] px-3.5 rounded-[14px] bg-white hover:bg-[#E5E5E5] text-black text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer press-scale"
+                    >
+                      <Gift className="w-3.5 h-3.5" />
+                      <span>Send Gift</span>
+                    </button>
+                  </div>
+                </div>
+
                 {/* 2. AVATAR DECORATION SECTION — 4 Boxes + See All */}
                 <section aria-label="Avatar Decoration" className="space-y-4">
                   <div className="flex items-center justify-between gap-3">
@@ -1084,9 +1146,9 @@ export const ShopView: React.FC<ShopViewProps> = ({
                         disabled={busyAction !== null}
                         onClick={() => setGiftTargetDecoration(activeDecorationModal)}
                         aria-label={`Gift ${activeDecorationModal.name}`}
-                        className="min-h-[52px] px-5 rounded-full bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/50 text-sky-200 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer press-scale shrink-0 disabled:opacity-50"
+                        className="min-h-[52px] px-5 rounded-full bg-[#111111] hover:bg-white hover:text-black border-[1.5px] border-white/80 text-white font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer press-scale shrink-0 transition-colors disabled:opacity-50"
                       >
-                        <Gift className="w-4 h-4 text-sky-300" />
+                        <Gift className="w-4 h-4" />
                         <span>Gift</span>
                       </button>
                     </div>
@@ -1098,9 +1160,9 @@ export const ShopView: React.FC<ShopViewProps> = ({
                     type="button"
                     disabled={busyAction !== null}
                     onClick={() => setGiftTargetDecoration(activeDecorationModal)}
-                    className="w-full min-h-[46px] px-6 rounded-full bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/45 text-sky-200 text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer press-scale"
+                    className="w-full min-h-[46px] px-6 rounded-full bg-[#111111] hover:bg-white hover:text-black border-[1.5px] border-white/75 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer press-scale transition-colors"
                   >
-                    <Gift className="w-4 h-4 text-sky-300" />
+                    <Gift className="w-4 h-4" />
                     <span>Gift to a Friend</span>
                   </button>
                 )}
@@ -1195,7 +1257,10 @@ export const ShopView: React.FC<ShopViewProps> = ({
         open={Boolean(giftTargetDecoration)}
         mode="coins"
         currentUserId={profile.id}
+        itemId={giftTargetDecoration?.id}
         itemName={giftTargetDecoration?.name || ''}
+        catalogItems={decorations.filter((d) => d.is_available)}
+        onSelectItem={(item) => setGiftTargetDecoration(item)}
         priceLabel={
           giftTargetDecoration ? `${giftTargetDecoration.price_coins} Coins` : ''
         }
@@ -1203,25 +1268,46 @@ export const ShopView: React.FC<ShopViewProps> = ({
         userCoins={coins}
         reducedMotion={reducedMotion}
         onClose={() => setGiftTargetDecoration(null)}
-        onConfirmGift={async ({ recipient, message }) => {
-          if (!giftTargetDecoration) return;
+        onConfirmGift={async ({ recipient, message, idempotencyKey, selectedItemId }) => {
+          const finalItemId = selectedItemId || giftTargetDecoration?.id;
+          if (!finalItemId) return;
           if (onGiftDecoration) {
             await onGiftDecoration({
-              decorationId: giftTargetDecoration.id,
+              decorationId: finalItemId,
               recipientUserId: recipient.id,
               message,
+              idempotencyKey,
             });
           } else {
             await giftShopItem({
               itemType: 'decoration',
-              itemId: giftTargetDecoration.id,
+              itemId: finalItemId,
               recipientUserId: recipient.id,
               message,
+              idempotencyKey,
             });
           }
           setGiftTargetDecoration(null);
           handleClosePopup();
         }}
+      />
+
+      <GiftHistoryModal
+        open={giftHistoryOpen}
+        currentUserId={profile.id}
+        gifts={gifts}
+        catalog={decorations}
+        reducedMotion={reducedMotion}
+        onClose={() => setGiftHistoryOpen(false)}
+        onReceiveGift={onReceiveGift}
+        onOpenPopupForGift={
+          onOpenGiftPopup
+            ? (g) => {
+                setGiftHistoryOpen(false);
+                onOpenGiftPopup(g);
+              }
+            : undefined
+        }
       />
     </div>
   );

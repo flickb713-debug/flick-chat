@@ -11,6 +11,7 @@ import {
   Coins,
   Gamepad2,
   Gem,
+  Gift,
   ImagePlus,
   Inbox,
   KeyRound,
@@ -38,6 +39,7 @@ import { Avatar } from './Avatar';
 import { BrandLogo } from './BrandLogo';
 import { ChangeAvatarDecorationSheet } from './ChangeAvatarDecorationSheet';
 import { ChangeProfileEffectSheet } from './ChangeProfileEffectSheet';
+import { GiftHistoryModal, GiftHistoryPanel } from './GiftHistoryModal';
 import { NavBoxCard } from './NavBoxCard';
 import { ProfileEffectOverlay } from './ProfileEffectOverlay';
 import { SettingsSystem, type SettingsPageId } from './settings/SettingsSystem';
@@ -69,6 +71,7 @@ import type {
   PrivacyVisibility,
   Profile,
   ProfileEffect,
+  ShopGiftRecord,
   UserDecoration,
   UserProfileEffect,
   UserStatus,
@@ -110,6 +113,9 @@ interface ProfileViewProps {
   ownedProfileEffectRecords?: UserProfileEffect[];
   equippedProfileEffectId?: string | null;
   shardsState?: import('../types/flick').ShardsStatePayload | null;
+  gifts?: ShopGiftRecord[];
+  onReceiveGift?: (giftId: string) => Promise<void>;
+  onOpenGiftPopup?: (gift: ShopGiftRecord) => void;
   initialSubView?: ProfileSubView;
   requestedSettingsSection?: { section: SettingsSectionId; nonce: number } | null;
   requestedSubView?: { view: ProfileSubView; nonce: number } | null;
@@ -223,6 +229,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   ownedProfileEffectRecords = [],
   equippedProfileEffectId,
   shardsState,
+  gifts = [],
+  onReceiveGift,
+  onOpenGiftPopup,
   initialSubView = 'overview',
   requestedSettingsSection,
   requestedSubView,
@@ -323,6 +332,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [comingSoonFeature, setComingSoonFeature] = useState<'Coins' | 'Shop' | 'Shards' | null>(null);
+  const [giftHistoryOpen, setGiftHistoryOpen] = useState(false);
   const [isScrolledDown, setIsScrolledDown] = useState(false);
 
   useEffect(() => {
@@ -1585,37 +1595,62 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </button>
                 </div>
 
-                {shardsState?.gifts && shardsState.gifts.length > 0 && (
-                  <div className="pt-3 border-t border-white/[0.08] space-y-2">
-                    <p className="text-xs font-semibold text-[#A1A1AA]">Recent Gifts</p>
-                    <div className="space-y-2">
-                      {dedupeById(shardsState.gifts).slice(0, 4).map((gift) => {
-                        const received = gift.recipient_id === profile.id;
-                        return (
-                          <div
-                            key={gift.id}
-                            className="flex items-center justify-between gap-3 rounded-xl bg-white/[0.03] border border-white/[0.07] px-3 py-2 text-xs"
-                          >
-                            <div className="min-w-0">
-                              <p className="font-semibold text-white truncate">
-                                {gift.item_name}
-                              </p>
-                              <p className="text-[#9E9EA8] truncate">
-                                {received
-                                  ? `From ${gift.sender?.display_name || 'a friend'}`
-                                  : `Sent to ${gift.recipient?.display_name || 'a friend'}`}
-                              </p>
-                            </div>
-                            <span className="text-[11px] font-mono-tabular text-[#9E9EA8] shrink-0">
-                              {received ? 'Received' : 'Sent'}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
               </section>
+
+              {/* Gift History (Sent & Received Tabs) */}
+              {(() => {
+                const combinedGifts = dedupeById([
+                  ...gifts,
+                  ...(shardsState?.gifts ?? []),
+                ]);
+                const pendingCount = combinedGifts.filter(
+                  (g) => g.recipient_id === profile.id && g.status === 'pending'
+                ).length;
+
+                return (
+                  <section
+                    aria-label="Gift History"
+                    className="rounded-2xl bg-[#111113] border border-white/25 p-4 sm:p-5 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-[14px] bg-black border border-white/60 flex items-center justify-center text-white shrink-0">
+                          <Gift className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <h2 className="font-display text-sm font-bold text-white flex items-center gap-2">
+                            <span>Gift History</span>
+                            {pendingCount > 0 && (
+                              <span className="px-2 py-0.5 rounded-full bg-white text-black font-mono-tabular text-[10px] font-bold">
+                                {pendingCount} pending
+                              </span>
+                            )}
+                          </h2>
+                          <p className="text-xs text-[#9E9EA8]">
+                            View Received &amp; Sent gifts or claim new surprises
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setGiftHistoryOpen(true)}
+                        className="min-h-[38px] px-3.5 rounded-[14px] bg-black hover:bg-[#1C1C1C] border border-white/35 text-xs font-semibold text-white cursor-pointer press-scale"
+                      >
+                        Open Full History
+                      </button>
+                    </div>
+
+                    <GiftHistoryPanel
+                      currentUserId={profile.id}
+                      gifts={combinedGifts}
+                      catalog={shopCatalog}
+                      reducedMotion={reduced}
+                      onReceiveGift={onReceiveGift}
+                      onOpenPopupForGift={onOpenGiftPopup}
+                    />
+                  </section>
+                );
+              })()}
 
               {feedback && (
                 <div className="p-3.5 rounded-2xl bg-[#18181C] border border-white/20 text-xs text-white text-center">
@@ -2855,6 +2890,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           setShowSwitchAccount(false);
           void onLogout();
         }}
+      />
+
+      <GiftHistoryModal
+        open={giftHistoryOpen}
+        currentUserId={profile.id}
+        gifts={dedupeById([...gifts, ...(shardsState?.gifts ?? [])])}
+        catalog={shopCatalog}
+        reducedMotion={reduced}
+        onClose={() => setGiftHistoryOpen(false)}
+        onReceiveGift={onReceiveGift}
+        onOpenPopupForGift={
+          onOpenGiftPopup
+            ? (g) => {
+                setGiftHistoryOpen(false);
+                onOpenGiftPopup(g);
+              }
+            : undefined
+        }
       />
 
       {/* ================================================================

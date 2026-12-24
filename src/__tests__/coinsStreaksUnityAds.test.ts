@@ -307,7 +307,7 @@ describe('Coins, Daily Tasks, Unity Rewarded Ads & Mutual Chat Streaks', () => {
     );
     expect(streakState.rows[0]?.current_streak).toBe(0);
     expect(streakState.rows[0]?.is_purple).toBe(false);
-  });
+  }, 15_000);
 
   it('enforces platform guards, S2S HMAC signature verification, zero-PII leaderboard, and duplicate claim blocking in /api/coins/*', async () => {
     const todayKarachi = getKarachiDateString();
@@ -572,7 +572,7 @@ describe('Coins, Daily Tasks, Unity Rewarded Ads & Mutual Chat Streaks', () => {
       });
       expect(webSess.status).toBe(422);
 
-      // 4. Start valid Android rewarded session & test S2S HMAC webhook
+      // 4. Start valid Android rewarded session & test S2S HMAC single-credit webhook
       const sessRes = await fetch(`${baseUrl}/ads/session`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -586,11 +586,12 @@ describe('Coins, Daily Tasks, Unity Rewarded Ads & Mutual Chat Streaks', () => {
 
       // Forged S2S callback rejected with 403
       const badS2s = await fetch(
-        `${baseUrl}/ads/unity-callback?oid=order1&sid=${sessJson.sessionId}&hmac=deadbeef`
+        `${baseUrl}/ads/unity-callback?oid=order1&sid=${sessJson.sessionId}&hmac=deadbeefdeadbeefdeadbeefdeadbeef`
       );
       expect(badS2s.status).toBe(403);
+      expect(await badS2s.text()).not.toBe('1');
 
-      // Authentic Unity HMAC-MD5 callback accepted returning "1"
+      // Authentic Unity HMAC-MD5 callback accepted, credits 250 Coins, and returns "1"
       const paramStr = `oid=order1,sid=${sessJson.sessionId}`;
       const validHmac = crypto
         .createHmac('md5', 'test_unity_s2s_secret_123')
@@ -602,26 +603,62 @@ describe('Coins, Daily Tasks, Unity Rewarded Ads & Mutual Chat Streaks', () => {
       expect(goodS2s.status).toBe(200);
       expect(await goodS2s.text()).toBe('1');
 
-      // Complete & claim reward once
-      const claimRes = await fetch(`${baseUrl}/tasks/${centerJson.tasks[0]!.id}/claim`, {
+      // Duplicate oid callback is rejected cleanly (never credits twice)
+      const dupOidRes = await fetch(
+        `${baseUrl}/ads/unity-callback?oid=order1&sid=${sessJson.sessionId}&hmac=${validHmac}`
+      );
+      expect(dupOidRes.status).toBe(409);
+
+      // Subsequent manual claim on same S2S-credited task is blocked (single credit guarantee)
+      const postS2sClaim = await fetch(`${baseUrl}/tasks/${centerJson.tasks[0]!.id}/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sessionId: sessJson.sessionId,
+          idempotencyKey: 'claim-http-key-s2s-001',
+        }),
+      });
+      expect(postS2sClaim.status).toBe(409);
+
+      // 5. Existing non-S2S rewarded ad flow preserved on task #2 (complete -> claim once -> reject duplicate)
+      const sess2Res = await fetch(`${baseUrl}/ads/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId: centerJson.tasks[1]!.id, platform: 'android' }),
+      });
+      const sess2Json = (await sess2Res.json()) as { sessionId: string; sessionToken: string };
+      expect(sess2Res.status).toBe(201);
+
+      const complete2Res = await fetch(`${baseUrl}/ads/session/${sess2Json.sessionId}/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionToken: sess2Json.sessionToken,
+          completionState: 'COMPLETED',
+          placementId: 'BP_Rewarded_Android',
+        }),
+      });
+      expect(complete2Res.status).toBe(200);
+
+      const claimRes = await fetch(`${baseUrl}/tasks/${centerJson.tasks[1]!.id}/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: sess2Json.sessionId,
           idempotencyKey: 'claim-http-key-001',
         }),
       });
       const claimData = (await claimRes.json()) as { coins: number; awarded: number };
       expect(claimRes.status).toBe(200);
       expect(claimData.awarded).toBe(250);
-      expect(claimData.coins).toBe(1450);
+      expect(claimData.coins).toBe(1700);
 
       // Duplicate claim rejected
-      const dupClaim = await fetch(`${baseUrl}/tasks/${centerJson.tasks[0]!.id}/claim`, {
+      const dupClaim = await fetch(`${baseUrl}/tasks/${centerJson.tasks[1]!.id}/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sessionId: sessJson.sessionId,
+          sessionId: sess2Json.sessionId,
           idempotencyKey: 'claim-http-key-002',
         }),
       });

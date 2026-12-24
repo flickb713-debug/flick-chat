@@ -680,7 +680,7 @@ describe('Gift recipients loading, schema fallbacks, search, pagination, and coi
         expect((await poorRes.json()).code).toBe('INSUFFICIENT_COINS');
         expect(fake.db.user_decorations.length).toBe(0);
 
-        // Rich sender succeeds with payment_method='coins'
+        // Rich sender succeeds with payment_method='coins' and creates pending gift
         currentUid = 'fb_rich';
         const okRes = await fetch(`${baseUrl}/api/shop/gift`, {
           method: 'POST',
@@ -694,10 +694,21 @@ describe('Gift recipients loading, schema fallbacks, search, pagination, and coi
           }),
         });
         expect(okRes.status).toBe(200);
+        const okBody = await okRes.json();
         expect(fake.db.profiles.find((p) => p.id === 'rich_sender')!.coins).toBe(250);
         expect(fake.db.shop_gifts[0].payment_method).toBe('coins');
-        expect(fake.db.user_decorations.some((d) => d.user_id === 'recip_2' && d.decoration_id === deco.id)).toBe(true);
+        expect(fake.db.shop_gifts[0].status).toBe('pending');
+        expect(fake.db.user_decorations.some((d) => d.user_id === 'recip_2' && d.decoration_id === deco.id)).toBe(false);
         expect(fake.db.notifications.some((n) => n.user_id === 'recip_2')).toBe(true);
+
+        // Recipient taps Receive to claim item into inventory
+        currentUid = 'fb_recip2';
+        const recRes = await fetch(`${baseUrl}/api/shop/gifts/${okBody.gift.id}/receive`, {
+          method: 'POST',
+        });
+        expect(recRes.status).toBe(200);
+        expect(fake.db.shop_gifts[0].status).toBe('received');
+        expect(fake.db.user_decorations.some((d) => d.user_id === 'recip_2' && d.decoration_id === deco.id)).toBe(true);
       }
     );
   });

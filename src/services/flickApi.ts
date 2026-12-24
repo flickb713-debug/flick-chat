@@ -3895,7 +3895,8 @@ export async function fetchGiftRecipients(query = ''): Promise<GiftRecipientRow[
 export async function giftShopItem(params: {
   itemType: 'decoration' | 'profile_effect';
   itemId: string;
-  recipientUserId: string;
+  recipientUserId?: string;
+  recipientUsername?: string;
   message?: string;
   idempotencyKey?: string;
 }): Promise<{
@@ -3914,9 +3915,36 @@ export async function giftShopItem(params: {
   });
 }
 
+export async function fetchShopGiftsHistory(): Promise<import('../types/flick').ShopGiftsPayload> {
+  const res = await fetchShopApi<Partial<import('../types/flick').ShopGiftsPayload>>('/gifts');
+  const gifts = Array.isArray(res.gifts) ? res.gifts : [];
+  return {
+    gifts,
+    pendingReceived: Array.isArray(res.pendingReceived) ? res.pendingReceived : [],
+    sentGifts: Array.isArray(res.sentGifts) ? res.sentGifts : [],
+    receivedGifts: Array.isArray(res.receivedGifts) ? res.receivedGifts : [],
+  };
+}
+
 export async function fetchShopGifts(): Promise<import('../types/flick').ShopGiftRecord[]> {
-  const res = await fetchShopApi<{ gifts: import('../types/flick').ShopGiftRecord[] }>('/gifts');
-  return res.gifts ?? [];
+  const res = await fetchShopGiftsHistory();
+  return res.gifts;
+}
+
+export async function receiveShopGift(giftId: string): Promise<{
+  ok: boolean;
+  gift: import('../types/flick').ShopGiftRecord;
+  itemType: 'decoration' | 'profile_effect';
+  itemId: string;
+  itemName: string;
+  ownedDecorationIds: string[];
+  ownedRecords: import('../types/flick').UserDecoration[];
+  ownedProfileEffectIds: string[];
+  ownedProfileEffectRecords: import('../types/flick').UserProfileEffect[];
+}> {
+  return fetchShopApi(`/gifts/${encodeURIComponent(giftId)}/receive`, {
+    method: 'POST',
+  });
 }
 
 async function fetchAuthedJsonApi<T>(
@@ -4344,6 +4372,8 @@ export async function completeRewardedAdSession(params: {
   ok: boolean;
   rewardEligible: boolean;
   awaitingS2SVerification?: boolean;
+  alreadyCreditedByS2S?: boolean;
+  coins?: number;
   status: string;
   completionState: string;
   sessionId?: string;

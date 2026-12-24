@@ -4,6 +4,7 @@ import {
   AtSign,
   Bell,
   CheckCheck,
+  Gift,
   Info,
   MessageSquare,
   Radio,
@@ -72,7 +73,12 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         if (category === 'group_invitations') return n.type === 'group_invite';
         if (category === 'mentions') return n.type === 'mention';
         if (category === 'system')
-          return n.type === 'system' || n.type === 'group_role' || n.type === 'voice_started';
+          return (
+            n.type === 'system' ||
+            n.type === 'group_role' ||
+            n.type === 'voice_started' ||
+            n.type === 'gift_received'
+          );
         return true;
       })
     );
@@ -80,6 +86,8 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
 
   const getIcon = (type: AppNotification['type']) => {
     switch (type) {
+      case 'gift_received':
+        return <Gift className="w-4 h-4 text-white" />;
       case 'friend_request':
         return <UserPlus className="w-4 h-4 text-white" />;
       case 'friend_accepted':
@@ -263,6 +271,22 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                         >
                           <MessageSquare className="w-3.5 h-3.5" />
                           <span>Message</span>
+                        </button>
+                      )}
+
+                      {(notif.type === 'gift_received' ||
+                        (notif.type === 'system' &&
+                          notif.title.toLowerCase().includes('gift'))) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void onMarkRead(notif.id);
+                            onOpenEntity(notif);
+                          }}
+                          className="min-h-[34px] px-3.5 rounded-lg bg-white hover:bg-[#E5E5E5] text-black text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer press-scale transition-colors"
+                        >
+                          <Gift className="w-3.5 h-3.5" />
+                          <span>Open Gift</span>
                         </button>
                       )}
 

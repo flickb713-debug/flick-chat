@@ -298,23 +298,66 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
         },
       });
 
-      const verifyRes = await api.completeRewardedAdSession({
+      let verifyRes = await api.completeRewardedAdSession({
         sessionId: session.sessionId,
         sessionToken: session.sessionToken,
         completionState: showResult.completionState,
         placementId: showResult.placementId,
       });
 
+      if (verifyRes.awaitingS2SVerification && showResult.completionState === 'COMPLETED') {
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1500));
+          verifyRes = await api.completeRewardedAdSession({
+            sessionId: session.sessionId,
+            sessionToken: session.sessionToken,
+            completionState: showResult.completionState,
+            placementId: showResult.placementId,
+          });
+          if (!verifyRes.awaitingS2SVerification) break;
+        }
+      }
+
       if (!verifyRes.rewardEligible) {
         setAdModal({
           step: 'error',
           task,
-          title: 'Ad Not Completed',
+          title: verifyRes.awaitingS2SVerification ? 'Verifying Reward' : 'Ad Not Completed',
           message:
             verifyRes.message ||
             'The rewarded advertisement did not finish. Complete the full video to unlock 250 Coins.',
           isPlatformNotice: false,
         });
+        return;
+      }
+
+      if (verifyRes.alreadyCreditedByS2S) {
+        const nextCoins =
+          typeof verifyRes.coins === 'number'
+            ? verifyRes.coins
+            : (centerState?.balance ?? currentBalance) + (verifyRes.rewardCoins ?? task.reward_coins ?? 250);
+        const claimedTask = verifyRes.task ?? {
+          ...task,
+          status: 'claimed' as const,
+          ad_session_id: session.sessionId,
+        };
+        onBalanceUpdated(nextCoins);
+        setCenterState((prev) =>
+          prev
+            ? {
+                ...prev,
+                balance: nextCoins,
+                tasks: prev.tasks.map((t) => (t.id === claimedTask.id ? claimedTask : t)),
+              }
+            : prev
+        );
+        setAdModal({
+          step: 'claimed_success',
+          task: claimedTask,
+          awarded: verifyRes.rewardCoins ?? task.reward_coins ?? 250,
+          newBalance: nextCoins,
+        });
+        void loadCenter();
         return;
       }
 

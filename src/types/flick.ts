@@ -192,10 +192,30 @@ export interface ShopGiftRecord {
   country_code?: string | null;
   duration_days?: number | null;
   message: string;
-  status: 'completed' | 'pending_payment' | 'refunded' | 'failed' | 'cancelled';
+  status:
+    | 'pending'
+    | 'received'
+    | 'completed'
+    | 'pending_payment'
+    | 'refunded'
+    | 'cancelled';
+  received_at?: string | null;
   created_at: string;
-  sender?: Pick<Profile, 'id' | 'display_name' | 'username' | 'avatar_url'> | null;
-  recipient?: Pick<Profile, 'id' | 'display_name' | 'username' | 'avatar_url'> | null;
+  sender?: Pick<
+    Profile,
+    'id' | 'display_name' | 'username' | 'avatar_url' | 'equipped_decoration_id'
+  > | null;
+  recipient?: Pick<
+    Profile,
+    'id' | 'display_name' | 'username' | 'avatar_url' | 'equipped_decoration_id'
+  > | null;
+}
+
+export interface ShopGiftsPayload {
+  gifts: ShopGiftRecord[];
+  pendingReceived: ShopGiftRecord[];
+  sentGifts: ShopGiftRecord[];
+  receivedGifts: ShopGiftRecord[];
 }
 
 export interface CustomMediaItem {
@@ -670,7 +690,8 @@ export type NotificationType =
   | 'mention'
   | 'group_role'
   | 'voice_started'
-  | 'system';
+  | 'system'
+  | 'gift_received';
 
 export interface AppNotification {
   id: string;

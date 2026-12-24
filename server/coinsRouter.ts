@@ -159,6 +159,79 @@ export function verifyAdSessionToken(
   return crypto.timingSafeEqual(a, b);
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HEX_MD5_RE = /^[0-9a-f]{32}$/i;
+
+function maskIdForLog(value: string | null | undefined): string {
+  const clean = typeof value === 'string' ? value.trim() : '';
+  if (!clean) return 'none';
+  if (clean.length <= 8) return clean;
+  return `${clean.slice(0, 8)}...`;
+}
+
+function sanitizeUnityS2SQueryForLog(query: Record<string, unknown>): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  for (const key of Object.keys(query).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const lower = key.toLowerCase();
+    if (lower === 'hmac' || lower.includes('secret') || lower.includes('signature') || lower.includes('token')) {
+      continue;
+    }
+    const raw = query[key];
+    if (Array.isArray(raw)) {
+      sanitized[key] = String(raw[0] ?? '').slice(0, 128);
+    } else if (raw !== undefined && raw !== null) {
+      sanitized[key] = String(raw).slice(0, 128);
+    }
+  }
+  return sanitized;
+}
+
+function logUnityS2S(
+  level: 'info' | 'warn' | 'error',
+  event: string,
+  meta: Record<string, unknown>
+): void {
+  const safeMeta: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    const lower = k.toLowerCase();
+    if (lower.includes('secret') || lower === 'hmac' || lower.includes('signature') || lower === 'email') {
+      continue;
+    }
+    safeMeta[k] = v;
+  }
+  const line = `[UnityS2S] ${event} ${JSON.stringify(safeMeta)}`;
+  if (level === 'error') console.error(line);
+  else if (level === 'warn') console.warn(line);
+  else console.info(line);
+}
+
+/**
+ * Official Unity Ads S2S Redeem Callback canonical parameter string:
+ * Exclude `hmac`, sort remaining query parameters strictly in alphabetical order by key,
+ * and join `key=value` pairs separated by commas (`,`).
+ * Returns null if duplicate/HPP array values are supplied.
+ */
+export function buildUnityAdsS2SSigningString(query: Record<string, unknown>): string | null {
+  if (!query || typeof query !== 'object') return null;
+
+  const keys = Object.keys(query)
+    .filter((k) => k !== 'hmac')
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const pairs: string[] = [];
+  for (const key of keys) {
+    const val = query[key];
+    if (Array.isArray(val)) {
+      if (val.length !== 1) return null;
+      pairs.push(`${key}=${String(val[0] ?? '')}`);
+    } else {
+      pairs.push(`${key}=${String(val ?? '')}`);
+    }
+  }
+
+  return pairs.join(',');
+}
+
 /**
  * Official Unity Ads S2S Redeem Callback HMAC-MD5 verification:
  * Exclude `hmac`, sort remaining query params alphabetically by key, join `k=v` with commas,
@@ -168,34 +241,24 @@ export function verifyUnityAdsS2SSignature(
   query: Record<string, unknown>,
   secretKey: string
 ): boolean {
-  if (!secretKey || !query || typeof query !== 'object') return false;
+  const cleanSecret = typeof secretKey === 'string' ? secretKey.trim() : '';
+  if (!cleanSecret || !query || typeof query !== 'object') return false;
+
   const incomingRaw = query.hmac;
-  const incoming = Array.isArray(incomingRaw)
-    ? String(incomingRaw[0] ?? '')
-    : typeof incomingRaw === 'string'
-    ? incomingRaw
-    : '';
-  if (!incoming) return false;
+  if (Array.isArray(incomingRaw)) return false;
+  const incoming = typeof incomingRaw === 'string' ? incomingRaw.trim() : '';
+  if (!incoming || !HEX_MD5_RE.test(incoming)) return false;
 
-  const keys = Object.keys(query)
-    .filter((k) => k !== 'hmac')
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-
-  const paramString = keys
-    .map((key) => {
-      const val = query[key];
-      const normalized = Array.isArray(val) ? String(val[0] ?? '') : String(val ?? '');
-      return `${key}=${normalized}`;
-    })
-    .join(',');
+  const paramString = buildUnityAdsS2SSigningString(query);
+  if (paramString === null) return false;
 
   const expectedHex = crypto
-    .createHmac('md5', secretKey)
+    .createHmac('md5', cleanSecret)
     .update(paramString, 'utf8')
     .digest('hex');
 
   const a = Buffer.from(expectedHex.toLowerCase(), 'utf8');
-  const b = Buffer.from(incoming.trim().toLowerCase(), 'utf8');
+  const b = Buffer.from(incoming.toLowerCase(), 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
 }
@@ -442,56 +505,304 @@ export function createCoinsRouter(deps: {
   const router = express.Router();
 
   // --------------------------------------------------------------------------
-  // PUBLIC S2S CALLBACK FOR UNITY ADS (Verified strictly with HMAC-MD5)
+  // PUBLIC S2S REDEEM CALLBACK FOR UNITY ADS (Verified strictly with HMAC-MD5)
   // GET /api/coins/ads/unity-callback?sid=...&oid=...&hmac=...
   // --------------------------------------------------------------------------
   router.get('/ads/unity-callback', async (req, res) => {
+    const queryObj = (req.query && typeof req.query === 'object' ? req.query : {}) as Record<string, unknown>;
+    const rawOid = typeof queryObj.oid === 'string' ? queryObj.oid.trim() : '';
+    const rawSid = typeof queryObj.sid === 'string' ? queryObj.sid.trim() : '';
+
     try {
       const secret = process.env.UNITY_ADS_S2S_SECRET?.trim();
       if (!secret) {
-        res.status(503).send('Unity S2S secret not configured');
+        logUnityS2S('warn', 'callback_rejected_secret_unconfigured', {
+          oid: rawOid || 'missing',
+          sidPrefix: maskIdForLog(rawSid),
+        });
+        res.status(503).type('text/plain').send('Unity S2S secret not configured');
         return;
       }
 
-      if (!verifyUnityAdsS2SSignature(req.query as Record<string, unknown>, secret)) {
-        res.status(403).send('Invalid HMAC signature');
+      if (!verifyUnityAdsS2SSignature(queryObj, secret)) {
+        logUnityS2S('warn', 'callback_rejected_invalid_signature', {
+          oid: rawOid || 'missing',
+          sidPrefix: maskIdForLog(rawSid),
+          paramKeys: Object.keys(queryObj).filter((k) => k !== 'hmac').sort(),
+        });
+        res.status(403).type('text/plain').send('Invalid HMAC signature');
         return;
       }
+
+      if (!rawOid || rawOid.length > 128 || !rawSid || !UUID_RE.test(rawSid)) {
+        logUnityS2S('warn', 'callback_rejected_invalid_params', {
+          oid: rawOid || 'missing',
+          sidPrefix: maskIdForLog(rawSid),
+        });
+        res.status(400).type('text/plain').send('Missing or invalid sid or oid');
+        return;
+      }
+
+      const rawGameId =
+        typeof queryObj.gameid === 'string'
+          ? queryObj.gameid.trim()
+          : typeof queryObj.gameId === 'string'
+          ? queryObj.gameId.trim()
+          : typeof queryObj.appid === 'string'
+          ? queryObj.appid.trim()
+          : '';
+      if (rawGameId && rawGameId !== UNITY_ANDROID_GAME_ID) {
+        logUnityS2S('warn', 'callback_rejected_game_mismatch', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          gameId: rawGameId,
+        });
+        res.status(400).type('text/plain').send('Game ID mismatch');
+        return;
+      }
+
+      const rawPlacementId =
+        typeof queryObj.placementid === 'string'
+          ? queryObj.placementid.trim()
+          : typeof queryObj.placement_id === 'string'
+          ? queryObj.placement_id.trim()
+          : typeof queryObj.placementId === 'string'
+          ? queryObj.placementId.trim()
+          : '';
+      if (rawPlacementId && rawPlacementId !== UNITY_REWARDED_PLACEMENT_ID) {
+        logUnityS2S('warn', 'callback_rejected_placement_mismatch', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          placementId: rawPlacementId,
+        });
+        res.status(400).type('text/plain').send('Placement ID mismatch');
+        return;
+      }
+
+      const rawProductId = typeof queryObj.productid === 'string' ? queryObj.productid.trim() : '';
+      const configuredProductId = process.env.UNITY_S2S_PRODUCT_ID?.trim();
+      if (rawProductId) {
+        if (configuredProductId && rawProductId !== configuredProductId) {
+          logUnityS2S('warn', 'callback_rejected_product_mismatch', {
+            oid: rawOid,
+            sidPrefix: maskIdForLog(rawSid),
+            productId: rawProductId,
+          });
+          res.status(400).type('text/plain').send('Product ID mismatch');
+          return;
+        }
+        if (
+          !configuredProductId &&
+          (rawProductId === 'BP_Interstitial_Android' || rawProductId === 'BP_Banner_Android')
+        ) {
+          logUnityS2S('warn', 'callback_rejected_non_rewarded_product', {
+            oid: rawOid,
+            sidPrefix: maskIdForLog(rawSid),
+            productId: rawProductId,
+          });
+          res.status(400).type('text/plain').send('Invalid rewarded product ID');
+          return;
+        }
+      }
+
+      const expectedUserId =
+        typeof queryObj.userid === 'string'
+          ? queryObj.userid.trim()
+          : typeof queryObj.user_id === 'string'
+          ? queryObj.user_id.trim()
+          : '';
 
       const supabaseAdmin = deps.resolveSupabaseAdmin();
       if (!supabaseAdmin) {
-        res.status(503).send('Database unavailable');
+        logUnityS2S('error', 'callback_failed_db_unavailable', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+        });
+        res.status(503).type('text/plain').send('Database unavailable');
         return;
       }
 
-      const oid = String(req.query.oid ?? '').trim();
-      const sid = String(req.query.sid ?? '').trim();
-      if (!oid || !sid) {
-        res.status(400).send('Missing oid or sid');
+      const safeCallbackParams = sanitizeUnityS2SQueryForLog(queryObj);
+
+      // 1. Attempt atomic Migration 035 RPC first (handles locking, validation, crediting, & audit atomically)
+      const rpcRes = await supabaseAdmin.rpc('redeem_unity_s2s_reward', {
+        p_sid: rawSid,
+        p_oid: rawOid,
+        p_expected_user_id: expectedUserId || null,
+        p_expected_game_id: UNITY_ANDROID_GAME_ID,
+        p_expected_placement_id: UNITY_REWARDED_PLACEMENT_ID,
+        p_callback_params: safeCallbackParams,
+      });
+
+      if (!rpcRes.error && rpcRes.data) {
+        const result = rpcRes.data as {
+          coins?: number;
+          awarded?: number;
+          transactionId?: string;
+          taskId?: string;
+          userId?: string;
+        };
+        logUnityS2S('info', 'callback_reward_credited', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          userId: result.userId ?? null,
+          taskId: result.taskId ?? null,
+          awarded: result.awarded ?? DAILY_TASK_REWARD_COINS,
+          balanceAfter: result.coins ?? null,
+          transactionId: result.transactionId ?? null,
+          via: 'rpc',
+        });
+        res.status(200).type('text/plain').send('1');
         return;
       }
 
-      // Check oid idempotency
-      const existingOid = await supabaseAdmin
+      if (rpcRes.error && !isMissingCoinsSchemaError(rpcRes.error)) {
+        const errCode = (rpcRes.error as { code?: string }).code || '';
+        const errMsg = rpcRes.error.message || 'Reward processing failed';
+        if (errMsg.includes('DUPLICATE_OID') || errCode === '23505') {
+          logUnityS2S('warn', 'callback_rejected_duplicate_oid', {
+            oid: rawOid,
+            sidPrefix: maskIdForLog(rawSid),
+          });
+          res.status(409).type('text/plain').send('Duplicate oid');
+          return;
+        }
+        if (errMsg.includes('REWARD_ALREADY_CREDITED')) {
+          logUnityS2S('warn', 'callback_rejected_already_credited', {
+            oid: rawOid,
+            sidPrefix: maskIdForLog(rawSid),
+          });
+          res.status(409).type('text/plain').send('Reward already credited');
+          return;
+        }
+        if (errMsg.includes('USER_MISMATCH')) {
+          logUnityS2S('warn', 'callback_rejected_user_mismatch', {
+            oid: rawOid,
+            sidPrefix: maskIdForLog(rawSid),
+          });
+          res.status(403).type('text/plain').send('User mismatch');
+          return;
+        }
+        if (
+          errMsg.includes('AD_SESSION_NOT_FOUND') ||
+          errMsg.includes('TASK_NOT_FOUND') ||
+          errMsg.includes('PROFILE_NOT_FOUND')
+        ) {
+          logUnityS2S('warn', 'callback_rejected_not_found', {
+            oid: rawOid,
+            sidPrefix: maskIdForLog(rawSid),
+            reason: errMsg,
+          });
+          res.status(404).type('text/plain').send('Session or task not found');
+          return;
+        }
+        if (errMsg.includes('SESSION_EXPIRED') || errMsg.includes('TASK_EXPIRED')) {
+          logUnityS2S('warn', 'callback_rejected_expired', {
+            oid: rawOid,
+            sidPrefix: maskIdForLog(rawSid),
+            reason: errMsg,
+          });
+          res.status(410).type('text/plain').send('Session expired');
+          return;
+        }
+        if (
+          errMsg.includes('SESSION_INVALID_STATE') ||
+          errMsg.includes('SESSION_PROVIDER_MISMATCH') ||
+          errMsg.includes('SESSION_GAME_MISMATCH') ||
+          errMsg.includes('SESSION_PLACEMENT_MISMATCH')
+        ) {
+          logUnityS2S('warn', 'callback_rejected_invalid_session', {
+            oid: rawOid,
+            sidPrefix: maskIdForLog(rawSid),
+            reason: errMsg,
+          });
+          res.status(409).type('text/plain').send('Invalid ad session state');
+          return;
+        }
+
+        logUnityS2S('error', 'callback_failed_rpc_error', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          code: errCode || 'RPC_ERROR',
+          reason: errMsg,
+        });
+        res.status(500).type('text/plain').send('Reward processing failed');
+        return;
+      }
+
+      // 2. Fallback CAS path (when Migration 035 RPC is not deployed or using unit-test mocks)
+      const existingOidSessionRes = await supabaseAdmin
         .from('rewarded_ad_sessions')
         .select('id, status')
-        .eq('s2s_oid', oid)
+        .eq('s2s_oid', rawOid)
         .maybeSingle();
 
-      if (existingOid.data) {
-        res.status(200).send('1');
+      if (existingOidSessionRes.error) {
+        logUnityS2S('error', 'callback_failed_oid_lookup', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          reason: existingOidSessionRes.error.message,
+        });
+        res.status(500).type('text/plain').send('Reward lookup failed');
         return;
       }
 
-      const nowIso = new Date().toISOString();
-      const sessionRes = await supabaseAdmin
-        .from('rewarded_ad_sessions')
-        .select('id, task_id, user_id, status')
-        .eq('id', sid)
+      if (existingOidSessionRes.data) {
+        logUnityS2S('warn', 'callback_rejected_duplicate_oid', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+        });
+        res.status(409).type('text/plain').send('Duplicate oid');
+        return;
+      }
+
+      const existingOidLedgerRes = await supabaseAdmin
+        .from('unity_s2s_callbacks')
+        .select('id')
+        .eq('oid', rawOid)
         .maybeSingle();
 
+      if (existingOidLedgerRes.error && !isMissingCoinsSchemaError(existingOidLedgerRes.error)) {
+        logUnityS2S('error', 'callback_failed_ledger_lookup', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          reason: existingOidLedgerRes.error.message,
+        });
+        res.status(500).type('text/plain').send('Reward lookup failed');
+        return;
+      }
+
+      if (existingOidLedgerRes.data) {
+        logUnityS2S('warn', 'callback_rejected_duplicate_oid', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+        });
+        res.status(409).type('text/plain').send('Duplicate oid');
+        return;
+      }
+
+      const sessionRes = await supabaseAdmin
+        .from('rewarded_ad_sessions')
+        .select('id, task_id, user_id, provider, game_id, placement_id, status, s2s_verified, s2s_oid, expires_at')
+        .eq('id', rawSid)
+        .maybeSingle();
+
+      if (sessionRes.error) {
+        logUnityS2S('error', 'callback_failed_session_lookup', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          reason: sessionRes.error.message,
+        });
+        res.status(500).type('text/plain').send('Session lookup failed');
+        return;
+      }
+
       if (!sessionRes.data) {
-        res.status(404).send('Session not found');
+        logUnityS2S('warn', 'callback_rejected_session_not_found', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+        });
+        res.status(404).type('text/plain').send('Session not found');
         return;
       }
 
@@ -499,36 +810,421 @@ export function createCoinsRouter(deps: {
         id: string;
         task_id: string;
         user_id: string;
+        provider?: string;
+        game_id?: string;
+        placement_id?: string;
         status: string;
+        s2s_verified?: boolean;
+        s2s_oid?: string | null;
+        expires_at?: string;
       };
 
-      await supabaseAdmin
-        .from('rewarded_ad_sessions')
-        .update({
-          s2s_verified: true,
-          s2s_oid: oid,
-          status: sessionRow.status === 'claimed' ? 'claimed' : 'completed',
-          completion_state: 'COMPLETED',
-          completed_at: nowIso,
-          provider_payload: req.query,
-        })
-        .eq('id', sessionRow.id);
+      if (sessionRow.provider && sessionRow.provider !== 'unity_ads') {
+        res.status(400).type('text/plain').send('Invalid ad provider');
+        return;
+      }
+      if (sessionRow.game_id && sessionRow.game_id !== UNITY_ANDROID_GAME_ID) {
+        res.status(400).type('text/plain').send('Game ID mismatch');
+        return;
+      }
+      if (sessionRow.placement_id && sessionRow.placement_id !== UNITY_REWARDED_PLACEMENT_ID) {
+        res.status(400).type('text/plain').send('Placement ID mismatch');
+        return;
+      }
+      if (sessionRow.s2s_verified || sessionRow.s2s_oid || sessionRow.status === 'claimed') {
+        logUnityS2S('warn', 'callback_rejected_already_credited', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          userId: sessionRow.user_id,
+        });
+        res.status(409).type('text/plain').send('Reward already credited');
+        return;
+      }
+      if (
+        sessionRow.status === 'skipped' ||
+        sessionRow.status === 'failed' ||
+        sessionRow.status === 'expired'
+      ) {
+        logUnityS2S('warn', 'callback_rejected_invalid_session_state', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          status: sessionRow.status,
+        });
+        res.status(409).type('text/plain').send('Session is not eligible');
+        return;
+      }
+      if (sessionRow.expires_at && Date.parse(sessionRow.expires_at) <= Date.now()) {
+        logUnityS2S('warn', 'callback_rejected_session_expired', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+        });
+        res.status(410).type('text/plain').send('Ad session expired');
+        return;
+      }
 
-      await supabaseAdmin
+      const profileRes = await supabaseAdmin
+        .from('profiles')
+        .select('id, firebase_uid, coins')
+        .eq('id', sessionRow.user_id)
+        .maybeSingle();
+
+      if (profileRes.error) {
+        logUnityS2S('error', 'callback_failed_profile_lookup', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          reason: profileRes.error.message,
+        });
+        res.status(500).type('text/plain').send('Profile lookup failed');
+        return;
+      }
+
+      const profile = profileRes.data as {
+        id: string;
+        firebase_uid?: string | null;
+        coins: number | null;
+      } | null;
+
+      if (!profile) {
+        logUnityS2S('warn', 'callback_rejected_profile_not_found', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+        });
+        res.status(404).type('text/plain').send('User profile not found');
+        return;
+      }
+
+      if (
+        expectedUserId &&
+        expectedUserId !== profile.id &&
+        expectedUserId !== (profile.firebase_uid ?? '')
+      ) {
+        logUnityS2S('warn', 'callback_rejected_user_mismatch', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          expectedUserId: maskIdForLog(expectedUserId),
+          sessionUserId: maskIdForLog(profile.id),
+        });
+        res.status(403).type('text/plain').send('User mismatch');
+        return;
+      }
+
+      const taskRes = await supabaseAdmin
+        .from('daily_tasks')
+        .select('*')
+        .eq('id', sessionRow.task_id)
+        .eq('user_id', profile.id)
+        .maybeSingle();
+
+      if (taskRes.error) {
+        logUnityS2S('error', 'callback_failed_task_lookup', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          reason: taskRes.error.message,
+        });
+        res.status(500).type('text/plain').send('Task lookup failed');
+        return;
+      }
+
+      const task = taskRes.data as DailyTaskRecord | null;
+      if (!task) {
+        logUnityS2S('warn', 'callback_rejected_task_not_found', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+        });
+        res.status(404).type('text/plain').send('Task not found');
+        return;
+      }
+
+      if (task.status === 'claimed') {
+        logUnityS2S('warn', 'callback_rejected_task_already_claimed', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          taskId: task.id,
+        });
+        res.status(409).type('text/plain').send('Reward already credited');
+        return;
+      }
+
+      const todayKarachi = getKarachiDateString();
+      if (
+        task.status === 'expired' ||
+        task.task_date < todayKarachi ||
+        (task.expires_at && Date.parse(task.expires_at) <= Date.now())
+      ) {
+        logUnityS2S('warn', 'callback_rejected_task_expired', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          taskId: task.id,
+        });
+        res.status(410).type('text/plain').send('Task expired');
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const rewardCoins = Math.min(
+        DAILY_TASK_REWARD_COINS,
+        Math.max(1, Number(task.reward_coins || DAILY_TASK_REWARD_COINS))
+      );
+      const prevCoins =
+        typeof profile.coins === 'number' && Number.isFinite(profile.coins)
+          ? Math.max(0, Math.floor(profile.coins))
+          : INITIAL_STARTER_COINS;
+      const nextCoins = prevCoins + rewardCoins;
+      const prevTaskStatus = task.status;
+      const prevSessionStatus = sessionRow.status;
+
+      // Step A: Claim daily task atomically
+      const taskClaimUpd = await supabaseAdmin
         .from('daily_tasks')
         .update({
-          status: 'completed',
-          completed_at: nowIso,
+          status: 'claimed',
           ad_session_id: sessionRow.id,
+          completed_at: task.completed_at || nowIso,
+          claimed_at: nowIso,
           updated_at: nowIso,
         })
-        .eq('id', sessionRow.task_id)
-        .eq('status', 'pending');
+        .eq('id', task.id)
+        .eq('user_id', profile.id)
+        .in('status', ['pending', 'completed'])
+        .select('id')
+        .maybeSingle();
 
-      res.status(200).send('1');
+      if (taskClaimUpd.error) {
+        logUnityS2S('error', 'callback_failed_task_update', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          reason: taskClaimUpd.error.message,
+        });
+        res.status(500).type('text/plain').send('Reward processing failed');
+        return;
+      }
+
+      if (!taskClaimUpd.data) {
+        res.status(409).type('text/plain').send('Reward already credited');
+        return;
+      }
+
+      const txId = crypto.randomUUID();
+      try {
+        // Step B: Mark rewarded_ad_sessions verified & claimed atomically
+        const sessUpd = await supabaseAdmin
+          .from('rewarded_ad_sessions')
+          .update({
+            s2s_verified: true,
+            s2s_oid: rawOid,
+            status: 'claimed',
+            completion_state: 'COMPLETED',
+            completed_at: nowIso,
+            claimed_at: nowIso,
+            provider_payload: safeCallbackParams,
+          })
+          .eq('id', sessionRow.id)
+          .eq('s2s_verified', false)
+          .in('status', ['started', 'completed'])
+          .select('id')
+          .maybeSingle();
+
+        if (sessUpd.error || !sessUpd.data) {
+          await supabaseAdmin
+            .from('daily_tasks')
+            .update({ status: prevTaskStatus, claimed_at: null, updated_at: nowIso })
+            .eq('id', task.id);
+          const isConflict = !sessUpd.error && !sessUpd.data;
+          logUnityS2S(isConflict ? 'warn' : 'error', 'callback_failed_session_update', {
+            oid: rawOid,
+            sidPrefix: maskIdForLog(rawSid),
+            reason: sessUpd.error?.message || 'concurrent_session_conflict',
+          });
+          res
+            .status(isConflict ? 409 : 500)
+            .type('text/plain')
+            .send(isConflict ? 'Reward already credited' : 'Reward processing failed');
+          return;
+        }
+
+        // Step C: Credit user coin balance with CAS check
+        const profUpd = await supabaseAdmin
+          .from('profiles')
+          .update({ coins: nextCoins, updated_at: nowIso })
+          .eq('id', profile.id)
+          .eq('coins', prevCoins)
+          .select('coins')
+          .maybeSingle();
+
+        if (profUpd.error || !profUpd.data) {
+          await Promise.all([
+            supabaseAdmin
+              .from('daily_tasks')
+              .update({ status: prevTaskStatus, claimed_at: null, updated_at: nowIso })
+              .eq('id', task.id),
+            supabaseAdmin
+              .from('rewarded_ad_sessions')
+              .update({
+                s2s_verified: false,
+                s2s_oid: null,
+                status: prevSessionStatus,
+                claimed_at: null,
+              })
+              .eq('id', sessionRow.id),
+          ]);
+          const isConflict = !profUpd.error && !profUpd.data;
+          logUnityS2S(isConflict ? 'warn' : 'error', 'callback_failed_balance_credit', {
+            oid: rawOid,
+            sidPrefix: maskIdForLog(rawSid),
+            reason: profUpd.error?.message || 'balance_cas_conflict',
+          });
+          res
+            .status(isConflict ? 409 : 500)
+            .type('text/plain')
+            .send(isConflict ? 'Balance conflict' : 'Reward processing failed');
+          return;
+        }
+
+        // Step D: Record immutable coin transaction ledger entry
+        const txInsertRes = await supabaseAdmin
+          .from('coin_transactions')
+          .insert({
+            id: txId,
+            user_id: profile.id,
+            amount: rewardCoins,
+            balance_before: prevCoins,
+            balance_after: nextCoins,
+            tx_type: 'rewarded_ad',
+            source_type: 'daily_task',
+            source_id: task.id,
+            idempotency_key: `unity_s2s:${rawOid}`,
+            metadata: {
+              task_date: task.task_date,
+              task_index: task.task_index,
+              ad_session_id: sessionRow.id,
+              s2s_oid: rawOid,
+              provider: 'unity_ads',
+              placement_id: sessionRow.placement_id || UNITY_REWARDED_PLACEMENT_ID,
+              verified_via: 'unity_s2s',
+            },
+            created_at: nowIso,
+          })
+          .select('id')
+          .single();
+
+        if (txInsertRes && typeof txInsertRes === 'object' && 'error' in txInsertRes && txInsertRes.error) {
+          await Promise.all([
+            supabaseAdmin
+              .from('profiles')
+              .update({ coins: prevCoins, updated_at: nowIso })
+              .eq('id', profile.id),
+            supabaseAdmin
+              .from('daily_tasks')
+              .update({ status: prevTaskStatus, claimed_at: null, updated_at: nowIso })
+              .eq('id', task.id),
+            supabaseAdmin
+              .from('rewarded_ad_sessions')
+              .update({
+                s2s_verified: false,
+                s2s_oid: null,
+                status: prevSessionStatus,
+                claimed_at: null,
+              })
+              .eq('id', sessionRow.id),
+          ]);
+          logUnityS2S('error', 'callback_failed_tx_insert', {
+            oid: rawOid,
+            sidPrefix: maskIdForLog(rawSid),
+            reason: txInsertRes.error.message,
+          });
+          res.status(500).type('text/plain').send('Reward ledger failed');
+          return;
+        }
+
+        // Step E: Record completion & optional unity_s2s_callbacks audit row
+        await supabaseAdmin
+          .from('daily_task_completions')
+          .insert({
+            task_id: task.id,
+            user_id: profile.id,
+            task_date: task.task_date,
+            reward_coins: rewardCoins,
+            ad_session_id: sessionRow.id,
+            transaction_id: txId,
+            idempotency_key: `unity_s2s:${rawOid}`,
+            completed_at: task.completed_at || nowIso,
+            claimed_at: nowIso,
+          })
+          .select('id')
+          .single();
+      } catch (rewardErr) {
+        await Promise.all([
+          supabaseAdmin
+            .from('profiles')
+            .update({ coins: prevCoins, updated_at: nowIso })
+            .eq('id', profile.id),
+          supabaseAdmin
+            .from('daily_tasks')
+            .update({ status: prevTaskStatus, claimed_at: null, updated_at: nowIso })
+            .eq('id', task.id),
+          supabaseAdmin
+            .from('rewarded_ad_sessions')
+            .update({
+              s2s_verified: false,
+              s2s_oid: null,
+              status: prevSessionStatus,
+              claimed_at: null,
+            })
+            .eq('id', sessionRow.id),
+        ]).catch(() => undefined);
+        throw rewardErr;
+      }
+
+      const cbAuditRes = await supabaseAdmin
+        .from('unity_s2s_callbacks')
+        .insert({
+          oid: rawOid,
+          session_id: sessionRow.id,
+          user_id: profile.id,
+          task_id: task.id,
+          game_id: sessionRow.game_id || UNITY_ANDROID_GAME_ID,
+          placement_id: sessionRow.placement_id || UNITY_REWARDED_PLACEMENT_ID,
+          reward_coins: rewardCoins,
+          transaction_id: txId,
+          callback_params: safeCallbackParams,
+          processed_at: nowIso,
+        })
+        .select('id')
+        .single();
+
+      if (
+        cbAuditRes &&
+        typeof cbAuditRes === 'object' &&
+        'error' in cbAuditRes &&
+        cbAuditRes.error &&
+        !isMissingCoinsSchemaError(cbAuditRes.error)
+      ) {
+        logUnityS2S('warn', 'callback_audit_insert_warning', {
+          oid: rawOid,
+          sidPrefix: maskIdForLog(rawSid),
+          reason: cbAuditRes.error.message,
+        });
+      }
+
+      logUnityS2S('info', 'callback_reward_credited', {
+        oid: rawOid,
+        sidPrefix: maskIdForLog(rawSid),
+        userId: profile.id,
+        taskId: task.id,
+        awarded: rewardCoins,
+        balanceAfter: nextCoins,
+        transactionId: txId,
+        via: 'cas',
+      });
+
+      res.status(200).type('text/plain').send('1');
     } catch (err) {
-      console.error('[Coins] Unity S2S callback failed:', err);
-      res.status(500).send('Callback error');
+      logUnityS2S('error', 'callback_unhandled_error', {
+        oid: rawOid || 'missing',
+        sidPrefix: maskIdForLog(rawSid),
+        reason: err instanceof Error ? err.message : 'unexpected_error',
+      });
+      res.status(500).type('text/plain').send('Callback error');
     }
   });
 
@@ -781,6 +1477,8 @@ export function createCoinsRouter(deps: {
           test_mode: testMode,
           nonce,
           status: 'started',
+          s2s_verified: false,
+          s2s_oid: null,
           expires_at: expiresAt,
           created_at: now.toISOString(),
         })
@@ -927,12 +1625,27 @@ export function createCoinsRouter(deps: {
         return;
       }
 
-      if (isUnityS2SRequired() && !session.s2s_verified) {
-        res.status(202).json({
-          ok: false,
-          rewardEligible: false,
-          awaitingS2SVerification: true,
-          message: 'Awaiting Unity Server-to-Server (S2S) completion confirmation.',
+      if (session.status === 'claimed' && session.s2s_verified) {
+        const taskRes = await supabaseAdmin
+          .from('daily_tasks')
+          .select('*')
+          .eq('id', session.task_id)
+          .eq('user_id', me.id)
+          .maybeSingle();
+        const latestBalance =
+          typeof me.coins === 'number' && Number.isFinite(me.coins)
+            ? Math.max(0, Math.floor(me.coins))
+            : INITIAL_STARTER_COINS;
+        res.json({
+          ok: true,
+          rewardEligible: true,
+          alreadyCreditedByS2S: true,
+          status: 'claimed',
+          completionState: 'COMPLETED',
+          sessionId: session.id,
+          task: taskRes.data ?? null,
+          rewardCoins: DAILY_TASK_REWARD_COINS,
+          coins: latestBalance,
         });
         return;
       }
@@ -942,6 +1655,16 @@ export function createCoinsRouter(deps: {
           error: 'This ad session reward has already been claimed.',
           code: 'ALREADY_CLAIMED',
           rewardEligible: false,
+        });
+        return;
+      }
+
+      if (isUnityS2SRequired() && !session.s2s_verified) {
+        res.status(202).json({
+          ok: false,
+          rewardEligible: false,
+          awaitingS2SVerification: true,
+          message: 'Awaiting Unity Server-to-Server (S2S) completion confirmation.',
         });
         return;
       }
@@ -1139,9 +1862,20 @@ export function createCoinsRouter(deps: {
         .eq('task_id', task.id)
         .maybeSingle();
 
-      const sess = sessRes.data as { status: string; completion_state: string | null } | null;
+      const sess = sessRes.data as {
+        status: string;
+        completion_state: string | null;
+        s2s_verified?: boolean;
+      } | null;
       if (!sess || sess.status !== 'completed' || sess.completion_state !== 'COMPLETED') {
         res.status(400).json({ error: 'Advertisement completion could not be verified.', code: 'AD_NOT_COMPLETED' });
+        return;
+      }
+      if (isUnityS2SRequired() && !sess.s2s_verified) {
+        res.status(403).json({
+          error: 'Unity Server-to-Server (S2S) verification is required before claiming.',
+          code: 'S2S_VERIFICATION_REQUIRED',
+        });
         return;
       }
 

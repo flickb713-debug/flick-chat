@@ -25,6 +25,7 @@ import { ChannelPermissionsModal } from './components/ChannelPermissionsModal';
 import { CoinCenterView } from './components/CoinCenterView';
 import { CommunityEventsModal } from './components/CommunityEventsModal';
 import { CommunityOverviewModal } from './components/CommunityOverviewModal';
+import { GiftReceivePopup } from './components/GiftReceivePopup';
 import type { GroupSettingsSectionId } from './components/GroupSettingsModal';
 import { ShardsView } from './components/ShardsView';
 import { ShopView, type ShopSubView } from './components/ShopView';
@@ -67,6 +68,7 @@ import type {
   MotionPreferences,
   Profile,
   ProfileEffect,
+  ShopGiftRecord,
   TeamRecruitment,
   UserDecoration,
   UserProfileEffect,
@@ -210,6 +212,9 @@ export default function App() {
   const [ownedProfileEffectIds, setOwnedProfileEffectIds] = useState<string[]>([]);
   const [ownedProfileEffectRecords, setOwnedProfileEffectRecords] = useState<UserProfileEffect[]>([]);
   const [lastCoinClaimAt, setLastCoinClaimAt] = useState<string | null>(null);
+  const [shopGifts, setShopGifts] = useState<ShopGiftRecord[]>([]);
+  const [dismissedGiftIds, setDismissedGiftIds] = useState<string[]>([]);
+  const [manualOpenGift, setManualOpenGift] = useState<ShopGiftRecord | null>(null);
 
   const [requestedSettingsSection, setRequestedSettingsSection] = useState<{
     section: SettingsSectionId;
@@ -422,8 +427,16 @@ export default function App() {
     if (next) setShardsState(next);
   }, []);
 
+  const refreshShopGifts = useCallback(async () => {
+    if (!firebaseAuth?.currentUser) return;
+    const res = await api.fetchShopGiftsHistory().catch(() => null);
+    if (res && Array.isArray(res.gifts)) {
+      setShopGifts(dedupeById(res.gifts));
+    }
+  }, []);
+
   const loadWorkspaceData = useCallback(async (uid: string) => {
-    const [myProf, friends, convRes, notifs, discover, discoverGroups, shopRes, shardsRes, streaksRes] =
+    const [myProf, friends, convRes, notifs, discover, discoverGroups, shopRes, shardsRes, streaksRes, giftsRes] =
       await Promise.all([
         api.fetchMyProfile(uid),
         api.fetchFriendships(uid),
@@ -442,7 +455,13 @@ export default function App() {
         firebaseAuth?.currentUser
           ? api.fetchAllChatStreaks().catch(() => null)
           : Promise.resolve(null),
+        firebaseAuth?.currentUser
+          ? api.fetchShopGiftsHistory().catch(() => null)
+          : Promise.resolve(null),
       ]);
+    if (giftsRes && Array.isArray(giftsRes.gifts)) {
+      setShopGifts(dedupeById(giftsRes.gifts));
+    }
     if (streaksRes && Array.isArray(streaksRes.streaks)) {
       setStreaksByConv((prev) => {
         const next = { ...prev };
@@ -919,8 +938,43 @@ export default function App() {
           table: 'notifications',
           filter: `user_id=eq.${sessionUserId}`,
         },
-        () => {
+        (payload) => {
           void api.fetchNotifications(sessionUserId).then((list) => setNotifications(dedupeById(list)));
+          const row = payload.new as { type?: string; title?: string } | null;
+          if (
+            row?.type === 'gift_received' ||
+            (typeof row?.title === 'string' && row.title.toLowerCase().includes('gift'))
+          ) {
+            void refreshShopGifts();
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'shop_gifts',
+          filter: `recipient_id=eq.${sessionUserId}`,
+        },
+        (payload) => {
+          const inserted = payload.new as { id?: string } | null;
+          if (payload.eventType === 'INSERT' && inserted?.id) {
+            setDismissedGiftIds((prev) => prev.filter((id) => id !== inserted.id));
+          }
+          void refreshShopGifts();
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'shop_gifts',
+          filter: `sender_id=eq.${sessionUserId}`,
+        },
+        () => {
+          void refreshShopGifts();
         }
       )
       .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, () => {
@@ -977,7 +1031,7 @@ export default function App() {
     return () => {
       void globalChannel.unsubscribe();
     };
-  }, [sessionUserId]);
+  }, [sessionUserId, refreshShopGifts]);
 
   // Global 1:1 Voice & Video Call session + incoming call inbox listener
   useEffect(() => {
@@ -1015,6 +1069,8 @@ export default function App() {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         syncPresence('online');
+        void refreshShopGifts();
+        void api.fetchNotifications(sessionUserId).then((list) => setNotifications(dedupeById(list)));
       } else {
         syncPresence('away');
       }
@@ -1038,7 +1094,7 @@ export default function App() {
       window.removeEventListener('pagehide', handlePageHide);
       window.clearInterval(heartbeat);
     };
-  }, [sessionUserId]);
+  }, [sessionUserId, refreshShopGifts]);
 
   useEffect(() => {
     if (!supabase || !sessionUserId || !activeConversationId) return;
@@ -1689,6 +1745,57 @@ export default function App() {
         profile.email?.toLowerCase() === 'flickblaze7@gmail.com')
   );
 
+  const pendingReceivedGifts = useMemo(() => {
+    if (!profile) return [];
+    return shopGifts.filter(
+      (g) => g.recipient_id === profile.id && g.status === 'pending'
+    );
+  }, [shopGifts, profile]);
+
+  const activePopupGift = useMemo(() => {
+    if (!profile) return null;
+    if (manualOpenGift) {
+      const latest = shopGifts.find((g) => g.id === manualOpenGift.id) ?? manualOpenGift;
+      if (latest.recipient_id === profile.id && latest.status === 'pending') {
+        return latest;
+      }
+    }
+    return (
+      pendingReceivedGifts.find((g) => !dismissedGiftIds.includes(g.id)) ?? null
+    );
+  }, [profile, manualOpenGift, shopGifts, pendingReceivedGifts, dismissedGiftIds]);
+
+  const handleReceiveGift = useCallback(async (giftId: string) => {
+    const res = await api.receiveShopGift(giftId);
+    setOwnedDecorationIds(Array.isArray(res.ownedDecorationIds) ? res.ownedDecorationIds : []);
+    setOwnedDecorationRecords(Array.isArray(res.ownedRecords) ? res.ownedRecords : []);
+    setOwnedProfileEffectIds(
+      Array.isArray(res.ownedProfileEffectIds) ? res.ownedProfileEffectIds : []
+    );
+    setOwnedProfileEffectRecords(
+      Array.isArray(res.ownedProfileEffectRecords) ? res.ownedProfileEffectRecords : []
+    );
+    setShopGifts((prev) =>
+      dedupeById(
+        prev.map((g) =>
+          g.id === giftId
+            ? {
+                ...g,
+                ...res.gift,
+                status: 'received',
+                received_at: res.gift?.received_at ?? new Date().toISOString(),
+              }
+            : g
+        )
+      )
+    );
+    setNotifications((prev) =>
+      prev.map((n) => (n.entity_id === giftId ? { ...n, is_read: true } : n))
+    );
+    setManualOpenGift((prev) => (prev?.id === giftId ? null : prev));
+    void refreshShardsState();
+  }, [refreshShardsState]);
+
   // Show cinematic 2-second splash until both splash timer and initial auth check settle
   if (!splashDone || !authReady) {
     return <LoadingSplash reducedMotion={motionPrefs.reducedMotion} />;
@@ -2171,6 +2278,25 @@ export default function App() {
                     await api.clearAllNotifications(profile.id);
                   }}
                   onOpenEntity={(notif) => {
+                    if (
+                      notif.type === 'gift_received' ||
+                      (notif.type === 'system' && notif.title.toLowerCase().includes('gift'))
+                    ) {
+                      const matched =
+                        (notif.entity_id
+                          ? shopGifts.find((g) => g.id === notif.entity_id)
+                          : undefined) ??
+                        pendingReceivedGifts[0] ??
+                        null;
+                      if (matched && matched.status === 'pending') {
+                        setDismissedGiftIds((prev) => prev.filter((id) => id !== matched.id));
+                        setManualOpenGift(matched);
+                      } else {
+                        setShopOpen(false);
+                        navigateToTab('profile');
+                      }
+                      return;
+                    }
                     if (notif.type === 'friend_accepted' && notif.actor_id) {
                       void (async () => {
                         try {
@@ -2293,18 +2419,31 @@ export default function App() {
                           : prev
                       );
                     }}
-                    onGiftDecoration={async ({ decorationId, recipientUserId, message }) => {
+                    onGiftDecoration={async ({
+                      decorationId,
+                      recipientUserId,
+                      message,
+                      idempotencyKey,
+                    }) => {
                       const res = await api.giftShopItem({
                         itemType: 'decoration',
                         itemId: decorationId,
                         recipientUserId,
                         message,
+                        idempotencyKey,
                       });
                       setProfile((prev) => (prev ? { ...prev, coins: res.coins } : prev));
+                      setShopGifts((prev) => dedupeById([res.gift, ...prev]));
                       setGlobalNotice(
                         `Gift sent to ${res.gift.recipient?.display_name || 'your friend'}!`
                       );
                       void refreshShardsState();
+                    }}
+                    gifts={shopGifts}
+                    onReceiveGift={handleReceiveGift}
+                    onOpenGiftPopup={(giftItem) => {
+                      setDismissedGiftIds((prev) => prev.filter((id) => id !== giftItem.id));
+                      setManualOpenGift(giftItem);
                     }}
                     onClaimCoins={async () => {
                       const res = await api.claimDailyCoins();
@@ -2344,6 +2483,12 @@ export default function App() {
                     ownedProfileEffectRecords={ownedProfileEffectRecords}
                     equippedProfileEffectId={profile.equipped_profile_effect_id ?? null}
                     shardsState={shardsState}
+                    gifts={shopGifts}
+                    onReceiveGift={handleReceiveGift}
+                    onOpenGiftPopup={(giftItem) => {
+                      setDismissedGiftIds((prev) => prev.filter((id) => id !== giftItem.id));
+                      setManualOpenGift(giftItem);
+                    }}
                     requestedSettingsSection={requestedSettingsSection}
                     requestedSubView={requestedProfileSubView}
                     developerMode={developerMode}
@@ -2412,6 +2557,9 @@ export default function App() {
                       await handleLeaveVoice();
                       await api.signOutAccount();
                       setShopOpen(false);
+                      setShopGifts([]);
+                      setDismissedGiftIds([]);
+                      setManualOpenGift(null);
                       setOwnedDecorationIds([]);
                       setOwnedDecorationRecords([]);
                       setOwnedProfileEffectIds([]);
@@ -2425,6 +2573,9 @@ export default function App() {
                       await handleLeaveVoice();
                       await api.deleteMyAccount();
                       setShopOpen(false);
+                      setShopGifts([]);
+                      setDismissedGiftIds([]);
+                      setManualOpenGift(null);
                       setOwnedDecorationIds([]);
                       setOwnedDecorationRecords([]);
                       setOwnedProfileEffectIds([]);
@@ -2966,6 +3117,31 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      <GiftReceivePopup
+        gift={activePopupGift}
+        pendingCount={pendingReceivedGifts.length}
+        recipientAvatarUrl={profile.avatar_url}
+        recipientDisplayName={profile.display_name}
+        catalog={shopCatalog}
+        reducedMotion={motionPrefs.reducedMotion}
+        onReceiveGift={handleReceiveGift}
+        onClose={() => {
+          if (activePopupGift) {
+            const dismissedId = activePopupGift.id;
+            setDismissedGiftIds((prev) =>
+              prev.includes(dismissedId) ? prev : [...prev, dismissedId]
+            );
+          }
+          setManualOpenGift(null);
+        }}
+        onOpenInventory={() => {
+          setShopOpen(false);
+          setShardsOpen(false);
+          setCoinCenterOpen(false);
+          navigateToTab('profile');
+        }}
+      />
     </div>
   );
 }

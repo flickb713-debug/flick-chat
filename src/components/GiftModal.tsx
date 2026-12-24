@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
@@ -9,12 +9,15 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
+import { AnimatedAvatarDecoration } from './AnimatedAvatarDecoration';
 import { dedupeById } from '../lib/dedupe';
+import { generateCollisionResistantSuffix } from '../lib/validation';
 import { fetchGiftRecipientsPage } from '../services/flickApi';
-import type { Profile } from '../types/flick';
+import type { AvatarDecoration, Profile } from '../types/flick';
 
 export interface GiftRecipientOption {
   id: string;
@@ -30,6 +33,9 @@ interface GiftModalProps {
   mode?: 'coins' | 'subscription';
   currentUserId: string;
   itemName: string;
+  itemId?: string;
+  catalogItems?: AvatarDecoration[];
+  onSelectItem?: (item: AvatarDecoration) => void;
   priceLabel: string;
   priceCoins?: number;
   userCoins?: number;
@@ -42,6 +48,8 @@ interface GiftModalProps {
   onConfirmGift: (params: {
     recipient: GiftRecipientOption;
     message: string;
+    idempotencyKey?: string;
+    selectedItemId?: string;
   }) => Promise<void>;
 }
 
@@ -52,6 +60,9 @@ export const GiftModal: React.FC<GiftModalProps> = ({
   mode = 'coins',
   currentUserId,
   itemName,
+  itemId,
+  catalogItems,
+  onSelectItem,
   priceLabel,
   priceCoins,
   userCoins,
@@ -72,11 +83,31 @@ export const GiftModal: React.FC<GiftModalProps> = ({
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedRecipientId, setSelectedRecipientId] = useState<string | null>(null);
+  const [activeItemId, setActiveItemId] = useState<string | undefined>(itemId);
   const [giftMessage, setGiftMessage] = useState('');
   const [confirmStep, setConfirmStep] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const idempotencyKeyRef = useRef<string>('');
+  const submitLockRef = useRef(false);
+
+  useEffect(() => {
+    setActiveItemId(itemId);
+  }, [itemId]);
+
+  const activeCatalogItem = useMemo(() => {
+    if (!catalogItems || catalogItems.length === 0) return null;
+    return catalogItems.find((c) => c.id === (activeItemId ?? itemId)) ?? catalogItems[0] ?? null;
+  }, [catalogItems, activeItemId, itemId]);
+
+  const resolvedItemName = activeCatalogItem?.name ?? itemName;
+  const resolvedItemId = activeCatalogItem?.id ?? activeItemId ?? itemId;
+  const resolvedPriceCoins = activeCatalogItem?.price_coins ?? priceCoins;
+  const resolvedPriceLabel =
+    activeCatalogItem && mode === 'coins'
+      ? `${activeCatalogItem.price_coins} Coins`
+      : priceLabel;
 
   const loadRecipients = useCallback(
     async (query: string, offset = 0, append = false) => {
@@ -122,10 +153,21 @@ export const GiftModal: React.FC<GiftModalProps> = ({
       setSendError(null);
       setLoadError(null);
       setHasMore(false);
+      idempotencyKeyRef.current = '';
+      submitLockRef.current = false;
       return;
     }
 
-    if (initialRecipients && initialRecipients.length > 0 && !searchQuery.trim() && reloadNonce === 0) {
+    if (!idempotencyKeyRef.current) {
+      idempotencyKeyRef.current = `gift_${Date.now()}_${generateCollisionResistantSuffix()}`;
+    }
+
+    if (
+      initialRecipients &&
+      initialRecipients.length > 0 &&
+      !searchQuery.trim() &&
+      reloadNonce === 0
+    ) {
       setRecipients(dedupeById(initialRecipients.filter((u) => u.id !== currentUserId)));
     }
 
@@ -150,11 +192,24 @@ export const GiftModal: React.FC<GiftModalProps> = ({
   const isSubscription = mode === 'subscription';
   const insufficientCoins =
     !isSubscription &&
-    typeof priceCoins === 'number' &&
+    typeof resolvedPriceCoins === 'number' &&
     typeof userCoins === 'number' &&
     userCoins < 999_000_000 &&
-    userCoins < priceCoins;
+    userCoins < resolvedPriceCoins;
   const blockedUnavailablePrice = isSubscription && !priceAvailable;
+
+  const handleChooseItem = (item: AvatarDecoration) => {
+    setActiveItemId(item.id);
+    onSelectItem?.(item);
+    idempotencyKeyRef.current = `gift_${Date.now()}_${generateCollisionResistantSuffix()}`;
+    setSendError(null);
+  };
+
+  const handleSelectRecipient = (user: GiftRecipientOption) => {
+    setSelectedRecipientId(user.id);
+    idempotencyKeyRef.current = `gift_${Date.now()}_${generateCollisionResistantSuffix()}`;
+    setSendError(null);
+  };
 
   const handlePrimaryClick = async () => {
     if (!selectedRecipient || insufficientCoins || blockedUnavailablePrice) return;
@@ -163,12 +218,19 @@ export const GiftModal: React.FC<GiftModalProps> = ({
       setConfirmStep(true);
       return;
     }
+    if (submitLockRef.current || sending) return;
+    submitLockRef.current = true;
     setSending(true);
     setSendError(null);
     try {
+      if (!idempotencyKeyRef.current) {
+        idempotencyKeyRef.current = `gift_${Date.now()}_${generateCollisionResistantSuffix()}`;
+      }
       await onConfirmGift({
         recipient: selectedRecipient,
         message: giftMessage.trim(),
+        idempotencyKey: idempotencyKeyRef.current,
+        selectedItemId: resolvedItemId,
       });
       onClose();
     } catch (err) {
@@ -179,6 +241,7 @@ export const GiftModal: React.FC<GiftModalProps> = ({
           ? 'Unable to start subscription gift payment right now.'
           : 'Unable to send gift right now.'
       );
+      submitLockRef.current = false;
     } finally {
       setSending(false);
     }
@@ -194,7 +257,7 @@ export const GiftModal: React.FC<GiftModalProps> = ({
           exit={reducedMotion ? undefined : { opacity: 0 }}
           transition={{ duration: reducedMotion ? 0 : 0.16 }}
           onClick={() => !sending && onClose()}
-          className="fixed inset-0 z-[70] bg-black/85 backdrop-blur-md flex items-center justify-center p-4"
+          className="fixed inset-0 z-[75] bg-black/85 backdrop-blur-md flex items-center justify-center p-4"
         >
           <motion.div
             role="dialog"
@@ -205,21 +268,21 @@ export const GiftModal: React.FC<GiftModalProps> = ({
             exit={reducedMotion ? undefined : { opacity: 0, scale: 0.96, y: 8 }}
             transition={{ duration: reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg rounded-[26px] bg-[#0B0D12] border border-white/15 shadow-[0_32px_90px_rgba(0,0,0,0.92)] overflow-hidden flex flex-col max-h-[88vh]"
+            className="w-full max-w-lg rounded-[24px] bg-black border-[1.5px] border-white shadow-[0_32px_90px_rgba(0,0,0,0.96)] overflow-hidden flex flex-col max-h-[88vh]"
           >
-            {/* Header */}
-            <header className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3 shrink-0 bg-gradient-to-r from-[#0B0D12] via-[#101828] to-[#0B0D12]">
+            {/* Pure Black & White Header */}
+            <header className="px-5 py-4 border-b border-white/20 flex items-center justify-between gap-3 shrink-0 bg-black">
               <div className="flex items-center gap-3 min-w-0">
-                <div className="w-10 h-10 rounded-2xl bg-sky-500/15 border border-sky-400/40 flex items-center justify-center text-sky-400 shrink-0">
+                <div className="w-10 h-10 rounded-[16px] bg-[#0B0B0B] border border-white/75 flex items-center justify-center text-white shrink-0">
                   <Gift className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
                   <h2 className="font-display text-lg font-bold text-white tracking-tight truncate">
                     Gift FLICK CHAT
                   </h2>
-                  <p className="text-xs text-[#9EA6B8] truncate">
-                    {itemName}
-                    {planDuration ? ` · ${planDuration}` : ''} · {priceLabel}
+                  <p className="text-xs text-[#A1A1AA] truncate">
+                    {resolvedItemName}
+                    {planDuration ? ` · ${planDuration}` : ''} · {resolvedPriceLabel}
                   </p>
                 </div>
               </div>
@@ -228,7 +291,7 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                 disabled={sending}
                 onClick={onClose}
                 aria-label="Close gift modal"
-                className="min-h-[40px] min-w-[40px] rounded-xl bg-white/5 hover:bg-white/10 text-[#9EA6B8] hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-40"
+                className="min-h-[44px] min-w-[44px] rounded-[16px] bg-[#0B0B0B] hover:bg-[#171717] border border-white/25 text-white/80 hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-40"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -237,7 +300,8 @@ export const GiftModal: React.FC<GiftModalProps> = ({
             <div className="p-5 space-y-4 overflow-y-auto flex-1">
               {confirmStep && selectedRecipient ? (
                 <div className="space-y-4">
-                  <div className="rounded-2xl bg-[#111622] border border-sky-400/45 p-4 flex items-center gap-3.5">
+                  {/* Recipient Summary */}
+                  <div className="rounded-[18px] bg-[#0B0B0B] border border-white/70 p-4 flex items-center gap-3.5">
                     <Avatar
                       src={selectedRecipient.avatar_url ?? null}
                       name={selectedRecipient.display_name}
@@ -248,77 +312,108 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                       decorationId={selectedRecipient.equipped_decoration_id ?? undefined}
                     />
                     <div className="min-w-0 flex-1">
-                      <p className="text-xs uppercase tracking-wider font-semibold text-sky-400">
+                      <p className="text-[11px] uppercase tracking-wider font-semibold text-[#A1A1AA]">
                         Confirm Recipient
                       </p>
                       <p className="font-display text-base font-bold text-white truncate">
                         {selectedRecipient.display_name}
                       </p>
                       {selectedRecipient.username && (
-                        <p className="text-xs font-mono-tabular text-[#9EA6B8] truncate">
+                        <p className="text-xs font-mono-tabular text-white/85 truncate">
                           @{selectedRecipient.username}
                         </p>
                       )}
                     </div>
                   </div>
 
-                  <div className="rounded-2xl bg-[#111318] border border-white/10 p-4 space-y-2.5 text-xs text-[#C7CDD9]">
+                  {/* Gift Item Preview + Cost Summary */}
+                  <div className="rounded-[18px] bg-[#0B0B0B] border border-white/25 p-4 space-y-3 text-xs text-[#D4D4D8]">
+                    {resolvedItemId && !isSubscription && (
+                      <div className="flex items-center gap-3 pb-3 border-b border-white/15">
+                        <div className="w-16 h-16 rounded-[16px] bg-black border border-white/25 flex items-center justify-center shrink-0">
+                          <AnimatedAvatarDecoration
+                            avatarUrl={selectedRecipient.avatar_url ?? null}
+                            decorationId={resolvedItemId}
+                            name={selectedRecipient.display_name}
+                            size={38}
+                            fitWithinPx={58}
+                            animated={!reducedMotion}
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[11px] uppercase tracking-wider text-[#A1A1AA]">
+                            Selected Gift Item
+                          </p>
+                          <p className="font-display text-sm font-bold text-white truncate">
+                            {resolvedItemName}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-between gap-3">
-                      <span className="text-[#8E96A8]">
+                      <span className="text-[#A1A1AA]">
                         {isSubscription ? 'Shards Plan' : 'Shop Item'}
                       </span>
-                      <span className="font-semibold text-white">{itemName}</span>
+                      <span className="font-semibold text-white">{resolvedItemName}</span>
                     </div>
+
                     {isSubscription && planDuration && (
                       <div className="flex items-center justify-between gap-3">
-                        <span className="text-[#8E96A8]">Duration</span>
+                        <span className="text-[#A1A1AA]">Duration</span>
                         <span className="font-semibold text-white">{planDuration}</span>
                       </div>
                     )}
                     {isSubscription && countryLabel && (
                       <div className="flex items-center justify-between gap-3">
-                        <span className="text-[#8E96A8]">Selected Region</span>
+                        <span className="text-[#A1A1AA]">Selected Region</span>
                         <span className="font-medium text-white">{countryLabel}</span>
                       </div>
                     )}
+
                     <div className="flex items-center justify-between gap-3">
-                      <span className="text-[#8E96A8]">
+                      <span className="text-[#A1A1AA]">
                         {isSubscription ? 'Payment Total' : 'Coin Cost'}
                       </span>
                       <span className="font-mono-tabular font-bold text-white inline-flex items-center gap-1.5">
                         {isSubscription ? (
-                          <CreditCard className="w-3.5 h-3.5 text-sky-400" />
+                          <CreditCard className="w-3.5 h-3.5 text-white" />
                         ) : (
-                          <Coins className="w-3.5 h-3.5 text-amber-400" />
+                          <Coins className="w-3.5 h-3.5 text-white" />
                         )}
-                        {priceLabel}
+                        {resolvedPriceLabel}
                       </span>
                     </div>
+
                     {!isSubscription &&
-                      typeof priceCoins === 'number' &&
+                      typeof resolvedPriceCoins === 'number' &&
                       typeof userCoins === 'number' &&
                       userCoins < 999_000_000 && (
-                        <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">
-                          <span className="text-[#8E96A8]">Remaining Coins</span>
-                          <span className="font-mono-tabular text-sky-300 font-semibold">
-                            {Math.max(0, userCoins - priceCoins)} Coins
+                        <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/15">
+                          <span className="text-[#A1A1AA]">Remaining Coins</span>
+                          <span className="font-mono-tabular text-white font-semibold">
+                            {Math.max(0, userCoins - resolvedPriceCoins)} Coins
                           </span>
                         </div>
                       )}
                   </div>
 
                   {isSubscription ? (
-                    <div className="rounded-2xl bg-sky-500/10 border border-sky-400/35 p-3.5 flex items-start gap-2.5 text-xs text-sky-100 leading-relaxed">
-                      <ShieldCheck className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                    <div className="rounded-[18px] bg-[#0B0B0B] border border-white/30 p-3.5 flex items-start gap-2.5 text-xs text-[#E4E4E7] leading-relaxed">
+                      <ShieldCheck className="w-4 h-4 text-white shrink-0 mt-0.5" />
                       <p>
                         You pay for this subscription gift through the configured payment provider. The recipient&apos;s Shards plan activates only after verified payment confirmation.
                       </p>
                     </div>
                   ) : (
-                    <div className="rounded-2xl bg-white/[0.03] border border-white/10 p-3.5 flex items-start gap-2.5 text-xs text-[#C7CDD9] leading-relaxed">
-                      <Coins className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div className="rounded-[18px] bg-[#0B0B0B] border border-white/25 p-3.5 flex items-start gap-2.5 text-xs text-[#D4D4D8] leading-relaxed">
+                      <Sparkles className="w-4 h-4 text-white shrink-0 mt-0.5" />
                       <p>
-                        Coins will be deducted securely from your balance and the item will be added directly to {selectedRecipient.display_name}&apos;s inventory.
+                        Coins will be deducted securely and{' '}
+                        <span className="text-white font-semibold">
+                          @{selectedRecipient.username || selectedRecipient.display_name}
+                        </span>{' '}
+                        will receive an instant gift popup to claim the item into their inventory.
                       </p>
                     </div>
                   )}
@@ -326,9 +421,9 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                   <div>
                     <label
                       htmlFor="gift-note-input"
-                      className="block text-xs font-medium text-[#A8B0C2] mb-1.5"
+                      className="block text-xs font-semibold text-white mb-1.5"
                     >
-                      Optional note
+                      Personal Note (optional)
                     </label>
                     <textarea
                       id="gift-note-input"
@@ -336,29 +431,69 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                       maxLength={200}
                       value={giftMessage}
                       onChange={(e) => setGiftMessage(e.target.value)}
-                      placeholder="Write a short message for your friend..."
-                      className="w-full rounded-2xl bg-[#111318] border border-white/12 px-3.5 py-2.5 text-sm text-white placeholder:text-[#667085] focus:outline-none focus:border-sky-400/70 resize-none"
+                      placeholder="Write a personal note for your friend..."
+                      className="w-full rounded-[16px] bg-[#0B0B0B] border border-white/30 px-3.5 py-2.5 text-sm text-white placeholder:text-[#71717A] focus:outline-none focus:border-white resize-none"
                     />
                   </div>
                 </div>
               ) : (
                 <div className="space-y-4">
-                  <div className="flex items-center gap-2.5 px-3.5 min-h-[44px] rounded-2xl bg-[#12141B] border border-white/12 focus-within:border-sky-400/70 transition-colors">
-                    <Search className="w-4 h-4 text-[#8E96A8] shrink-0" />
+                  {/* Optional Item Selector Strip when gifting from Shop catalog */}
+                  {!isSubscription && catalogItems && catalogItems.length > 1 && (
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-white">Select Gift Item</p>
+                      <div className="flex gap-2 overflow-x-auto smooth-scroll-x pb-1">
+                        {catalogItems.map((item) => {
+                          const isCurrentItem = item.id === resolvedItemId;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => handleChooseItem(item)}
+                              className={`shrink-0 w-28 rounded-[16px] p-2.5 border text-center transition-colors cursor-pointer flex flex-col items-center gap-1.5 ${
+                                isCurrentItem
+                                  ? 'bg-[#171717] border-white text-white'
+                                  : 'bg-[#0B0B0B] border-white/20 text-[#A1A1AA] hover:border-white/50'
+                              }`}
+                            >
+                              <AnimatedAvatarDecoration
+                                avatarUrl={null}
+                                decorationId={item.id}
+                                name={item.name}
+                                size={32}
+                                fitWithinPx={44}
+                                animated={false}
+                              />
+                              <span className="text-[11px] font-semibold text-white truncate w-full">
+                                {item.name}
+                              </span>
+                              <span className="text-[10px] font-mono-tabular text-[#D4D4D8]">
+                                {item.price_coins} Coins
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Recipient Username Search */}
+                  <div className="flex items-center gap-2.5 px-3.5 min-h-[46px] rounded-[18px] bg-[#0B0B0B] border border-white/30 focus-within:border-white transition-colors">
+                    <Search className="w-4 h-4 text-[#A1A1AA] shrink-0" />
                     <input
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search users by name or @username..."
+                      placeholder="Enter @username or display name..."
                       aria-label="Search gift recipients"
-                      className="w-full bg-transparent text-sm text-white placeholder:text-[#667085] focus:outline-none"
+                      className="w-full bg-transparent text-sm text-white placeholder:text-[#71717A] focus:outline-none"
                     />
                     {searchQuery && (
                       <button
                         type="button"
                         onClick={() => setSearchQuery('')}
                         aria-label="Clear search"
-                        className="text-[#8E96A8] hover:text-white cursor-pointer"
+                        className="text-[#A1A1AA] hover:text-white cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -366,39 +501,39 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                   </div>
 
                   {insufficientCoins && (
-                    <div className="rounded-xl bg-amber-500/10 border border-amber-400/40 px-3.5 py-2.5 text-xs text-amber-200">
-                      Insufficient coins. You need {priceCoins} Coins to send this gift.
+                    <div className="rounded-[16px] bg-[#17120A] border border-white/35 px-3.5 py-2.5 text-xs text-white">
+                      Insufficient coins. You need {resolvedPriceCoins} Coins to send this gift.
                     </div>
                   )}
 
                   {blockedUnavailablePrice && (
-                    <div className="rounded-xl bg-amber-500/10 border border-amber-400/40 px-3.5 py-2.5 text-xs text-amber-200">
+                    <div className="rounded-[16px] bg-[#17120A] border border-white/35 px-3.5 py-2.5 text-xs text-white">
                       Price unavailable for your selected country. An administrator must configure regional pricing before gifting this plan.
                     </div>
                   )}
 
                   {loadError ? (
-                    <div className="rounded-2xl bg-red-500/10 border border-red-400/40 p-5 text-center space-y-3">
+                    <div className="rounded-[18px] bg-[#1A0D0D] border border-[#EF4444]/60 p-5 text-center space-y-3">
                       <p className="text-xs text-red-100 leading-relaxed">{loadError}</p>
                       <button
                         type="button"
                         onClick={() => setReloadNonce((n) => n + 1)}
-                        className="min-h-[38px] px-4 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                        className="min-h-[38px] px-4 rounded-[14px] bg-white text-black text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
                         <span>Retry</span>
                       </button>
                     </div>
                   ) : loading ? (
-                    <div className="py-10 flex items-center justify-center gap-2 text-xs text-[#9EA6B8]">
-                      <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                    <div className="py-10 flex items-center justify-center gap-2 text-xs text-[#A1A1AA]">
+                      <Loader2 className="w-4 h-4 animate-spin text-white" />
                       <span>Loading players...</span>
                     </div>
                   ) : recipients.length === 0 ? (
-                    <div className="rounded-2xl bg-[#111318] border border-white/10 p-8 text-center">
+                    <div className="rounded-[18px] bg-[#0B0B0B] border border-white/20 p-8 text-center">
                       <p className="text-sm font-semibold text-white">No eligible users found</p>
-                      <p className="mt-1 text-xs text-[#8E96A8]">
-                        Try another username. You cannot send a gift to yourself.
+                      <p className="mt-1 text-xs text-[#A1A1AA]">
+                        Try another @username. You cannot send a gift to yourself.
                       </p>
                     </div>
                   ) : (
@@ -411,18 +546,18 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                               key={user.id}
                               type="button"
                               whileTap={reducedMotion ? undefined : { scale: 0.97 }}
-                              onClick={() => setSelectedRecipientId(user.id)}
+                              onClick={() => handleSelectRecipient(user)}
                               aria-pressed={selected}
-                              className={`relative rounded-2xl p-3 border text-left transition-all cursor-pointer flex flex-col items-center text-center gap-2 min-h-[104px] justify-center ${
+                              className={`relative rounded-[18px] p-3 border text-left transition-all cursor-pointer flex flex-col items-center text-center gap-2 min-h-[104px] justify-center ${
                                 selected
-                                  ? 'bg-sky-500/20 border-sky-400 shadow-[0_0_24px_-6px_rgba(56,189,248,0.65)]'
-                                  : 'bg-[#12141B] border-white/10 hover:border-white/25'
+                                  ? 'bg-[#181818] border-white shadow-[0_0_24px_-10px_rgba(255,255,255,0.45)]'
+                                  : 'bg-[#0B0B0B] border-white/20 hover:border-white/55'
                               }`}
                             >
                               {selected && (
                                 <span
                                   aria-hidden="true"
-                                  className="absolute top-2 right-2 w-5 h-5 rounded-full bg-sky-400 text-[#04101B] flex items-center justify-center"
+                                  className="absolute top-2 right-2 w-5 h-5 rounded-full bg-white text-black flex items-center justify-center"
                                 >
                                   <Check className="w-3 h-3 stroke-[3]" />
                                 </span>
@@ -440,7 +575,7 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                                 <p className="text-xs font-semibold text-white truncate">
                                   {user.display_name}
                                 </p>
-                                <p className="text-[11px] font-mono-tabular text-[#9EA6B8] truncate">
+                                <p className="text-[11px] font-mono-tabular text-[#A1A1AA] truncate">
                                   @{user.username || 'player'}
                                 </p>
                               </div>
@@ -454,7 +589,7 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                           type="button"
                           disabled={loadingMore}
                           onClick={() => void loadRecipients(searchQuery, recipients.length, true)}
-                          className="w-full min-h-[38px] rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-xs font-semibold text-white inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                          className="w-full min-h-[40px] rounded-[14px] bg-[#0B0B0B] hover:bg-[#171717] border border-white/25 text-xs font-semibold text-white inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                         >
                           {loadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                           <span>{loadingMore ? 'Loading more...' : 'Load more users'}</span>
@@ -462,18 +597,37 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                       )}
                     </div>
                   )}
+
+                  {/* Optional Note Field directly accessible too */}
+                  <div>
+                    <label
+                      htmlFor="gift-note-preview-input"
+                      className="block text-xs font-semibold text-white mb-1.5"
+                    >
+                      Personal Note (optional)
+                    </label>
+                    <input
+                      id="gift-note-preview-input"
+                      type="text"
+                      maxLength={200}
+                      value={giftMessage}
+                      onChange={(e) => setGiftMessage(e.target.value)}
+                      placeholder="Add a personal message for the gift popup..."
+                      className="w-full min-h-[42px] rounded-[16px] bg-[#0B0B0B] border border-white/25 px-3.5 text-sm text-white placeholder:text-[#71717A] focus:outline-none focus:border-white"
+                    />
+                  </div>
                 </div>
               )}
 
               {sendError && (
-                <div className="rounded-xl bg-red-500/15 border border-red-400/50 px-3.5 py-2.5 text-xs text-red-200 leading-relaxed">
+                <div className="rounded-[16px] bg-[#1A0D0D] border border-[#EF4444]/60 px-3.5 py-2.5 text-xs text-red-200 leading-relaxed">
                   {sendError}
                 </div>
               )}
             </div>
 
             {/* Footer */}
-            <footer className="px-5 py-4 border-t border-white/10 bg-[#090B10] flex items-center gap-2.5 shrink-0">
+            <footer className="px-5 py-4 border-t border-white/20 bg-black flex items-center gap-2.5 shrink-0">
               <button
                 type="button"
                 disabled={sending}
@@ -485,7 +639,7 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                     onClose();
                   }
                 }}
-                className="flex-1 min-h-[46px] px-4 rounded-2xl bg-[#151821] hover:bg-[#1E2230] border border-white/12 text-sm font-semibold text-white cursor-pointer press-scale disabled:opacity-45"
+                className="flex-1 min-h-[48px] px-4 rounded-[18px] bg-[#121212] hover:bg-[#1C1C1C] border border-white/30 text-sm font-semibold text-white cursor-pointer press-scale disabled:opacity-45"
               >
                 {confirmStep ? 'Back' : 'Cancel'}
               </button>
@@ -495,7 +649,7 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                   sending || !selectedRecipient || insufficientCoins || blockedUnavailablePrice
                 }
                 onClick={() => void handlePrimaryClick()}
-                className="flex-[1.35] min-h-[46px] px-4 rounded-2xl bg-sky-500 hover:bg-sky-400 text-[#031321] text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer press-scale disabled:opacity-40 disabled:cursor-not-allowed shadow-[0_10px_28px_-10px_rgba(56,189,248,0.85)]"
+                className="flex-[1.35] min-h-[48px] px-4 rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer press-scale disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 {sending ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
