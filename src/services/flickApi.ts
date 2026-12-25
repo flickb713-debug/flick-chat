@@ -2755,7 +2755,6 @@ export async function uploadPublicAsset(
   userId: string,
   file: File
 ): Promise<string> {
-  const client = requireSupabaseClient();
   const cleanUserId = userId.trim();
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanUserId)) {
     throw new Error('Verified profile UUID is required before uploading assets.');
@@ -2766,6 +2765,8 @@ export async function uploadPublicAsset(
     bucket === 'avatars' ? 'avatar' : bucket === 'banners' ? 'banner' : 'group'
   );
   if (!check.ok) throw new Error(check.error);
+
+  const client = requireSupabaseClient();
 
   const resolvedImage = resolveSafeImageContentType(file);
   const uploadPath = `${cleanUserId}/${Date.now()}-${generateCollisionResistantSuffix()}.${resolvedImage.ext}`;

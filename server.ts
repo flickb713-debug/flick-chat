@@ -2153,12 +2153,6 @@ export function createApiRouter(
   // Verified friend request creation (derives requester strictly from Firebase UID)
   router.post('/friendships/request', authMiddleware, async (req: AuthenticatedRequest, res) => {
     const fbUser = req.firebaseUser!;
-    const supabaseAdmin = resolveSupabaseAdmin();
-    if (!supabaseAdmin) {
-      res.status(503).json({ error: 'Supabase admin client not configured.' });
-      return;
-    }
-
     const targetUserId =
       typeof (req.body as { targetUserId?: unknown })?.targetUserId === 'string'
         ? (req.body as { targetUserId: string }).targetUserId.trim()
@@ -2166,6 +2160,12 @@ export function createApiRouter(
 
     if (!UUID_RE.test(targetUserId)) {
       res.status(400).json({ error: 'Valid target user ID is required.' });
+      return;
+    }
+
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase admin client not configured.' });
       return;
     }
 

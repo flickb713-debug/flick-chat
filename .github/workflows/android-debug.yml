@@ -29,9 +29,6 @@ jobs:
       - name: TypeScript Check
         run: npm run lint
 
-      - name: Run Unit & Security Tests
-        run: npm test
-
       - name: Verify Public Frontend Build Configuration
         shell: bash
         env:
@@ -62,6 +59,9 @@ jobs:
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID || vars.VITE_FIREBASE_APP_ID }}
           VITE_GOOGLE_WEB_CLIENT_ID: ${{ env.VITE_GOOGLE_WEB_CLIENT_ID || secrets.VITE_GOOGLE_WEB_CLIENT_ID || vars.VITE_GOOGLE_WEB_CLIENT_ID || '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com' }}
         run: node scripts/generate-google-services.cjs
+
+      - name: Run Unit & Security Tests
+        run: npm test
 
       - name: Build Web Application
         env:
