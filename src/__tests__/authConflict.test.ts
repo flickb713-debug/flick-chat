@@ -531,6 +531,7 @@ describe('Firebase Auth Account Conflict & Secure Linking', () => {
     expect(appSrc).not.toContain('setSplashDone');
     expect(appSrc).toContain('NativeGoogleLoginBridge');
     expect(appSrc).toContain('completeNativeBrowserGoogleAuth');
+    expect(appSrc).toContain('if (isNativeGoogleBridgeRoute) {\n      return;\n    }');
 
     const pluginSrc = fs.readFileSync(
       path.resolve(
@@ -557,6 +558,14 @@ describe('Firebase Auth Account Conflict & Secure Linking', () => {
           name: 'Google User',
           picture: null,
         };
+      }, {
+        hasAdminCredential: () => true,
+        adminAuth: {
+          getUser: vi.fn(),
+          setCustomUserClaims: vi.fn(),
+          listUsers: vi.fn(),
+          createCustomToken: vi.fn(async (uid: string) => `custom-token-for-${uid}`),
+        } as any,
       })
     );
     const server = http.createServer(app);
@@ -632,6 +641,7 @@ describe('Firebase Auth Account Conflict & Secure Linking', () => {
       expect(await ok.json()).toEqual({
         idToken: 'valid-google-id-token-2',
         accessToken: null,
+        customToken: null,
         isNewUser: false,
       });
 
@@ -641,6 +651,33 @@ describe('Firebase Auth Account Conflict & Secure Linking', () => {
         body: JSON.stringify({ code: code2, state: validState }),
       });
       expect(replay2.status).toBe(404);
+
+      // Restored-user redirect fallback mints customToken when OAuth tokens are absent
+      const create3 = await fetch(`${baseUrl}/api/auth/native-handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          state: validState,
+          idToken: null,
+          accessToken: null,
+          firebaseIdToken: 'valid-fb-token',
+          isNewUser: false,
+        }),
+      });
+      expect(create3.status).toBe(200);
+      const { code: code3 } = (await create3.json()) as { code: string };
+      const ok3 = await fetch(`${baseUrl}/api/auth/native-handoff/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: code3, state: validState }),
+      });
+      expect(ok3.status).toBe(200);
+      expect(await ok3.json()).toEqual({
+        idToken: null,
+        accessToken: null,
+        customToken: 'custom-token-for-u-google-1',
+        isNewUser: false,
+      });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

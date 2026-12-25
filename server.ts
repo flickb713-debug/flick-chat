@@ -1177,6 +1177,7 @@ export function createApiRouter(
     stateHash: string;
     idToken: string | null;
     accessToken: string | null;
+    customToken: string | null;
     isNewUser: boolean;
     expiresAt: number;
   }
@@ -1224,8 +1225,8 @@ export function createApiRouter(
       res.status(400).json({ error: 'Invalid sign-in state token.' });
       return;
     }
-    if (!firebaseIdToken || (!idToken && !accessToken)) {
-      res.status(400).json({ error: 'Missing Google sign-in credentials.' });
+    if (!firebaseIdToken) {
+      res.status(400).json({ error: 'Missing Google sign-in session token.' });
       return;
     }
     if ((idToken && idToken.length > 8192) || (accessToken && accessToken.length > 4096)) {
@@ -1233,11 +1234,36 @@ export function createApiRouter(
       return;
     }
 
+    let verifiedUser: VerifiedFirebaseUser;
     try {
-      await verifier(firebaseIdToken);
+      verifiedUser = await verifier(firebaseIdToken);
     } catch {
       res.status(401).json({ error: 'Unable to verify Google sign-in session.' });
       return;
+    }
+
+    let customToken: string | null = null;
+    if (!idToken && !accessToken) {
+      const adminState = resolveAdminCredentialState();
+      if (!adminState.hasCredential) {
+        res.status(400).json({
+          error: 'Google OAuth token was missing after redirect. Please retry using popup sign-in.',
+        });
+        return;
+      }
+      try {
+        const adminClient = (deps.adminAuth ?? getAdminAuth()) as unknown as {
+          createCustomToken?: (uid: string) => Promise<string>;
+        };
+        if (typeof adminClient.createCustomToken !== 'function') {
+          res.status(503).json({ error: 'Sign-in handoff service unavailable.' });
+          return;
+        }
+        customToken = await adminClient.createCustomToken(verifiedUser.uid);
+      } catch {
+        res.status(500).json({ error: 'Unable to mint sign-in handoff token.' });
+        return;
+      }
     }
 
     const now = Date.now();
@@ -1255,6 +1281,7 @@ export function createApiRouter(
       stateHash,
       idToken,
       accessToken,
+      customToken,
       isNewUser,
       expiresAt: now + 120_000,
     });
@@ -1291,6 +1318,7 @@ export function createApiRouter(
     res.json({
       idToken: entry.idToken,
       accessToken: entry.accessToken,
+      customToken: entry.customToken,
       isNewUser: entry.isNewUser,
     });
   });

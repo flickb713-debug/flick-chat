@@ -9,6 +9,7 @@ import {
   linkWithCredential,
   sendPasswordResetEmail,
   signInWithCredential,
+  signInWithCustomToken,
   signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
@@ -1044,6 +1045,7 @@ export async function completeNativeBrowserGoogleAuth(
   const body = (await res.json().catch(() => ({}))) as {
     idToken?: unknown;
     accessToken?: unknown;
+    customToken?: unknown;
     isNewUser?: unknown;
     error?: unknown;
   };
@@ -1053,12 +1055,17 @@ export async function completeNativeBrowserGoogleAuth(
   const idToken = typeof body.idToken === 'string' && body.idToken.trim() ? body.idToken.trim() : null;
   const accessToken =
     typeof body.accessToken === 'string' && body.accessToken.trim() ? body.accessToken.trim() : null;
-  if (!idToken && !accessToken) {
+  const customToken =
+    typeof body.customToken === 'string' && body.customToken.trim() ? body.customToken.trim() : null;
+  if (!idToken && !accessToken && !customToken) {
     throw new Error('Google sign-in returned no credentials. Please try again.');
   }
-  const credential = GoogleAuthProvider.credential(idToken, accessToken);
+  const credential =
+    idToken || accessToken ? GoogleAuthProvider.credential(idToken, accessToken) : null;
   try {
-    const result = await signInWithCredential(auth, credential);
+    const result = customToken
+      ? await signInWithCustomToken(auth, customToken)
+      : await signInWithCredential(auth, credential!);
     const info = getAdditionalUserInfo(result);
     const synced = await syncFirebaseSessionWithBackend(result.user);
     return {

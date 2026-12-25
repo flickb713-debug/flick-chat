@@ -542,9 +542,88 @@ export default function App() {
     let unsubscribeIdToken: (() => void) | undefined;
     let unsubscribeDeepLink: (() => void) | undefined;
 
+    if (isNativeGoogleBridgeRoute) {
+      return;
+    }
+
+    const readySafetyTimer = window.setTimeout(() => {
+      if (mounted) setAuthReady(true);
+    }, 1500);
+
     const initAuth = async () => {
-      await initializeSupabaseFromRuntime();
-      logSafeStartupConfigDiagnostics();
+      // Kick off runtime config hydration without blocking initial authReady render (eliminates 5s black screen)
+      const runtimeReadyPromise = initializeSupabaseFromRuntime().then((ok) => {
+        logSafeStartupConfigDiagnostics();
+        return ok;
+      });
+
+      if (firebaseAuth) {
+        unsubscribeIdToken = onIdTokenChanged(firebaseAuth, async (fbUser) => {
+          if (!mounted) return;
+          if (!fbUser) {
+            clearSupabaseBridgeToken();
+            return;
+          }
+          try {
+            const idToken = await fbUser.getIdToken(false);
+            if (mounted && isFirebaseIdTokenValid(idToken, 5_000)) {
+              setSupabaseBridgeToken(idToken);
+            }
+          } catch {
+            // accessToken callback will force-refresh on the next Supabase request
+          }
+        });
+
+        unsubscribeAuth = onAuthStateChanged(firebaseAuth, async (fbUser) => {
+          if (!mounted) return;
+          window.clearTimeout(readySafetyTimer);
+
+          if (!fbUser) {
+            clearSupabaseBridgeToken();
+            setSessionUserId(null);
+            setProfile(null);
+            setAuthReady(true);
+            return;
+          }
+
+          // When AuthGate is actively driving interactive login/signup, let AuthGate finish
+          // syncing profile metadata and showing the cinematic checkmark before entering Home.
+          if (pendingAuthSuccessRef.current) {
+            setAuthReady(true);
+            return;
+          }
+
+          await runtimeReadyPromise;
+          if (!mounted) return;
+
+          if (!isSupabaseConfigured) {
+            setAuthReady(true);
+            return;
+          }
+
+          let claimErrorNotice: string | null = null;
+          try {
+            const synced = await api.syncFirebaseSessionWithBackend(fbUser);
+            if (!mounted) return;
+            setProfile(synced.profile);
+            setSessionUserId(synced.profile.id);
+            if (!synced.hasAuthenticatedRoleClaim && synced.claimError) {
+              claimErrorNotice = synced.claimError;
+              setGlobalNotice(synced.claimError);
+            }
+            await loadWorkspaceData(synced.profile.id);
+          } catch (err) {
+            if (mounted) {
+              setGlobalNotice(api.formatWorkspaceAuthError(err, claimErrorNotice));
+            }
+          } finally {
+            if (mounted) setAuthReady(true);
+          }
+        });
+      } else {
+        window.clearTimeout(readySafetyTimer);
+        if (mounted) setAuthReady(true);
+      }
 
       unsubscribeDeepLink = await subscribeDeepLinkAuthCallback(async (rawUrl) => {
         if (!mounted || !firebaseAuth) return;
@@ -600,6 +679,7 @@ export default function App() {
             return;
           }
         }
+        await runtimeReadyPromise;
         if (firebaseAuth.currentUser && !pendingAuthSuccessRef.current && isSupabaseConfigured) {
           try {
             const synced = await api.syncFirebaseSessionWithBackend(firebaseAuth.currentUser);
@@ -615,94 +695,33 @@ export default function App() {
         }
       });
 
-      if (!firebaseAuth) {
-        if (mounted) setAuthReady(true);
-        return;
-      }
-
-      const redirectRes = await api.consumeGoogleRedirectResult();
-      if (redirectRes && mounted) {
-        if (redirectRes.conflict) {
-          setRedirectPendingLink(redirectRes.conflict);
-          setRedirectAuthError(redirectRes.conflict.message);
-        } else if (redirectRes.errorMessage) {
-          setRedirectAuthError(redirectRes.errorMessage);
-        } else if (redirectRes.user) {
-          pendingAuthSuccessRef.current = true;
-          setPendingAuthSuccess(true);
-          setRedirectSuccessKind(redirectRes.isNewUser ? 'signup' : 'login');
+      if (firebaseAuth) {
+        const redirectRes = await api.consumeGoogleRedirectResult();
+        if (redirectRes && mounted) {
+          if (redirectRes.conflict) {
+            setRedirectPendingLink(redirectRes.conflict);
+            setRedirectAuthError(redirectRes.conflict.message);
+          } else if (redirectRes.errorMessage) {
+            setRedirectAuthError(redirectRes.errorMessage);
+          } else if (redirectRes.user) {
+            pendingAuthSuccessRef.current = true;
+            setPendingAuthSuccess(true);
+            setRedirectSuccessKind(redirectRes.isNewUser ? 'signup' : 'login');
+          }
         }
       }
-
-      unsubscribeIdToken = onIdTokenChanged(firebaseAuth, async (fbUser) => {
-        if (!mounted) return;
-        if (!fbUser) {
-          clearSupabaseBridgeToken();
-          return;
-        }
-        try {
-          const idToken = await fbUser.getIdToken(false);
-          if (mounted && isFirebaseIdTokenValid(idToken, 5_000)) {
-            setSupabaseBridgeToken(idToken);
-          }
-        } catch {
-          // accessToken callback will force-refresh on the next Supabase request
-        }
-      });
-
-      unsubscribeAuth = onAuthStateChanged(firebaseAuth, async (fbUser) => {
-        if (!mounted) return;
-
-        if (!fbUser) {
-          clearSupabaseBridgeToken();
-          setSessionUserId(null);
-          setProfile(null);
-          setAuthReady(true);
-          return;
-        }
-
-        // When AuthGate is actively driving interactive login/signup, let AuthGate finish
-        // syncing profile metadata and showing the cinematic checkmark before entering Home.
-        if (pendingAuthSuccessRef.current) {
-          setAuthReady(true);
-          return;
-        }
-
-        if (!isSupabaseConfigured) {
-          setAuthReady(true);
-          return;
-        }
-
-        let claimErrorNotice: string | null = null;
-        try {
-          const synced = await api.syncFirebaseSessionWithBackend(fbUser);
-          if (!mounted) return;
-          setProfile(synced.profile);
-          setSessionUserId(synced.profile.id);
-          if (!synced.hasAuthenticatedRoleClaim && synced.claimError) {
-            claimErrorNotice = synced.claimError;
-            setGlobalNotice(synced.claimError);
-          }
-          await loadWorkspaceData(synced.profile.id);
-        } catch (err) {
-          if (mounted) {
-            setGlobalNotice(api.formatWorkspaceAuthError(err, claimErrorNotice));
-          }
-        } finally {
-          if (mounted) setAuthReady(true);
-        }
-      });
     };
 
     void initAuth();
 
     return () => {
       mounted = false;
+      window.clearTimeout(readySafetyTimer);
       unsubscribeAuth?.();
       unsubscribeIdToken?.();
       unsubscribeDeepLink?.();
     };
-  }, [loadWorkspaceData]);
+  }, [isNativeGoogleBridgeRoute, loadWorkspaceData]);
 
   // Select Conversation & Load Paginated Messages
   const handleSelectConversation = useCallback(
