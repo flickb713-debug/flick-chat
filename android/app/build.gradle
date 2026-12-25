@@ -22,7 +22,7 @@ def hasReleaseSigning = releaseStoreFilePath &&
     releaseKeyAlias &&
     releaseKeyPassword
 
-def resolvedVersionCode = (System.getenv('ANDROID_VERSION_CODE') ?: project.findProperty('VERSION_CODE') ?: '2').toString().toInteger()
+def resolvedVersionCode = Math.max(1, (System.getenv('ANDROID_VERSION_CODE') ?: project.findProperty('VERSION_CODE') ?: '2').toString().toInteger())
 def resolvedVersionName = (System.getenv('ANDROID_VERSION_NAME') ?: project.findProperty('VERSION_NAME') ?: '1.0.1').toString()
 
 android {
@@ -42,6 +42,11 @@ android {
     }
 
     signingConfigs {
+        debug {
+            enableV1Signing true
+            enableV2Signing true
+            enableV3Signing true
+        }
         release {
             if (hasReleaseSigning) {
                 storeFile file(releaseStoreFilePath)
@@ -67,6 +72,7 @@ android {
         }
         debug {
             debuggable true
+            signingConfig signingConfigs.debug
         }
     }
 

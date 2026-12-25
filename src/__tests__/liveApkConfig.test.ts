@@ -47,6 +47,16 @@ describe('Live Updating FLICK CHAT APK Configuration', () => {
       expect(wf).toContain('Clean Stale APK Outputs');
       expect(wf).toContain('Delete Previous APK Artifacts');
       expect(wf).toContain('REMAINING_APKS');
+      expect(wf).toContain('rm -rf dist/assets/aistudio');
+      expect(wf).toContain('zipalign');
+      expect(wf).toContain('apksigner');
+      expect(wf).toContain('testOnly');
     }
+
+    const gradle = fs.readFileSync(path.join(process.cwd(), 'android/app/build.gradle'), 'utf8');
+    expect(gradle).toContain('signingConfig signingConfigs.debug');
+    expect(gradle).toContain('enableV1Signing true');
+    expect(gradle).toContain('enableV2Signing true');
+    expect(gradle).toContain('enableV3Signing true');
   });
 });
