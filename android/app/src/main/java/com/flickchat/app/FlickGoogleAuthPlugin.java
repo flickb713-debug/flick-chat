@@ -297,6 +297,46 @@ public class FlickGoogleAuthPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void openExternalAuthUrl(PluginCall call) {
+        String rawUrl = call.getString("url");
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            call.reject("Missing authentication URL.", "INVALID_URL");
+            return;
+        }
+        try {
+            android.net.Uri uri = android.net.Uri.parse(rawUrl.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (!"https".equalsIgnoreCase(scheme) || host == null) {
+                call.reject("Only HTTPS authentication URLs are allowed.", "INVALID_URL");
+                return;
+            }
+            String lowerHost = host.toLowerCase();
+            boolean allowedHost = lowerHost.equals("flick-chat.ethiodeploy.app") ||
+                    lowerHost.endsWith(".ethiodeploy.app");
+            if (!allowedHost) {
+                call.reject("Untrusted authentication host.", "INVALID_HOST");
+                return;
+            }
+            android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW, uri);
+            intent.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            Activity activity = getActivity();
+            Context ctx = activity != null ? activity : getContext();
+            if (ctx == null) {
+                call.reject("Android context unavailable.", "UNAVAILABLE");
+                return;
+            }
+            ctx.startActivity(intent);
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Unable to open system browser: " + e.getMessage(), "OPEN_FAILED");
+        }
+    }
+
+    @PluginMethod
     public void signOut(PluginCall call) {
         isAuthenticating.set(false);
         Context context = getContext();

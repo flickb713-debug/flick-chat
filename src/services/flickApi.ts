@@ -28,6 +28,7 @@ import {
   isNativeAndroid,
   nativeGoogleSignIn,
   nativeGoogleSignOut,
+  openNativeExternalAuthUrl,
 } from '../lib/capacitorBridge';
 import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { firebaseAuth, googleAuthProvider } from '../lib/firebase';
@@ -948,6 +949,140 @@ export async function consumeGoogleRedirectResult(): Promise<{
       isNewUser: false,
       errorMessage: formatFirebaseAuthError(err),
     };
+  }
+}
+
+const NATIVE_OAUTH_STATE_KEY = 'flick_native_oauth_state';
+
+function generateOAuthStateToken(): string {
+  const bytes = new Uint8Array(24);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function startNativeBrowserGoogleAuth(): Promise<void> {
+  const state = generateOAuthStateToken();
+  try {
+    window.localStorage.setItem(NATIVE_OAUTH_STATE_KEY, state);
+  } catch {
+    throw new Error('Unable to store sign-in session state on device.');
+  }
+  const baseUrl = getApiBaseUrl() || 'https://flick-chat.ethiodeploy.app';
+  const bridgeUrl = `${baseUrl.replace(/\/+$/, '')}/native-google-login?state=${encodeURIComponent(state)}`;
+  const openedNative = await openNativeExternalAuthUrl(bridgeUrl);
+  if (!openedNative) {
+    // Fallback for older installed APKs without openExternalAuthUrl plugin method
+    const popup = window.open(bridgeUrl, '_blank', 'noopener,noreferrer');
+    if (!popup) {
+      window.location.href = bridgeUrl;
+    }
+  }
+}
+
+export async function submitNativeBrowserGoogleHandoff(params: {
+  state: string;
+  idToken: string | null;
+  accessToken: string | null;
+  firebaseIdToken: string;
+  isNewUser: boolean;
+}): Promise<string> {
+  const res = await apiFetchWithRetry(
+    '/api/auth/native-handoff',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(params),
+    },
+    { retries: 0, timeoutMs: 10_000, contextLabel: 'FLICK CHAT Google handoff' }
+  );
+  const body = (await res.json().catch(() => ({}))) as { code?: unknown; error?: unknown };
+  if (!res.ok || typeof body.code !== 'string' || !body.code) {
+    throw new Error(typeof body.error === 'string' ? body.error : 'Unable to hand off Google sign-in.');
+  }
+  return body.code;
+}
+
+export async function completeNativeBrowserGoogleAuth(
+  code: string,
+  state: string
+): Promise<{ profile: Profile; isNewUser: boolean }> {
+  const auth = requireFirebaseAuth();
+  let expectedState = '';
+  try {
+    expectedState = window.localStorage.getItem(NATIVE_OAUTH_STATE_KEY) ?? '';
+    window.localStorage.removeItem(NATIVE_OAUTH_STATE_KEY);
+  } catch {
+    expectedState = '';
+  }
+  if (!expectedState || expectedState !== state) {
+    throw new Error('Google sign-in session expired or did not match. Please try again.');
+  }
+  await initializeSupabaseFromRuntime(true);
+  const res = await apiFetchWithRetry(
+    '/api/auth/native-handoff/exchange',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ code, state }),
+    },
+    { retries: 0, timeoutMs: 10_000, contextLabel: 'FLICK CHAT Google exchange' }
+  );
+  const body = (await res.json().catch(() => ({}))) as {
+    idToken?: unknown;
+    accessToken?: unknown;
+    isNewUser?: unknown;
+    error?: unknown;
+  };
+  if (!res.ok) {
+    throw new Error(typeof body.error === 'string' ? body.error : 'Unable to finish Google sign-in.');
+  }
+  const idToken = typeof body.idToken === 'string' && body.idToken.trim() ? body.idToken.trim() : null;
+  const accessToken =
+    typeof body.accessToken === 'string' && body.accessToken.trim() ? body.accessToken.trim() : null;
+  if (!idToken && !accessToken) {
+    throw new Error('Google sign-in returned no credentials. Please try again.');
+  }
+  const credential = GoogleAuthProvider.credential(idToken, accessToken);
+  try {
+    const result = await signInWithCredential(auth, credential);
+    const info = getAdditionalUserInfo(result);
+    const synced = await syncFirebaseSessionWithBackend(result.user);
+    return {
+      profile: synced.profile,
+      isNewUser: Boolean(body.isNewUser || info?.isNewUser),
+    };
+  } catch (err) {
+    if (
+      err instanceof FirebaseError &&
+      err.code === 'auth/account-exists-with-different-credential'
+    ) {
+      const conflictEmail = extractConflictEmail(err);
+      const existingMethods = conflictEmail ? await resolveSignInMethods(conflictEmail) : [];
+      throw new AuthAccountConflictError({
+        kind: 'link_google_to_password',
+        email: conflictEmail,
+        existingMethods,
+        pendingCredential: credential,
+        message: conflictEmail
+          ? `An account for ${conflictEmail} already exists with a password. Enter your password to sign in and link Google securely.`
+          : 'An account with this email already exists with a password. Enter your password to sign in and link Google securely.',
+      });
+    }
+    throw new Error(formatNetworkFetchError(formatFirebaseAuthError(err), 'Google Sign-In'));
   }
 }
 

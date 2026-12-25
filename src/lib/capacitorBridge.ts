@@ -16,6 +16,7 @@ export interface NativeGoogleSignInResult {
 interface FlickGoogleAuthPluginInterface {
   signIn(options?: { serverClientId?: string }): Promise<NativeGoogleSignInResult>;
   signOut(): Promise<void>;
+  openExternalAuthUrl?(options: { url: string }): Promise<{ opened: boolean }>;
 }
 
 interface FlickDevicePluginInterface {
@@ -132,6 +133,19 @@ export async function nativeGoogleSignOut(): Promise<void> {
     await FlickGoogleAuth.signOut();
   } catch {
     // Ignore native credential clear errors
+  }
+}
+
+export async function openNativeExternalAuthUrl(url: string): Promise<boolean> {
+  if (!isNativeAndroid()) return false;
+  try {
+    if (typeof FlickGoogleAuth.openExternalAuthUrl !== 'function') {
+      return false;
+    }
+    const res = await FlickGoogleAuth.openExternalAuthUrl({ url });
+    return Boolean(res?.opened);
+  } catch {
+    return false;
   }
 }
 

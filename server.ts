@@ -1171,6 +1171,130 @@ export function createApiRouter(
     }
   });
 
+  // Short-lived, single-use, CSRF-protected handoff for Android APK browser-based Google Sign-In/Up.
+  // Eliminates WebView disallowed_useragent errors and works even when a debug APK SHA-1 isn't registered in Firebase.
+  interface NativeOAuthHandoffEntry {
+    stateHash: string;
+    idToken: string | null;
+    accessToken: string | null;
+    isNewUser: boolean;
+    expiresAt: number;
+  }
+  const nativeOAuthHandoffMap = new Map<string, NativeOAuthHandoffEntry>();
+  const nativeHandoffRateMap = new Map<string, { count: number; resetAt: number }>();
+
+  const checkNativeHandoffRate = (ip: string): boolean => {
+    const key = ip.slice(0, 64);
+    const now = Date.now();
+    const bucket = nativeHandoffRateMap.get(key);
+    if (bucket && now < bucket.resetAt) {
+      if (bucket.count >= 20) return false;
+      bucket.count += 1;
+      return true;
+    }
+    nativeHandoffRateMap.set(key, { count: 1, resetAt: now + 60_000 });
+    if (nativeHandoffRateMap.size > 2000) {
+      for (const [k, v] of nativeHandoffRateMap) {
+        if (now >= v.resetAt) nativeHandoffRateMap.delete(k);
+      }
+    }
+    return true;
+  };
+
+  router.post('/auth/native-handoff', async (req, res) => {
+    if (!checkNativeHandoffRate(req.ip || 'unknown')) {
+      res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      state?: unknown;
+      idToken?: unknown;
+      accessToken?: unknown;
+      firebaseIdToken?: unknown;
+      isNewUser?: unknown;
+    };
+    const state = typeof body.state === 'string' ? body.state.trim() : '';
+    const firebaseIdToken = typeof body.firebaseIdToken === 'string' ? body.firebaseIdToken.trim() : '';
+    const idToken = typeof body.idToken === 'string' && body.idToken.trim() ? body.idToken.trim() : null;
+    const accessToken =
+      typeof body.accessToken === 'string' && body.accessToken.trim() ? body.accessToken.trim() : null;
+    const isNewUser = Boolean(body.isNewUser);
+
+    if (!/^[A-Za-z0-9_-]{32,128}$/.test(state)) {
+      res.status(400).json({ error: 'Invalid sign-in state token.' });
+      return;
+    }
+    if (!firebaseIdToken || (!idToken && !accessToken)) {
+      res.status(400).json({ error: 'Missing Google sign-in credentials.' });
+      return;
+    }
+    if ((idToken && idToken.length > 8192) || (accessToken && accessToken.length > 4096)) {
+      res.status(400).json({ error: 'Invalid credential payload.' });
+      return;
+    }
+
+    try {
+      await verifier(firebaseIdToken);
+    } catch {
+      res.status(401).json({ error: 'Unable to verify Google sign-in session.' });
+      return;
+    }
+
+    const now = Date.now();
+    for (const [k, v] of nativeOAuthHandoffMap) {
+      if (now >= v.expiresAt) nativeOAuthHandoffMap.delete(k);
+    }
+    if (nativeOAuthHandoffMap.size >= 500) {
+      res.status(503).json({ error: 'Sign-in service is busy. Please try again.' });
+      return;
+    }
+
+    const code = crypto.randomBytes(24).toString('base64url');
+    const stateHash = crypto.createHash('sha256').update(state).digest('hex');
+    nativeOAuthHandoffMap.set(code, {
+      stateHash,
+      idToken,
+      accessToken,
+      isNewUser,
+      expiresAt: now + 120_000,
+    });
+    res.json({ code });
+  });
+
+  router.post('/auth/native-handoff/exchange', async (req, res) => {
+    if (!checkNativeHandoffRate(req.ip || 'unknown')) {
+      res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { code?: unknown; state?: unknown };
+    const code = typeof body.code === 'string' ? body.code.trim() : '';
+    const state = typeof body.state === 'string' ? body.state.trim() : '';
+    if (!code || !/^[A-Za-z0-9_-]{32,128}$/.test(state)) {
+      res.status(400).json({ error: 'Invalid sign-in exchange request.' });
+      return;
+    }
+
+    const entry = nativeOAuthHandoffMap.get(code);
+    nativeOAuthHandoffMap.delete(code);
+    if (!entry || Date.now() >= entry.expiresAt) {
+      res.status(404).json({ error: 'Sign-in link expired. Please try again.' });
+      return;
+    }
+
+    const expectedBuf = Buffer.from(entry.stateHash, 'hex');
+    const actualBuf = Buffer.from(crypto.createHash('sha256').update(state).digest('hex'), 'hex');
+    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+      res.status(403).json({ error: 'Sign-in state mismatch. Please try again.' });
+      return;
+    }
+
+    res.json({
+      idToken: entry.idToken,
+      accessToken: entry.accessToken,
+      isNewUser: entry.isNewUser,
+    });
+  });
+
   // Verified PRIME FLICK Owner Diagnostics (never trusts frontend role claims)
   router.get(
     '/admin/auth-status',

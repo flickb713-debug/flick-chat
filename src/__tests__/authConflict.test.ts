@@ -524,5 +524,126 @@ describe('Firebase Auth Account Conflict & Secure Linking', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('removes the redundant 2nd React LoadingSplash screen and exposes secure Android browser Google handoff', async () => {
+    const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    expect(appSrc).not.toContain('LoadingSplash');
+    expect(appSrc).not.toContain('setSplashDone');
+    expect(appSrc).toContain('NativeGoogleLoginBridge');
+    expect(appSrc).toContain('completeNativeBrowserGoogleAuth');
+
+    const pluginSrc = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        'android/app/src/main/java/com/flickchat/app/FlickGoogleAuthPlugin.java'
+      ),
+      'utf8'
+    );
+    expect(pluginSrc).toContain('public void openExternalAuthUrl');
+    expect(pluginSrc).toContain('flick-chat.ethiodeploy.app');
+
+    const express = (await import('express')).default;
+    const http = await import('node:http');
+    const { createApiRouter } = await import('../../server');
+    const app = express();
+    app.use(
+      '/api',
+      createApiRouter(async (token) => {
+        if (token !== 'valid-fb-token') throw new Error('Invalid token');
+        return {
+          uid: 'u-google-1',
+          email: 'g@gmail.com',
+          emailVerified: true,
+          name: 'Google User',
+          picture: null,
+        };
+      })
+    );
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const validState = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6';
+    const wrongState = 'f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1';
+
+    try {
+      const unauth = await fetch(`${baseUrl}/api/auth/native-handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          state: validState,
+          idToken: 'fake-google-jwt',
+          firebaseIdToken: 'bad-token',
+          isNewUser: true,
+        }),
+      });
+      expect(unauth.status).toBe(401);
+
+      const create = await fetch(`${baseUrl}/api/auth/native-handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          state: validState,
+          idToken: 'valid-google-id-token',
+          accessToken: 'valid-google-access-token',
+          firebaseIdToken: 'valid-fb-token',
+          isNewUser: true,
+        }),
+      });
+      expect(create.status).toBe(200);
+      const { code } = (await create.json()) as { code: string };
+      expect(typeof code).toBe('string');
+
+      const mismatch = await fetch(`${baseUrl}/api/auth/native-handoff/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, state: wrongState }),
+      });
+      expect(mismatch.status).toBe(403);
+
+      // Entry is deleted after first exchange attempt (anti-replay)
+      const replay = await fetch(`${baseUrl}/api/auth/native-handoff/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, state: validState }),
+      });
+      expect(replay.status).toBe(404);
+
+      // Fresh valid exchange succeeds once
+      const create2 = await fetch(`${baseUrl}/api/auth/native-handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          state: validState,
+          idToken: 'valid-google-id-token-2',
+          accessToken: null,
+          firebaseIdToken: 'valid-fb-token',
+          isNewUser: false,
+        }),
+      });
+      const { code: code2 } = (await create2.json()) as { code: string };
+      const ok = await fetch(`${baseUrl}/api/auth/native-handoff/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: code2, state: validState }),
+      });
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toEqual({
+        idToken: 'valid-google-id-token-2',
+        accessToken: null,
+        isNewUser: false,
+      });
+
+      const replay2 = await fetch(`${baseUrl}/api/auth/native-handoff/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: code2, state: validState }),
+      });
+      expect(replay2.status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 

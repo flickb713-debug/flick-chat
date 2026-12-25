@@ -4,7 +4,7 @@ import { WifiOff } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { BottomNav } from './components/BottomNav';
 import { HomeWorkspace } from './components/HomeWorkspace';
-import { LoadingSplash } from './components/LoadingSplash';
+import { NativeGoogleLoginBridge } from './components/NativeGoogleLoginBridge';
 import {
   AddFriendModal,
   CreateGroupModal,
@@ -94,7 +94,8 @@ function pathForTab(tab: MainTab): string {
 }
 
 export default function App() {
-  const [splashDone, setSplashDone] = useState(false);
+  const isNativeGoogleBridgeRoute =
+    typeof window !== 'undefined' && window.location.pathname === '/native-google-login';
   const [authReady, setAuthReady] = useState(false);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -274,12 +275,6 @@ export default function App() {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, []);
-
-  // Exact 2-second Splash Screen on initial app launch
-  useEffect(() => {
-    const timer = window.setTimeout(() => setSplashDone(true), 2000);
-    return () => window.clearTimeout(timer);
   }, []);
 
   // URL Routing
@@ -551,8 +546,42 @@ export default function App() {
       await initializeSupabaseFromRuntime();
       logSafeStartupConfigDiagnostics();
 
-      unsubscribeDeepLink = await subscribeDeepLinkAuthCallback(async () => {
+      unsubscribeDeepLink = await subscribeDeepLinkAuthCallback(async (rawUrl) => {
         if (!mounted || !firebaseAuth) return;
+        try {
+          const parsed = new URL(rawUrl);
+          const handoffCode = parsed.searchParams.get('code');
+          const handoffState = parsed.searchParams.get('state');
+          if (handoffCode && handoffState) {
+            pendingAuthSuccessRef.current = true;
+            setPendingAuthSuccess(true);
+            try {
+              const completed = await api.completeNativeBrowserGoogleAuth(handoffCode, handoffState);
+              if (!mounted) return;
+              setRedirectPendingLink(null);
+              setRedirectAuthError(null);
+              setRedirectSuccessKind(completed.isNewUser ? 'signup' : 'login');
+              setProfile(completed.profile);
+              setSessionUserId(completed.profile.id);
+              await loadWorkspaceData(completed.profile.id);
+            } catch (err) {
+              if (!mounted) return;
+              pendingAuthSuccessRef.current = false;
+              setPendingAuthSuccess(false);
+              if (err instanceof api.AuthAccountConflictError && err.kind === 'link_google_to_password') {
+                setRedirectPendingLink(err);
+                setRedirectAuthError(err.message);
+              } else {
+                setRedirectAuthError(
+                  err instanceof Error ? err.message : 'Unable to finish Google sign-in.'
+                );
+              }
+            }
+            return;
+          }
+        } catch {
+          // Non-URL or redirect fallback
+        }
         const redirectRes = await api.consumeGoogleRedirectResult();
         if (redirectRes && mounted) {
           if (redirectRes.conflict) {
@@ -1796,9 +1825,13 @@ export default function App() {
     void refreshShardsState();
   }, [refreshShardsState]);
 
-  // Show cinematic 2-second splash until both splash timer and initial auth check settle
-  if (!splashDone || !authReady) {
-    return <LoadingSplash reducedMotion={motionPrefs.reducedMotion} />;
+  if (isNativeGoogleBridgeRoute) {
+    return <NativeGoogleLoginBridge />;
+  }
+
+  // Keep seamless #050505 canvas while Firebase checks existing session (no redundant 2nd splash screen)
+  if (!authReady) {
+    return <div className="fixed inset-0 bg-[#050505]" aria-hidden="true" />;
   }
 
   if (!profile || pendingAuthSuccess) {

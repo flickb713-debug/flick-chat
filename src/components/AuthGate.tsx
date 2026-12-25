@@ -51,6 +51,7 @@ import {
   signInWithEmail,
   signInWithGoogle,
   signUpWithEmail,
+  startNativeBrowserGoogleAuth,
   type AuthConflictKind,
 } from '../services/flickApi';
 import { consumeSwitchAccountHint } from './SwitchAccountModal';
@@ -165,6 +166,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [checkingStepEmail, setCheckingStepEmail] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [offerBrowserGoogle, setOfferBrowserGoogle] = useState(false);
   const [retryingBackend, setRetryingBackend] = useState(false);
   const [connectivityError, setConnectivityError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(initialAuthError);
@@ -720,11 +722,23 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     }
   };
 
+  const handleGoogleBrowserFallback = async () => {
+    setError(null);
+    setInfoMsg('Opening Google sign-in in your browser. After signing in, return to FLICK CHAT.');
+    try {
+      await startNativeBrowserGoogleAuth();
+    } catch (err) {
+      setInfoMsg(null);
+      setError(err instanceof Error ? err.message : 'Unable to open browser for Google sign-in.');
+    }
+  };
+
   const handleGoogleAuth = async () => {
     if (submitLockRef.current || submitting || googleLoading) return;
     setError(null);
     setConflictKind(null);
     setInfoMsg(null);
+    setOfferBrowserGoogle(false);
     let readyNow = backendReady;
     if (!readyNow) {
       await initializeSupabaseFromRuntime(true);
@@ -767,8 +781,18 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       const rawMsg = err instanceof Error ? err.message : String(err ?? '');
       if (rawMsg === 'Google sign-in was cancelled.') {
         setError(null);
-        setInfoMsg('Google sign-in was cancelled. Tap "Continue with Google" to try again or sign in with Email.');
+        if (isNativeAndroid()) {
+          setOfferBrowserGoogle(true);
+          setInfoMsg(
+            'Google sign-in did not finish in Android. Tap "Continue in Browser" below to sign in smoothly with Google.'
+          );
+        } else {
+          setInfoMsg('Google sign-in was cancelled. Tap "Continue with Google" to try again or sign in with Email.');
+        }
       } else {
+        if (isNativeAndroid()) {
+          setOfferBrowserGoogle(true);
+        }
         setError(rawMsg || 'Google sign-in failed. Please try again.');
       }
     } finally {
@@ -1072,6 +1096,16 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                           Cancel Linking
                         </button>
                       )}
+                      {offerBrowserGoogle && (
+                        <button
+                          type="button"
+                          onClick={() => void handleGoogleBrowserFallback()}
+                          className="min-h-[32px] px-3 rounded-lg bg-white text-black hover:bg-[#EAEAEA] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Globe className="w-3.5 h-3.5" />
+                          <span>Continue in Browser</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1085,9 +1119,19 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 {infoMsg && (
                   <div
                     role="status"
-                    className="rounded-2xl border border-white/15 bg-white/[0.06] px-3.5 py-2.5 text-xs text-white"
+                    className="rounded-2xl border border-white/15 bg-white/[0.06] px-3.5 py-2.5 text-xs text-white space-y-2"
                   >
-                    {infoMsg}
+                    <p>{infoMsg}</p>
+                    {offerBrowserGoogle && (
+                      <button
+                        type="button"
+                        onClick={() => void handleGoogleBrowserFallback()}
+                        className="min-h-[32px] px-3 rounded-lg bg-white text-black hover:bg-[#EAEAEA] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Globe className="w-3.5 h-3.5" />
+                        <span>Continue in Browser</span>
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -1272,6 +1316,37 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                           </button>
                         )}
                       </div>
+                    )}
+                    {offerBrowserGoogle && (
+                      <div className="flex flex-wrap gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleGoogleBrowserFallback()}
+                          className="min-h-[30px] px-3 rounded-lg bg-white text-black hover:bg-[#EAEAEA] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Globe className="w-3.5 h-3.5" />
+                          <span>Continue in Browser</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {infoMsg && (
+                  <div
+                    role="status"
+                    className="rounded-2xl border border-white/15 bg-white/[0.06] px-3.5 py-2.5 text-xs text-white space-y-2"
+                  >
+                    <p>{infoMsg}</p>
+                    {offerBrowserGoogle && (
+                      <button
+                        type="button"
+                        onClick={() => void handleGoogleBrowserFallback()}
+                        className="min-h-[30px] px-3 rounded-lg bg-white text-black hover:bg-[#EAEAEA] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Globe className="w-3.5 h-3.5" />
+                        <span>Continue in Browser</span>
+                      </button>
                     )}
                   </div>
                 )}
