@@ -6,6 +6,10 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: write
+
 jobs:
   build-android-debug:
     runs-on: ubuntu-latest
@@ -131,10 +135,17 @@ jobs:
           echo "$SDK_ROOT/build-tools/37.0.0" >> "$GITHUB_PATH"
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
+      - name: Clean Stale APK Outputs
+        run: |
+          rm -rf android/app/build/outputs/apk/ debug-apk/ release-apk/
+          find . -type f -name "*.apk" -not -path "./node_modules/*" -delete
+
       - name: Build Debug Android APK
+        env:
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
         run: |
           chmod +x android/gradlew
-          ./android/gradlew -p android assembleDebug --no-daemon --stacktrace
+          ./android/gradlew -p android clean assembleDebug --no-daemon --stacktrace
 
       - name: Package & Verify Debug Flick-chat.apk
         shell: bash
@@ -145,6 +156,7 @@ jobs:
           test -n "$APK_SRC"
           test -s "$APK_SRC"
           cp "$APK_SRC" debug-apk/Flick-chat.apk
+          rm -rf android/app/build/outputs/apk/
           unzip -tq debug-apk/Flick-chat.apk
 
           BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/37.0.0"
@@ -156,7 +168,27 @@ jobs:
               exit 1
             fi
           fi
+
+          REMAINING_APKS=$(find . -type f -name "*.apk" -not -path "./node_modules/*" | wc -l)
+          if [ "$REMAINING_APKS" -ne 1 ]; then
+            echo "ERROR: Expected only debug-apk/Flick-chat.apk, found $REMAINING_APKS APKs"
+            exit 1
+          fi
           ls -lh debug-apk/Flick-chat.apk
+
+      - name: Delete Previous APK Artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          if command -v gh >/dev/null 2>&1; then
+            ARTIFACT_IDS=$(gh api "repos/${{ github.repository }}/actions/artifacts?per_page=100" --jq '.artifacts[] | select(.name == "FLICK-CHAT-DEBUG-APK" or .name == "Flick-chat.apk") | .id' 2>/dev/null)
+            for AID in $ARTIFACT_IDS; do
+              echo "Deleting previous APK artifact ID $AID..."
+              gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$AID" >/dev/null 2>&1 || true
+            done
+          fi
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4

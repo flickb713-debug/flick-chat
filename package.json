@@ -13,6 +13,7 @@
     "test": "vitest run",
     "backfill:claims": "tsx scripts/backfill-firebase-role-claim.ts",
     "cap:sync": "npm run build && npx cap sync android",
+    "apk:clean": "rm -rf debug-apk release-apk android/app/build/outputs/apk android/app/build android/build && find . -type f -name '*.apk' -not -path './node_modules/*' -delete",
     "android:open": "npx cap open android"
   },
   "dependencies": {
