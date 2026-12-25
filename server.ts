@@ -1237,7 +1237,11 @@ export function createApiRouter(
     let verifiedUser: VerifiedFirebaseUser;
     try {
       verifiedUser = await verifier(firebaseIdToken);
-    } catch {
+    } catch (err) {
+      console.warn(
+        '[FLICK Auth] native-handoff token verification failed:',
+        err instanceof Error ? err.message : 'unknown'
+      );
       res.status(401).json({ error: 'Unable to verify Google sign-in session.' });
       return;
     }
@@ -1246,6 +1250,7 @@ export function createApiRouter(
     if (!idToken && !accessToken) {
       const adminState = resolveAdminCredentialState();
       if (!adminState.hasCredential) {
+        console.warn('[FLICK Auth] native-handoff missing OAuth token and Admin SDK credential.');
         res.status(400).json({
           error: 'Google OAuth token was missing after redirect. Please retry using popup sign-in.',
         });
@@ -1260,7 +1265,11 @@ export function createApiRouter(
           return;
         }
         customToken = await adminClient.createCustomToken(verifiedUser.uid);
-      } catch {
+      } catch (err) {
+        console.warn(
+          '[FLICK Auth] native-handoff createCustomToken failed:',
+          err instanceof Error ? err.message : 'unknown'
+        );
         res.status(500).json({ error: 'Unable to mint sign-in handoff token.' });
         return;
       }
@@ -2991,6 +3000,130 @@ async function runStartupLiveAuthVerification(): Promise<void> {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  const firebaseProjectId =
+    process.env.VITE_FIREBASE_PROJECT_ID?.trim() ||
+    process.env.FIREBASE_PROJECT_ID?.trim() ||
+    loadDefaultFirebaseProjectId();
+  const firebaseAuthUpstreamOrigin = `https://${firebaseProjectId}.firebaseapp.com`;
+
+  // Official same-origin reverse proxy for Firebase Auth helpers (/__/auth/* and /__/firebase/*)
+  // Enables first-party storage/cookies for signInWithRedirect on custom domains once the
+  // custom domain handler URI is registered in Google Cloud Console OAuth settings.
+  app.use(
+    ['/__/auth', '/__/firebase'],
+    express.raw({ type: '*/*', limit: '2mb' }),
+    async (req: Request, res: Response) => {
+      const method = req.method.toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD' && method !== 'POST' && method !== 'OPTIONS') {
+        res.status(405).json({ error: 'Method not allowed.' });
+        return;
+      }
+      const rawUrl = req.originalUrl || req.url || '';
+      const qIndex = rawUrl.indexOf('?');
+      const pathname = qIndex >= 0 ? rawUrl.slice(0, qIndex) : rawUrl;
+      let decodedPath = pathname;
+      try {
+        decodedPath = decodeURIComponent(pathname);
+      } catch {
+        res.status(400).send('Invalid path encoding.');
+        return;
+      }
+      if (
+        (!decodedPath.startsWith('/__/auth/') &&
+          decodedPath !== '/__/auth' &&
+          !decodedPath.startsWith('/__/firebase/') &&
+          decodedPath !== '/__/firebase') ||
+        decodedPath.includes('..') ||
+        decodedPath.includes('\\')
+      ) {
+        res.status(400).send('Invalid auth helper path.');
+        return;
+      }
+
+      const targetUrl = new URL(rawUrl, firebaseAuthUpstreamOrigin);
+      if (targetUrl.origin !== firebaseAuthUpstreamOrigin) {
+        res.status(400).send('Invalid proxy target.');
+        return;
+      }
+
+      const forwardHeaders = new Headers();
+      const allowedReqHeaders = [
+        'accept',
+        'accept-language',
+        'content-type',
+        'cookie',
+        'origin',
+        'referer',
+        'user-agent',
+        'x-requested-with',
+      ];
+      for (const h of allowedReqHeaders) {
+        const val = req.headers[h];
+        if (typeof val === 'string' && val) {
+          forwardHeaders.set(h, val);
+        } else if (Array.isArray(val) && val.length > 0) {
+          forwardHeaders.set(h, val.join(', '));
+        }
+      }
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12_000);
+      try {
+        const hasBody = method !== 'GET' && method !== 'HEAD' && Buffer.isBuffer(req.body) && req.body.length > 0;
+        const upstream = await fetch(targetUrl.toString(), {
+          method,
+          headers: forwardHeaders,
+          body: hasBody ? req.body : undefined,
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+
+        res.status(upstream.status);
+        const hopByHop = new Set([
+          'connection',
+          'keep-alive',
+          'transfer-encoding',
+          'content-encoding',
+          'content-length',
+          'proxy-authenticate',
+          'proxy-authorization',
+          'te',
+          'trailer',
+          'upgrade',
+          'set-cookie',
+        ]);
+        upstream.headers.forEach((val, key) => {
+          if (!hopByHop.has(key.toLowerCase())) {
+            res.setHeader(key, val);
+          }
+        });
+        const setCookies =
+          typeof (upstream.headers as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+            ? (upstream.headers as { getSetCookie: () => string[] }).getSetCookie()
+            : [];
+        if (setCookies.length > 0) {
+          res.setHeader('Set-Cookie', setCookies);
+        }
+
+        if (method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const buf = Buffer.from(await upstream.arrayBuffer());
+        res.send(buf);
+      } catch (err) {
+        console.warn(
+          '[FLICK Auth] Firebase auth helper proxy failed:',
+          pathname,
+          err instanceof Error ? err.message : 'unknown'
+        );
+        res.status(502).send('Authentication helper temporarily unavailable.');
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  );
 
   app.use('/api', createApiRouter());
 

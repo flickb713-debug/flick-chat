@@ -11,14 +11,35 @@ import {
 } from 'firebase/auth';
 import { ExternalLink, Loader2, CheckCircle2, AlertCircle, RotateCcw } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
-import { firebaseAuth, googleAuthProvider } from '../lib/firebase';
+import {
+  firebaseAuth,
+  firebaseConfig,
+  googleAuthProvider,
+  waitForFirebaseAuthReady,
+} from '../lib/firebase';
 import { submitNativeBrowserGoogleHandoff } from '../services/flickApi';
 
 const STATE_STORAGE_KEY = 'flick_native_browser_bridge_state';
-const REDIRECT_PENDING_KEY = 'flick_native_browser_bridge_redirect_pending';
+const ATTEMPT_STORAGE_KEY = 'flick_native_browser_bridge_attempt';
+const ATTEMPT_TTL_MS = 10 * 60 * 1000;
+
+interface BridgeAttempt {
+  mode: 'popup' | 'redirect';
+  state: string;
+  startedAt: number;
+}
 
 function isValidStateToken(val: string | null): val is string {
   return typeof val === 'string' && /^[A-Za-z0-9_-]{32,128}$/.test(val);
+}
+
+function logBridgeDiag(step: string, details: Record<string, unknown> = {}) {
+  console.info(`[FLICK GoogleAuth][Bridge] ${step}`, {
+    origin: typeof window !== 'undefined' ? window.location.origin : 'unknown',
+    authDomain: firebaseConfig.authDomain,
+    projectId: firebaseConfig.projectId,
+    ...details,
+  });
 }
 
 function saveBridgeState(state: string) {
@@ -50,53 +71,82 @@ function readBridgeState(): string | null {
   return null;
 }
 
-function clearBridgeState() {
+function clearBridgeStorage() {
   try {
     window.sessionStorage.removeItem(STATE_STORAGE_KEY);
-    window.sessionStorage.removeItem(REDIRECT_PENDING_KEY);
+    window.sessionStorage.removeItem(ATTEMPT_STORAGE_KEY);
   } catch {
     // Ignore storage errors
   }
   try {
     window.localStorage.removeItem(STATE_STORAGE_KEY);
-    window.localStorage.removeItem(REDIRECT_PENDING_KEY);
+    window.localStorage.removeItem(ATTEMPT_STORAGE_KEY);
   } catch {
     // Ignore storage errors
   }
 }
 
-function markRedirectPending() {
+function saveAttempt(attempt: BridgeAttempt) {
+  const raw = JSON.stringify(attempt);
   try {
-    window.sessionStorage.setItem(REDIRECT_PENDING_KEY, '1');
+    window.sessionStorage.setItem(ATTEMPT_STORAGE_KEY, raw);
   } catch {
     // Ignore storage errors
   }
   try {
-    window.localStorage.setItem(REDIRECT_PENDING_KEY, '1');
+    window.localStorage.setItem(ATTEMPT_STORAGE_KEY, raw);
   } catch {
     // Ignore storage errors
   }
 }
 
-function consumeRedirectPending(): boolean {
-  let pending = false;
+function consumeAttempt(): BridgeAttempt | null {
+  let raw: string | null = null;
   try {
-    if (window.sessionStorage.getItem(REDIRECT_PENDING_KEY) === '1') {
-      pending = true;
-      window.sessionStorage.removeItem(REDIRECT_PENDING_KEY);
-    }
+    raw = window.sessionStorage.getItem(ATTEMPT_STORAGE_KEY);
+    window.sessionStorage.removeItem(ATTEMPT_STORAGE_KEY);
   } catch {
     // Ignore storage errors
   }
   try {
-    if (window.localStorage.getItem(REDIRECT_PENDING_KEY) === '1') {
-      pending = true;
-      window.localStorage.removeItem(REDIRECT_PENDING_KEY);
-    }
+    const localRaw = window.localStorage.getItem(ATTEMPT_STORAGE_KEY);
+    window.localStorage.removeItem(ATTEMPT_STORAGE_KEY);
+    if (!raw) raw = localRaw;
   } catch {
     // Ignore storage errors
   }
-  return pending;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<BridgeAttempt>;
+    if (
+      (parsed.mode === 'popup' || parsed.mode === 'redirect') &&
+      typeof parsed.state === 'string' &&
+      typeof parsed.startedAt === 'number' &&
+      Date.now() - parsed.startedAt >= 0 &&
+      Date.now() - parsed.startedAt <= ATTEMPT_TTL_MS
+    ) {
+      return {
+        mode: parsed.mode,
+        state: parsed.state,
+        startedAt: parsed.startedAt,
+      };
+    }
+  } catch {
+    // Ignore malformed storage data
+  }
+  return null;
+}
+
+function extractAuthErrorCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' && code.trim()) return code.trim();
+  }
+  return '';
+}
+
+function isGoogleUser(user: FirebaseUser | null | undefined): user is FirebaseUser {
+  return Boolean(user && user.providerData.some((p) => p.providerId === 'google.com'));
 }
 
 export const NativeGoogleLoginBridge: React.FC = () => {
@@ -119,6 +169,31 @@ export const NativeGoogleLoginBridge: React.FC = () => {
   const [deepLinkUrl, setDeepLinkUrl] = useState<string | null>(null);
   const finalizedRef = useRef(false);
 
+  const waitForRestoredGoogleUser = async (timeoutMs = 4000): Promise<FirebaseUser | null> => {
+    if (!firebaseAuth) return null;
+    await waitForFirebaseAuthReady();
+    if (isGoogleUser(firebaseAuth.currentUser)) {
+      return firebaseAuth.currentUser;
+    }
+    return new Promise((resolve) => {
+      if (!firebaseAuth) {
+        resolve(null);
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        unsub();
+        resolve(isGoogleUser(firebaseAuth?.currentUser) ? firebaseAuth.currentUser : null);
+      }, timeoutMs);
+      const unsub = onAuthStateChanged(firebaseAuth, (u) => {
+        if (isGoogleUser(u)) {
+          window.clearTimeout(timer);
+          unsub();
+          resolve(u);
+        }
+      });
+    });
+  };
+
   const finalizeWithTokens = async (
     user: FirebaseUser,
     activeState: string,
@@ -128,7 +203,14 @@ export const NativeGoogleLoginBridge: React.FC = () => {
   ) => {
     if (finalizedRef.current) return;
     finalizedRef.current = true;
+    setStatus('working');
     setStatusLabel('Returning to FLICK CHAT...');
+    logBridgeDiag('submitting-handoff', {
+      uid: user.uid,
+      hasIdToken: Boolean(idToken),
+      hasAccessToken: Boolean(accessToken),
+      isNewUser,
+    });
     const firebaseIdToken = await user.getIdToken();
     const code = await submitNativeBrowserGoogleHandoff({
       state: activeState,
@@ -141,7 +223,8 @@ export const NativeGoogleLoginBridge: React.FC = () => {
     setSignedInEmail(user.email || null);
     setDeepLinkUrl(returnUrl);
     setStatus('done');
-    clearBridgeState();
+    clearBridgeStorage();
+    logBridgeDiag('handoff-ready', { uid: user.uid });
     window.location.href = returnUrl;
   };
 
@@ -156,62 +239,64 @@ export const NativeGoogleLoginBridge: React.FC = () => {
   useEffect(() => {
     if (!firebaseAuth || !stateToken) return;
     let cancelled = false;
-    const wasRedirecting = consumeRedirectPending();
-    if (wasRedirecting) {
+    const pendingAttempt = consumeAttempt();
+
+    if (pendingAttempt) {
       setStatus('working');
       setStatusLabel('Finishing Google sign-in...');
-    }
-
-    const waitForRestoredGoogleUser = (): Promise<FirebaseUser | null> =>
-      new Promise((resolve) => {
-        if (!firebaseAuth) {
-          resolve(null);
-          return;
-        }
-        const existing = firebaseAuth.currentUser;
-        if (existing && existing.providerData.some((p) => p.providerId === 'google.com')) {
-          resolve(existing);
-          return;
-        }
-        const timer = window.setTimeout(() => {
-          unsub();
-          resolve(null);
-        }, 2500);
-        const unsub = onAuthStateChanged(firebaseAuth, (u) => {
-          if (u && u.providerData.some((p) => p.providerId === 'google.com')) {
-            window.clearTimeout(timer);
-            unsub();
-            resolve(u);
-          }
-        });
+      logBridgeDiag('mount-resume-attempt', {
+        mode: pendingAttempt.mode,
+        elapsedMs: Date.now() - pendingAttempt.startedAt,
       });
+    }
 
     void (async () => {
       try {
+        await waitForFirebaseAuthReady();
+        if (cancelled) return;
+
         const res = await getRedirectResult(firebaseAuth);
         if (cancelled) return;
+
         if (res) {
-          setStatus('working');
+          logBridgeDiag('redirect-result-success', {
+            uid: res.user.uid,
+            providers: res.user.providerData.map((p) => p.providerId),
+          });
           await finalizeCredential(res, stateToken);
           return;
         }
-        if (wasRedirecting) {
-          const restored = await waitForRestoredGoogleUser();
+
+        if (pendingAttempt) {
+          logBridgeDiag('redirect-result-null-after-attempt', {
+            mode: pendingAttempt.mode,
+            hasCurrentUser: Boolean(firebaseAuth.currentUser),
+          });
+          const restored = await waitForRestoredGoogleUser(4000);
           if (cancelled) return;
           if (restored) {
+            logBridgeDiag('restored-google-user-after-reload', {
+              uid: restored.uid,
+              mode: pendingAttempt.mode,
+            });
             await finalizeWithTokens(restored, stateToken, null, null, false);
             return;
           }
           setStatus('error');
           setErrorMsg(
-            'Chrome did not return the Google sign-in session after redirect. Tap "Try Again" to sign in using a popup window.'
+            pendingAttempt.mode === 'popup'
+              ? 'Chrome reloaded this tab while returning from Google, and no sign-in session was persisted. Tap "Try Again" and keep popups allowed for this site.'
+              : 'Chrome did not return the Google sign-in session after redirect (cross-site cookie/storage restriction). Tap "Try Again" to sign in again.'
           );
         }
       } catch (err) {
         if (cancelled) return;
         finalizedRef.current = false;
+        const code = extractAuthErrorCode(err);
+        const msg = err instanceof Error ? err.message : 'Unable to complete Google sign-in.';
+        logBridgeDiag('mount-error', { code, message: msg });
         setStatus('error');
-        setErrorMsg(err instanceof Error ? err.message : 'Unable to complete Google sign-in.');
+        setErrorMsg(code ? `${msg} (${code})` : msg);
       }
     })();
 
@@ -226,38 +311,57 @@ export const NativeGoogleLoginBridge: React.FC = () => {
     setErrorMsg(null);
     setStatus('working');
     setStatusLabel('Waiting for Google account...');
+    saveBridgeState(stateToken);
+    saveAttempt({ mode: 'popup', state: stateToken, startedAt: Date.now() });
+    logBridgeDiag('starting-popup');
+
     try {
       const result = await signInWithPopup(firebaseAuth, googleAuthProvider);
+      logBridgeDiag('popup-success', { uid: result.user.uid });
       await finalizeCredential(result, stateToken);
     } catch (err) {
-      const code = typeof (err as { code?: unknown })?.code === 'string'
-        ? (err as { code: string }).code
-        : '';
+      const code = extractAuthErrorCode(err);
+      const msg = err instanceof Error ? err.message : 'Google sign-in failed. Please try again.';
+      logBridgeDiag('popup-error', { code, message: msg });
+
       if (code === 'auth/popup-blocked') {
         try {
           setStatusLabel('Redirecting to Google...');
-          markRedirectPending();
+          saveAttempt({ mode: 'redirect', state: stateToken, startedAt: Date.now() });
+          logBridgeDiag('falling-back-to-redirect');
           await signInWithRedirect(firebaseAuth, googleAuthProvider);
           return;
         } catch (redirErr) {
-          clearBridgeState();
-          saveBridgeState(stateToken);
+          consumeAttempt();
+          const redirCode = extractAuthErrorCode(redirErr);
+          const redirMsg =
+            redirErr instanceof Error ? redirErr.message : 'Unable to start Google sign-in.';
+          logBridgeDiag('redirect-start-error', { code: redirCode, message: redirMsg });
           setStatus('error');
-          setErrorMsg(
-            redirErr instanceof Error ? redirErr.message : 'Unable to start Google sign-in.'
-          );
+          setErrorMsg(redirCode ? `${redirMsg} (${redirCode})` : redirMsg);
           return;
         }
       }
+
+      // Check if Firebase actually finished signing the user in before the tab closed
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        const restored = await waitForRestoredGoogleUser(1500);
+        if (restored) {
+          logBridgeDiag('recovered-after-popup-close', { uid: restored.uid });
+          await finalizeWithTokens(restored, stateToken, null, null, false);
+          return;
+        }
+        consumeAttempt();
         setStatus('error');
         setErrorMsg(
-          'The Google sign-in window closed before finishing. Allow popups in Chrome or tap "Try Again".'
+          `The Google sign-in window closed before finishing (${code}). Allow popups in Chrome or tap "Try Again".`
         );
         return;
       }
+
+      consumeAttempt();
       setStatus('error');
-      setErrorMsg(err instanceof Error ? err.message : 'Google sign-in failed. Please try again.');
+      setErrorMsg(code ? `${msg} (${code})` : msg);
     }
   };
 

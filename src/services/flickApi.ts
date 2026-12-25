@@ -885,7 +885,13 @@ export async function signInWithGoogle(): Promise<{
   } catch (err) {
     if (err instanceof AuthAccountConflictError) throw err;
     if (err instanceof FirebaseError) {
+      console.error('[FLICK GoogleAuth] Web popup sign-in error:', {
+        code: err.code,
+        message: err.message,
+        origin: typeof window !== 'undefined' ? window.location.origin : 'unknown',
+      });
       if (err.code === 'auth/popup-blocked') {
+        markWebGoogleRedirectPending('redirect');
         await signInWithRedirect(auth, googleAuthProvider);
         return { profile: null, isNewUser: false, redirecting: true };
       }
@@ -908,6 +914,57 @@ export async function signInWithGoogle(): Promise<{
   }
 }
 
+const WEB_GOOGLE_REDIRECT_PENDING_KEY = 'flick_web_google_redirect_pending';
+const WEB_GOOGLE_REDIRECT_TTL_MS = 10 * 60 * 1000;
+
+function markWebGoogleRedirectPending(mode: 'popup' | 'redirect'): void {
+  if (typeof window === 'undefined') return;
+  const payload = JSON.stringify({ mode, startedAt: Date.now() });
+  try {
+    window.sessionStorage.setItem(WEB_GOOGLE_REDIRECT_PENDING_KEY, payload);
+  } catch {
+    // Ignore storage errors
+  }
+  try {
+    window.localStorage.setItem(WEB_GOOGLE_REDIRECT_PENDING_KEY, payload);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function consumeWebGoogleRedirectPending(): { mode: 'popup' | 'redirect'; startedAt: number } | null {
+  if (typeof window === 'undefined') return null;
+  let raw: string | null = null;
+  try {
+    raw = window.sessionStorage.getItem(WEB_GOOGLE_REDIRECT_PENDING_KEY);
+    window.sessionStorage.removeItem(WEB_GOOGLE_REDIRECT_PENDING_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+  try {
+    const localRaw = window.localStorage.getItem(WEB_GOOGLE_REDIRECT_PENDING_KEY);
+    window.localStorage.removeItem(WEB_GOOGLE_REDIRECT_PENDING_KEY);
+    if (!raw) raw = localRaw;
+  } catch {
+    // Ignore storage errors
+  }
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { mode?: unknown; startedAt?: unknown };
+    if (
+      (parsed.mode === 'popup' || parsed.mode === 'redirect') &&
+      typeof parsed.startedAt === 'number' &&
+      Date.now() - parsed.startedAt >= 0 &&
+      Date.now() - parsed.startedAt <= WEB_GOOGLE_REDIRECT_TTL_MS
+    ) {
+      return { mode: parsed.mode, startedAt: parsed.startedAt };
+    }
+  } catch {
+    // Ignore malformed value
+  }
+  return null;
+}
+
 export async function consumeGoogleRedirectResult(): Promise<{
   user: FirebaseUser | null;
   isNewUser: boolean;
@@ -915,15 +972,51 @@ export async function consumeGoogleRedirectResult(): Promise<{
   errorMessage?: string;
 } | null> {
   if (!firebaseAuth) return null;
+  const pendingRedirect = consumeWebGoogleRedirectPending();
   try {
+    if (typeof firebaseAuth.authStateReady === 'function') {
+      await firebaseAuth.authStateReady().catch(() => {});
+    }
     const result = await getRedirectResult(firebaseAuth);
-    if (!result) return null;
-    const info = getAdditionalUserInfo(result);
-    return {
-      user: result.user,
-      isNewUser: Boolean(info?.isNewUser),
-    };
+    if (result) {
+      console.info('[FLICK GoogleAuth] Web redirect result received:', {
+        uid: result.user.uid,
+        hadPendingFlag: Boolean(pendingRedirect),
+      });
+      const info = getAdditionalUserInfo(result);
+      return {
+        user: result.user,
+        isNewUser: Boolean(info?.isNewUser),
+      };
+    }
+
+    if (pendingRedirect) {
+      const current = firebaseAuth.currentUser;
+      const isGoogle = Boolean(
+        current && current.providerData.some((p) => p.providerId === 'google.com')
+      );
+      console.warn('[FLICK GoogleAuth] getRedirectResult returned null after redirect attempt:', {
+        mode: pendingRedirect.mode,
+        hasCurrentUser: Boolean(current),
+        isGoogleUser: isGoogle,
+        origin: typeof window !== 'undefined' ? window.location.origin : 'unknown',
+      });
+      if (current && isGoogle) {
+        return { user: current, isNewUser: false };
+      }
+      return {
+        user: null,
+        isNewUser: false,
+        errorMessage:
+          'Google sign-in did not return a session after redirecting back. Please allow popups/cookies in this browser and tap "Continue with Google" again.',
+      };
+    }
+    return null;
   } catch (err) {
+    console.error('[FLICK GoogleAuth] Web redirect completion error:', {
+      code: err instanceof FirebaseError ? err.code : 'unknown',
+      message: err instanceof Error ? err.message : String(err),
+    });
     if (
       err instanceof FirebaseError &&
       err.code === 'auth/account-exists-with-different-credential'
@@ -948,7 +1041,10 @@ export async function consumeGoogleRedirectResult(): Promise<{
     return {
       user: null,
       isNewUser: false,
-      errorMessage: formatFirebaseAuthError(err),
+      errorMessage:
+        err instanceof FirebaseError
+          ? `${formatFirebaseAuthError(err)} (${err.code})`
+          : formatFirebaseAuthError(err),
     };
   }
 }

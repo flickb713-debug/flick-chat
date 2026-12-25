@@ -2,9 +2,12 @@ import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import { getAnalytics, isSupported as isAnalyticsSupported } from 'firebase/analytics';
 import {
   browserLocalPersistence,
+  browserPopupRedirectResolver,
+  browserSessionPersistence,
   getAuth,
   GoogleAuthProvider,
-  setPersistence,
+  indexedDBLocalPersistence,
+  initializeAuth,
   type Auth,
 } from 'firebase/auth';
 import defaultFirebaseConfig from '../../firebase-applet-config.json';
@@ -39,12 +42,34 @@ export const firebaseApp: FirebaseApp | null = isFirebaseConfigured
     : initializeApp(firebaseConfig)
   : null;
 
-export const firebaseAuth: Auth | null = firebaseApp ? getAuth(firebaseApp) : null;
+function createFirebaseAuth(app: FirebaseApp): Auth {
+  if (typeof window === 'undefined') {
+    return getAuth(app);
+  }
+  try {
+    return initializeAuth(app, {
+      persistence: [
+        indexedDBLocalPersistence,
+        browserLocalPersistence,
+        browserSessionPersistence,
+      ],
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch {
+    // Already initialized (e.g. HMR or secondary import)
+    return getAuth(app);
+  }
+}
 
-if (firebaseAuth && typeof window !== 'undefined') {
-  void setPersistence(firebaseAuth, browserLocalPersistence).catch(() => {
-    // Fallback to default persistence in restricted WebViews
-  });
+export const firebaseAuth: Auth | null = firebaseApp ? createFirebaseAuth(firebaseApp) : null;
+
+export async function waitForFirebaseAuthReady(): Promise<void> {
+  if (!firebaseAuth || typeof firebaseAuth.authStateReady !== 'function') return;
+  try {
+    await firebaseAuth.authStateReady();
+  } catch (err) {
+    console.warn('[FLICK GoogleAuth] authStateReady warning:', err);
+  }
 }
 
 if (firebaseApp && typeof window !== 'undefined' && firebaseConfig.measurementId) {

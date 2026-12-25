@@ -614,7 +614,10 @@ export default function App() {
             await loadWorkspaceData(synced.profile.id);
           } catch (err) {
             if (mounted) {
-              setGlobalNotice(api.formatWorkspaceAuthError(err, claimErrorNotice));
+              const formatted = api.formatWorkspaceAuthError(err, claimErrorNotice);
+              console.error('[FLICK GoogleAuth] Backend session sync failed in onAuthStateChanged:', formatted);
+              setGlobalNotice(formatted);
+              setRedirectAuthError(formatted);
             }
           } finally {
             if (mounted) setAuthReady(true);
@@ -623,6 +626,24 @@ export default function App() {
       } else {
         window.clearTimeout(readySafetyTimer);
         if (mounted) setAuthReady(true);
+      }
+
+      if (firebaseAuth) {
+        const redirectRes = await api.consumeGoogleRedirectResult();
+        if (redirectRes && mounted) {
+          if (redirectRes.conflict) {
+            setRedirectPendingLink(redirectRes.conflict);
+            setRedirectAuthError(redirectRes.conflict.message);
+          } else if (redirectRes.errorMessage) {
+            pendingAuthSuccessRef.current = false;
+            setPendingAuthSuccess(false);
+            setRedirectAuthError(redirectRes.errorMessage);
+          } else if (redirectRes.user) {
+            pendingAuthSuccessRef.current = true;
+            setPendingAuthSuccess(true);
+            setRedirectSuccessKind(redirectRes.isNewUser ? 'signup' : 'login');
+          }
+        }
       }
 
       unsubscribeDeepLink = await subscribeDeepLinkAuthCallback(async (rawUrl) => {
@@ -689,27 +710,13 @@ export default function App() {
             await loadWorkspaceData(synced.profile.id);
           } catch (err) {
             if (mounted) {
-              setGlobalNotice(api.formatWorkspaceAuthError(err, null));
+              const formatted = api.formatWorkspaceAuthError(err, null);
+              setGlobalNotice(formatted);
+              setRedirectAuthError(formatted);
             }
           }
         }
       });
-
-      if (firebaseAuth) {
-        const redirectRes = await api.consumeGoogleRedirectResult();
-        if (redirectRes && mounted) {
-          if (redirectRes.conflict) {
-            setRedirectPendingLink(redirectRes.conflict);
-            setRedirectAuthError(redirectRes.conflict.message);
-          } else if (redirectRes.errorMessage) {
-            setRedirectAuthError(redirectRes.errorMessage);
-          } else if (redirectRes.user) {
-            pendingAuthSuccessRef.current = true;
-            setPendingAuthSuccess(true);
-            setRedirectSuccessKind(redirectRes.isNewUser ? 'signup' : 'login');
-          }
-        }
-      }
     };
 
     void initAuth();
