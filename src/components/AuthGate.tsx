@@ -163,6 +163,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [countryDropdownOpen, setCountryDropdownOpen] = useState(true);
 
   const [submitting, setSubmitting] = useState(false);
+  const [checkingStepEmail, setCheckingStepEmail] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [retryingBackend, setRetryingBackend] = useState(false);
   const [connectivityError, setConnectivityError] = useState<string | null>(null);
@@ -462,22 +463,30 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         setError('Please enter a valid Gmail or email address.');
         return;
       }
+      if (checkingStepEmail) return;
       const normalizedEmail = email.trim().toLowerCase();
       setEmail(normalizedEmail);
-      const existingMethods = await resolveSignInMethods(normalizedEmail);
-      if (existingMethods.length > 0) {
-        if (existingMethods.includes('google.com') && !existingMethods.includes('password')) {
-          setConflictKind('google_account_exists');
+      setCheckingStepEmail(true);
+      try {
+        const existingMethods = await resolveSignInMethods(normalizedEmail);
+        if (existingMethods.length > 0) {
+          if (existingMethods.includes('google.com') && !existingMethods.includes('password')) {
+            setConflictKind('google_account_exists');
+            setError(
+              'An account with this email already exists via Google. Tap "Continue with Google" to sign in.'
+            );
+            return;
+          }
+          setConflictKind('email_account_exists');
           setError(
-            'An account with this email already exists via Google. Tap "Continue with Google" to sign in.'
+            'An account with this email already exists. Log in with your password or reset it.'
           );
           return;
         }
-        setConflictKind('email_account_exists');
-        setError(
-          'An account with this email already exists. Log in with your password or reset it.'
-        );
-        return;
+      } catch {
+        // Proceed cleanly to step 2 if pre-check is temporarily unavailable; final submit re-verifies
+      } finally {
+        setCheckingStepEmail(false);
       }
       setConflictKind(null);
       goToStep(2);
@@ -548,7 +557,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setConflictKind(null);
     setInfoMsg(null);
 
-    if (!backendReady) {
+    let readyNow = backendReady;
+    if (!readyNow) {
+      await initializeSupabaseFromRuntime(true);
+      const refreshed = getStartupConfigDiagnostics();
+      setConfigDiag(refreshed);
+      readyNow = (refreshed.firebaseConfigured && isFirebaseConfigured) && (refreshed.supabaseConfigured || isSupabaseConfigured);
+    }
+    if (!readyNow) {
       setError('Service configuration incomplete. Check your Firebase and Supabase environment variables.');
       return;
     }
@@ -709,7 +725,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setError(null);
     setConflictKind(null);
     setInfoMsg(null);
-    if (!backendReady) {
+    let readyNow = backendReady;
+    if (!readyNow) {
+      await initializeSupabaseFromRuntime(true);
+      const refreshed = getStartupConfigDiagnostics();
+      setConfigDiag(refreshed);
+      readyNow = (refreshed.firebaseConfigured && isFirebaseConfigured) && (refreshed.supabaseConfigured || isSupabaseConfigured);
+    }
+    if (!readyNow) {
       setError('Service configuration incomplete. Check your Firebase and Supabase environment variables.');
       return;
     }
@@ -744,6 +767,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       const rawMsg = err instanceof Error ? err.message : String(err ?? '');
       if (rawMsg === 'Google sign-in was cancelled.') {
         setError(null);
+        setInfoMsg('Google sign-in was cancelled. Tap "Continue with Google" to try again or sign in with Email.');
       } else {
         setError(rawMsg || 'Google sign-in failed. Please try again.');
       }
@@ -988,6 +1012,43 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                       <span>{error}</span>
                     </div>
                     <div className="flex flex-wrap gap-2">
+                      {conflictKind === 'google_account_exists' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleGoogleAuth()}
+                          className="min-h-[32px] px-3 rounded-lg bg-white text-black hover:bg-[#EAEAEA] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <GoogleIcon />
+                          <span>Continue with Google</span>
+                        </button>
+                      )}
+                      {conflictKind === 'account_not_found' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMode('signup');
+                            setSignupStep(1);
+                            setConflictKind(null);
+                            setError(null);
+                          }}
+                          className="min-h-[32px] px-3 rounded-lg bg-white text-black hover:bg-[#EAEAEA] text-[11px] font-semibold cursor-pointer"
+                        >
+                          Create Account
+                        </button>
+                      )}
+                      {conflictKind === 'wrong_password' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMode('forgot');
+                            setConflictKind(null);
+                            setError(null);
+                          }}
+                          className="min-h-[32px] px-3 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-semibold text-white cursor-pointer"
+                        >
+                          Reset Password
+                        </button>
+                      )}
                       {error.toLowerCase().includes('retry') && (
                         <button
                           type="button"
@@ -1260,8 +1321,19 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                         </div>
                       </div>
 
-                      <button type="submit" disabled={!emailValid} className={primaryWhiteBtnClass}>
-                        <span>Continue</span>
+                      <button
+                        type="submit"
+                        disabled={!emailValid || checkingStepEmail}
+                        className={primaryWhiteBtnClass}
+                      >
+                        {checkingStepEmail ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Checking...</span>
+                          </>
+                        ) : (
+                          <span>Continue</span>
+                        )}
                       </button>
 
                       <div className="relative py-1">

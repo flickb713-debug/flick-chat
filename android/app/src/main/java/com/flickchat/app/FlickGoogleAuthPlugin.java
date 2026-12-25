@@ -105,33 +105,36 @@ public class FlickGoogleAuthPlugin extends Plugin {
                         String rawMsg = e.getMessage() != null ? e.getMessage() : "";
                         String lowerMsg = rawMsg.toLowerCase();
 
-                        boolean isConfigError = lowerMsg.contains("developer_error") ||
-                                lowerMsg.contains("10:") ||
-                                lowerMsg.contains("12500") ||
-                                lowerMsg.contains("sha") ||
-                                lowerMsg.contains("package_name") ||
-                                lowerMsg.contains("client_id");
-
-                        if (e instanceof NoCredentialException || lowerMsg.contains("cannot be combined")) {
-                            tryFallbackGoogleIdFlow(call, activity, context, credentialManager, executor, clientId);
-                            return;
-                        }
-
-                        isAuthenticating.set(false);
-
-                        if (isConfigError) {
-                            call.reject(
-                                    "Google Sign-In configuration error (Developer Error 10). Ensure your signing SHA-1 / SHA-256 fingerprint is registered in Firebase Console for package 'com.flickchat.app' and Web Client ID: " + clientId,
-                                    "CONFIGURATION_ERROR"
-                            );
-                            return;
-                        }
-
-                        if (e instanceof GetCredentialCancellationException) {
+                        if (isUserDismissedCancellation(e, lowerMsg)) {
+                            isAuthenticating.set(false);
                             call.reject("Google sign-in was cancelled.", "CANCELLED");
                             return;
                         }
 
+                        boolean isConfigError = lowerMsg.contains("developer_error") ||
+                                lowerMsg.contains("developer console") ||
+                                lowerMsg.contains("10:") ||
+                                lowerMsg.contains("12500") ||
+                                lowerMsg.contains("28444") ||
+                                lowerMsg.contains("sha") ||
+                                lowerMsg.contains("package_name") ||
+                                lowerMsg.contains("client_id");
+
+                        if (isConfigError) {
+                            // Still try fallback GoogleIdOption once in case GetSignInWithGoogleOption is blocked on debug build
+                            tryFallbackGoogleIdFlow(call, activity, context, credentialManager, executor, clientId, rawMsg);
+                            return;
+                        }
+
+                        if (e instanceof NoCredentialException ||
+                                e instanceof GetCredentialCancellationException ||
+                                lowerMsg.contains("cannot be combined") ||
+                                !lowerMsg.isEmpty()) {
+                            tryFallbackGoogleIdFlow(call, activity, context, credentialManager, executor, clientId, rawMsg);
+                            return;
+                        }
+
+                        isAuthenticating.set(false);
                         call.reject(formatCredentialError(e, clientId), mapCredentialErrorCode(e));
                     }
                 }
@@ -144,7 +147,8 @@ public class FlickGoogleAuthPlugin extends Plugin {
             Context context,
             CredentialManager credentialManager,
             Executor executor,
-            String clientId
+            String clientId,
+            String primaryErrorMsg
     ) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             isAuthenticating.set(false);
@@ -179,24 +183,53 @@ public class FlickGoogleAuthPlugin extends Plugin {
                         isAuthenticating.set(false);
                         String rawMsg = e.getMessage() != null ? e.getMessage() : "";
                         String lowerMsg = rawMsg.toLowerCase();
+                        String combinedLower = (lowerMsg + " " + (primaryErrorMsg != null ? primaryErrorMsg.toLowerCase() : "")).trim();
 
-                        boolean isConfigError = lowerMsg.contains("developer_error") ||
-                                lowerMsg.contains("10:") ||
-                                lowerMsg.contains("12500") ||
-                                lowerMsg.contains("sha") ||
-                                lowerMsg.contains("package_name") ||
-                                lowerMsg.contains("client_id");
+                        boolean isConfigError = combinedLower.contains("developer_error") ||
+                                combinedLower.contains("developer console") ||
+                                combinedLower.contains("10:") ||
+                                combinedLower.contains("12500") ||
+                                combinedLower.contains("28444") ||
+                                combinedLower.contains("sha") ||
+                                combinedLower.contains("package_name") ||
+                                combinedLower.contains("client_id");
 
                         if (isConfigError) {
                             call.reject(
-                                    "Google Sign-In configuration error (Developer Error 10). Ensure your signing SHA-1 / SHA-256 fingerprint is registered in Firebase Console for package 'com.flickchat.app' and Web Client ID: " + clientId,
+                                    "Google Sign-In configuration error (Developer Error). Register this APK's SHA-1 / SHA-256 fingerprint in Firebase Console for package 'com.flickchat.app' (Web Client ID: " + clientId + "), or sign in with Email & Password.",
                                     "CONFIGURATION_ERROR"
                             );
                             return;
                         }
 
+                        if (isUserDismissedCancellation(e, lowerMsg)) {
+                            if (primaryErrorMsg != null && !primaryErrorMsg.trim().isEmpty() && !isGenericCancelText(primaryErrorMsg.toLowerCase())) {
+                                call.reject("Google Sign-In failed: " + primaryErrorMsg.trim(), "FAILED");
+                            } else {
+                                call.reject("Google sign-in was cancelled.", "CANCELLED");
+                            }
+                            return;
+                        }
+
                         if (e instanceof GetCredentialCancellationException) {
-                            call.reject("Google sign-in was cancelled.", "CANCELLED");
+                            String detail = !rawMsg.trim().isEmpty()
+                                    ? rawMsg.trim()
+                                    : (primaryErrorMsg != null && !primaryErrorMsg.trim().isEmpty() ? primaryErrorMsg.trim() : "Play Services aborted Google sign-in");
+                            call.reject(
+                                    "Google Sign-In could not complete (" + detail + "). Try updating Google Play Services or sign in with Email & Password.",
+                                    "FAILED"
+                            );
+                            return;
+                        }
+
+                        if (e instanceof NoCredentialException &&
+                                primaryErrorMsg != null &&
+                                !primaryErrorMsg.trim().isEmpty() &&
+                                !isGenericCancelText(primaryErrorMsg.toLowerCase())) {
+                            call.reject(
+                                    "Google Sign-In failed (" + primaryErrorMsg.trim() + "). Try updating Google Play Services or sign in with Email & Password.",
+                                    "FAILED"
+                            );
                             return;
                         }
 
@@ -204,6 +237,31 @@ public class FlickGoogleAuthPlugin extends Plugin {
                     }
                 }
         );
+    }
+
+    private boolean isGenericCancelText(String lowerMsg) {
+        if (lowerMsg == null || lowerMsg.trim().isEmpty()) return true;
+        return (lowerMsg.contains("cancel") || lowerMsg.contains("dismiss"))
+                && !lowerMsg.contains("16:")
+                && !lowerMsg.contains("28444")
+                && !lowerMsg.contains("12500")
+                && !lowerMsg.contains("10:")
+                && !lowerMsg.contains("reauth")
+                && !lowerMsg.contains("developer")
+                && !lowerMsg.contains("blocked")
+                && !lowerMsg.contains("sha")
+                && !lowerMsg.contains("client")
+                && !lowerMsg.contains("network")
+                && !lowerMsg.contains("timeout")
+                && !lowerMsg.contains("matching credential")
+                && !lowerMsg.contains("cannot find");
+    }
+
+    private boolean isUserDismissedCancellation(GetCredentialException e, String lowerMsg) {
+        if (!(e instanceof GetCredentialCancellationException)) {
+            return false;
+        }
+        return isGenericCancelText(lowerMsg);
     }
 
     private void handleCredentialResult(PluginCall call, Credential credential) {

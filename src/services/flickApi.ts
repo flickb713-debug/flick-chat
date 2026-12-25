@@ -127,7 +127,9 @@ function requireFirebaseAuth() {
 export type AuthConflictKind =
   | 'google_account_exists'
   | 'email_account_exists'
-  | 'link_google_to_password';
+  | 'link_google_to_password'
+  | 'account_not_found'
+  | 'wrong_password';
 
 export class AuthAccountConflictError extends Error {
   kind: AuthConflictKind;
@@ -152,17 +154,70 @@ export class AuthAccountConflictError extends Error {
   }
 }
 
-export async function resolveSignInMethods(email: string): Promise<string[]> {
-  if (!firebaseAuth) return [];
+export interface SignInMethodsResolution {
+  methods: string[];
+  authoritative: boolean;
+  exists: boolean | null;
+}
+
+export async function resolveSignInMethodsDetailed(
+  email: string
+): Promise<SignInMethodsResolution> {
   const normalizedEmail = email.trim().toLowerCase();
-  if (!isValidEmail(normalizedEmail)) return [];
-  try {
-    const methods = await fetchSignInMethodsForEmail(firebaseAuth, normalizedEmail);
-    return Array.isArray(methods) ? methods : [];
-  } catch {
-    // Email Enumeration Protection or restricted lookup may return empty/error; fall back safely
-    return [];
+  if (!isValidEmail(normalizedEmail)) {
+    return { methods: [], authoritative: false, exists: null };
   }
+
+  if (firebaseAuth) {
+    try {
+      const methods = await fetchSignInMethodsForEmail(firebaseAuth, normalizedEmail);
+      if (Array.isArray(methods) && methods.length > 0) {
+        return { methods, authoritative: true, exists: true };
+      }
+    } catch {
+      // Fall through to backend authoritative provider check
+    }
+  }
+
+  try {
+    const res = await apiFetchWithRetry(
+      '/api/auth/resolve-providers',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ email: normalizedEmail }),
+      },
+      { retries: 0, timeoutMs: 5_000, contextLabel: 'FLICK CHAT auth check' }
+    );
+    if (!res.ok) {
+      return { methods: [], authoritative: false, exists: null };
+    }
+    const body = (await res.json().catch(() => ({}))) as {
+      authoritative?: unknown;
+      exists?: unknown;
+      providers?: unknown;
+    };
+    if (body.authoritative === true && typeof body.exists === 'boolean' && Array.isArray(body.providers)) {
+      const methods = body.providers.filter((p): p is string => typeof p === 'string' && p.length > 0);
+      return {
+        methods,
+        authoritative: true,
+        exists: body.exists,
+      };
+    }
+  } catch {
+    // Ignore transient lookup failure and fall back safely
+  }
+
+  return { methods: [], authoritative: false, exists: null };
+}
+
+export async function resolveSignInMethods(email: string): Promise<string[]> {
+  const resolved = await resolveSignInMethodsDetailed(email);
+  return resolved.methods;
 }
 
 function extractConflictEmail(err: unknown, fallbackEmail?: string | null): string {
@@ -220,7 +275,15 @@ export function formatFirebaseAuthError(err: unknown): string {
         return err.message || 'Authentication error occurred.';
     }
   }
-  return err instanceof Error ? err.message : 'Authentication error occurred.';
+  return err instanceof Error
+    ? err.message
+    : err &&
+        typeof err === 'object' &&
+        'message' in err &&
+        typeof (err as { message?: unknown }).message === 'string' &&
+        (err as { message: string }).message.trim()
+      ? (err as { message: string }).message.trim()
+      : 'Authentication error occurred.';
 }
 
 export interface UploadDiagnostics {
@@ -623,6 +686,9 @@ export async function signInWithEmail(
   }
 
   const normalizedEmail = email.trim().toLowerCase();
+  if (!isSupabaseConfigured) {
+    await initializeSupabaseFromRuntime(true);
+  }
   try {
     const credential = await signInWithEmailAndPassword(auth, normalizedEmail, password);
     const synced = await syncFirebaseSessionWithBackend(credential.user);
@@ -635,14 +701,30 @@ export async function signInWithEmail(
         err.code === 'auth/wrong-password' ||
         err.code === 'auth/user-not-found')
     ) {
-      const methods = await resolveSignInMethods(normalizedEmail);
-      if (methods.includes('google.com') && !methods.includes('password')) {
+      const resolved = await resolveSignInMethodsDetailed(normalizedEmail);
+      if (resolved.methods.includes('google.com') && !resolved.methods.includes('password')) {
         throw new AuthAccountConflictError({
           kind: 'google_account_exists',
           email: normalizedEmail,
-          existingMethods: methods,
+          existingMethods: resolved.methods,
           message:
             'This email is registered with Google. Tap "Continue with Google" to sign in.',
+        });
+      }
+      if (resolved.authoritative && resolved.exists === false) {
+        throw new AuthAccountConflictError({
+          kind: 'account_not_found',
+          email: normalizedEmail,
+          existingMethods: [],
+          message: 'No account was found for this email. Tap "Create Account" to sign up.',
+        });
+      }
+      if (resolved.authoritative && resolved.exists === true && resolved.methods.includes('password')) {
+        throw new AuthAccountConflictError({
+          kind: 'wrong_password',
+          email: normalizedEmail,
+          existingMethods: resolved.methods,
+          message: 'Incorrect password. Please try again or tap "Forgot password?" to reset it.',
         });
       }
     }
@@ -760,13 +842,20 @@ export async function signInWithGoogle(): Promise<{
       const code = typeof errObj?.code === 'string' ? errObj.code : '';
       const msg = err instanceof Error ? err.message : String(errObj?.message ?? '');
 
+      const lowerMsg = msg.toLowerCase();
       const isGenuineCancellation =
         code === 'CANCELLED' &&
-        !msg.toLowerCase().includes('developer') &&
-        !msg.toLowerCase().includes('config') &&
-        !msg.toLowerCase().includes('10:') &&
-        !msg.toLowerCase().includes('sha') &&
-        !msg.toLowerCase().includes('client');
+        !lowerMsg.includes('developer') &&
+        !lowerMsg.includes('config') &&
+        !lowerMsg.includes('10:') &&
+        !lowerMsg.includes('16:') &&
+        !lowerMsg.includes('28444') &&
+        !lowerMsg.includes('12500') &&
+        !lowerMsg.includes('reauth') &&
+        !lowerMsg.includes('blocked') &&
+        !lowerMsg.includes('sha') &&
+        !lowerMsg.includes('client') &&
+        !lowerMsg.includes('failed');
 
       if (isGenuineCancellation) {
         throw new Error('Google sign-in was cancelled.');

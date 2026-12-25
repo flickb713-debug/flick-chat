@@ -390,7 +390,7 @@ describe('Firebase Auth Account Conflict & Secure Linking', () => {
     expect(html).toContain('player@gmail.com');
   });
 
-  it('keeps Credential Manager config error checks consistent in both primary and fallback Android flows', () => {
+  it('keeps Credential Manager config error checks consistent and falls back cleanly on non-user cancellation', () => {
     const pluginPath = path.resolve(
       process.cwd(),
       'android/app/src/main/java/com/flickchat/app/FlickGoogleAuthPlugin.java'
@@ -400,5 +400,129 @@ describe('Firebase Auth Account Conflict & Secure Linking', () => {
     expect(matches.length).toBe(2);
     expect(source).toContain('GoogleIdTokenCredential.createFrom');
     expect(source).toContain('ret.put("idToken", idToken);');
+    expect(source).toContain('isUserDismissedCancellation');
+    expect(source).toContain('tryFallbackGoogleIdFlow(call, activity, context, credentialManager, executor, clientId, rawMsg)');
+  });
+
+  it('does not swallow Play Services reauth/16 errors as user cancellation on native Android Google Sign-In', async () => {
+    mocks.isNativeAndroid.mockReturnValue(true);
+    mocks.nativeGoogleSignIn.mockRejectedValueOnce({
+      code: 'CANCELLED',
+      message: '16: Account reauth failed',
+    });
+
+    await expect(signInWithGoogle()).rejects.toThrow('16: Account reauth failed');
+  });
+
+  it('uses backend /api/auth/resolve-providers fallback to distinguish missing, Google-only, and wrong-password accounts when Firebase Enumeration Protection returns []', async () => {
+    mocks.signInWithEmailAndPassword.mockRejectedValue(
+      new FirebaseError('auth/invalid-credential', 'Invalid credential')
+    );
+    mocks.fetchSignInMethodsForEmail.mockResolvedValue([]);
+
+    mocks.apiFetchWithRetry.mockResolvedValueOnce(
+      new Response(JSON.stringify({ authoritative: true, exists: true, providers: ['google.com'] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    await expect(signInWithEmail('guser@gmail.com', 'AnyPass1')).rejects.toMatchObject({
+      kind: 'google_account_exists',
+    });
+
+    mocks.apiFetchWithRetry.mockResolvedValueOnce(
+      new Response(JSON.stringify({ authoritative: true, exists: false, providers: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    await expect(signInWithEmail('missing@gmail.com', 'AnyPass1')).rejects.toMatchObject({
+      kind: 'account_not_found',
+    });
+
+    mocks.apiFetchWithRetry.mockResolvedValueOnce(
+      new Response(JSON.stringify({ authoritative: true, exists: true, providers: ['password'] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    await expect(signInWithEmail('pwuser@gmail.com', 'WrongPass1')).rejects.toMatchObject({
+      kind: 'wrong_password',
+    });
+  });
+
+  it('exposes /api/auth/resolve-providers returning only provider IDs without PII', async () => {
+    const express = (await import('express')).default;
+    const http = await import('node:http');
+    const { createApiRouter } = await import('../../server');
+
+    const app = express();
+    app.use(
+      '/api',
+      createApiRouter(async () => ({
+        uid: 'u-1',
+        email: 'x@gmail.com',
+        emailVerified: true,
+        name: 'X',
+        picture: null,
+      }), {
+        hasAdminCredential: () => true,
+        adminAuth: {
+          getUser: vi.fn(),
+          setCustomUserClaims: vi.fn(),
+          listUsers: vi.fn(),
+          getUserByEmail: vi.fn(async (email: string) => {
+            if (email === 'none@gmail.com') {
+              const err = new Error('Not found') as Error & { code?: string };
+              err.code = 'auth/user-not-found';
+              throw err;
+            }
+            return { providerData: [{ providerId: 'google.com' }] };
+          }),
+        } as any,
+      })
+    );
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const badRes = await fetch(`${baseUrl}/api/auth/resolve-providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'bad' }),
+      });
+      expect(badRes.status).toBe(400);
+
+      const googleRes = await fetch(`${baseUrl}/api/auth/resolve-providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'Test@Gmail.com' }),
+      });
+      expect(googleRes.status).toBe(200);
+      expect(await googleRes.json()).toEqual({
+        authoritative: true,
+        exists: true,
+        providers: ['google.com'],
+      });
+
+      const noneRes = await fetch(`${baseUrl}/api/auth/resolve-providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'none@gmail.com' }),
+      });
+      expect(noneRes.status).toBe(200);
+      expect(await noneRes.json()).toEqual({
+        authoritative: true,
+        exists: false,
+        providers: [],
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
+

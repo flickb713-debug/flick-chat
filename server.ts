@@ -1088,6 +1088,89 @@ export function createApiRouter(
     }
   });
 
+  // Rate-limited provider lookup (returns only provider IDs, zero PII) so login & signup handle
+  // Firebase Email Enumeration Protection cleanly without misleading password/Google errors.
+  const providerLookupRateMap = new Map<string, { count: number; resetAt: number }>();
+  router.post('/auth/resolve-providers', async (req, res) => {
+    const clientIp = (req.ip || 'unknown').slice(0, 64);
+    const now = Date.now();
+    const bucket = providerLookupRateMap.get(clientIp);
+    if (bucket && now < bucket.resetAt) {
+      if (bucket.count >= 25) {
+        res.status(429).json({
+          authoritative: false,
+          exists: null,
+          providers: [],
+          error: 'Too many checks. Please wait a moment.',
+        });
+        return;
+      }
+      bucket.count += 1;
+    } else {
+      providerLookupRateMap.set(clientIp, { count: 1, resetAt: now + 60_000 });
+      if (providerLookupRateMap.size > 2000) {
+        for (const [k, v] of providerLookupRateMap) {
+          if (now >= v.resetAt) providerLookupRateMap.delete(k);
+        }
+      }
+    }
+
+    const rawEmail =
+      typeof (req.body as { email?: unknown })?.email === 'string'
+        ? (req.body as { email: string }).email.trim().toLowerCase()
+        : '';
+    if (!rawEmail || rawEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      res.status(400).json({
+        authoritative: false,
+        exists: null,
+        providers: [],
+        error: 'Valid email address is required.',
+      });
+      return;
+    }
+
+    const adminState = resolveAdminCredentialState();
+    if (!adminState.hasCredential) {
+      res.json({ authoritative: false, exists: null, providers: [] });
+      return;
+    }
+
+    try {
+      const adminClient = (deps.adminAuth ?? getAdminAuth()) as unknown as {
+        getUserByEmail?: (email: string) => Promise<{
+          providerData?: Array<{ providerId?: string }>;
+        }>;
+      };
+      if (typeof adminClient.getUserByEmail !== 'function') {
+        res.json({ authoritative: false, exists: null, providers: [] });
+        return;
+      }
+      const userRecord = await adminClient.getUserByEmail(rawEmail);
+      const providers = Array.from(
+        new Set(
+          (userRecord.providerData ?? [])
+            .map((p) => (typeof p?.providerId === 'string' ? p.providerId : ''))
+            .filter(Boolean)
+        )
+      );
+      res.json({
+        authoritative: true,
+        exists: true,
+        providers,
+      });
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code ?? '')
+          : '';
+      if (code === 'auth/user-not-found') {
+        res.json({ authoritative: true, exists: false, providers: [] });
+        return;
+      }
+      res.json({ authoritative: false, exists: null, providers: [] });
+    }
+  });
+
   // Verified PRIME FLICK Owner Diagnostics (never trusts frontend role claims)
   router.get(
     '/admin/auth-status',
