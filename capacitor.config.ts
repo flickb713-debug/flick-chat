@@ -5,14 +5,29 @@ const config: CapacitorConfig = {
   appId: 'com.flickchat.app',
   appName: 'FLICK CHAT',
   webDir: 'dist',
+  server: {
+    url: 'https://flick-chat.ethiodeploy.app',
+    cleartext: false,
+    androidScheme: 'https',
+    errorPath: 'offline.html',
+    allowNavigation: [
+      'flick-chat.ethiodeploy.app',
+      '*.ethiodeploy.app',
+      '*.firebaseapp.com',
+      '*.googleapis.com',
+      'accounts.google.com',
+      '*.google.com',
+      '*.supabase.co',
+    ],
+  },
   android: {
     allowMixedContent: false,
     backgroundColor: '#050505',
   },
   plugins: {
     SplashScreen: {
-      launchShowDuration: 1800,
-      launchAutoHide: false,
+      launchShowDuration: 1500,
+      launchAutoHide: true,
       backgroundColor: '#050505',
       androidSplashResourceName: 'splash',
       androidScaleType: 'CENTER_CROP',
