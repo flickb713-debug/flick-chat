@@ -3,8 +3,13 @@ import { AnimatePresence, motion } from 'motion/react';
 import { WifiOff } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { BottomNav } from './components/BottomNav';
-import { BrandLogo } from './components/BrandLogo';
 import { HomeWorkspace } from './components/HomeWorkspace';
+import {
+  InviteLandingPage,
+  readPendingInviteToken,
+  savePendingInviteToken,
+} from './components/InviteLandingPage';
+import { LoadingSpinner } from './components/LoadingSpinner';
 import { NativeGoogleLoginBridge } from './components/NativeGoogleLoginBridge';
 import {
   AddFriendModal,
@@ -34,8 +39,10 @@ import {
   setTheme as persistAppTheme,
   type ThemeMode,
 } from './lib/appPreferences';
+import { resolveChannelPermissions } from './lib/channelPermissions';
 import { useI18n } from './lib/i18n';
 import { createDebouncedTask } from './lib/perfUtils';
+import { isEveryoneRole } from './lib/rolePermissions';
 
 const ChannelPermissionsModal = lazy(() =>
   import('./components/ChannelPermissionsModal').then((m) => ({ default: m.ChannelPermissionsModal }))
@@ -63,7 +70,10 @@ import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
 import {
   hideNativeSplashScreen,
   initializeCapacitorRuntime,
+  subscribeAppResume,
   subscribeDeepLinkAuthCallback,
+  subscribeInviteDeepLinks,
+  subscribePushNotificationActions,
 } from './lib/capacitorBridge';
 import { logSafeStartupConfigDiagnostics } from './lib/configDiagnostics';
 import { firebaseAuth } from './lib/firebase';
@@ -122,6 +132,20 @@ function pathForTab(tab: MainTab): string {
   return '/home';
 }
 
+function parseInviteTokenFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const match = window.location.pathname.match(/^\/invite\/([^/?#]+)/i);
+  if (match?.[1]) {
+    try {
+      return decodeURIComponent(match[1]).trim() || null;
+    } catch {
+      return match[1].trim() || null;
+    }
+  }
+  const param = new URLSearchParams(window.location.search).get('invite');
+  return param?.trim() || null;
+}
+
 export default function App() {
   const { t } = useI18n();
   const isNativeGoogleBridgeRoute =
@@ -130,6 +154,17 @@ export default function App() {
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [inviteRouteToken, setInviteRouteToken] = useState<string | null>(() => {
+    const fromUrl = parseInviteTokenFromLocation();
+    if (fromUrl) {
+      savePendingInviteToken(fromUrl);
+      return fromUrl;
+    }
+    return readPendingInviteToken();
+  });
+  const [inviteAuthPrompt, setInviteAuthPrompt] = useState(false);
 
   const [sessionUserId, setSessionUserId] = useState<string | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -156,6 +191,7 @@ export default function App() {
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [activeChannelByConv, setActiveChannelByConv] = useState<Record<string, string | null>>({});
   const activeChannelByConvRef = useRef<Record<string, string | null>>({});
+  const groupBackHandlerRef = useRef<(() => boolean) | null>(null);
   const [messagesByConv, setMessagesByConv] = useState<Record<string, Message[]>>({});
   const [hasMoreByConv, setHasMoreByConv] = useState<Record<string, boolean>>({});
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -166,9 +202,20 @@ export default function App() {
   // Voice Room Live Session
   const voiceSessionRef = useRef<VoiceRoomSession | null>(null);
   const [activeVoiceConvId, setActiveVoiceConvId] = useState<string | null>(null);
+  const [activeVoiceChannelId, setActiveVoiceChannelId] = useState<string | null>(null);
+  const [isJoiningVoice, setIsJoiningVoice] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [isDeafened, setIsDeafened] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isVoiceScreenSharing, setIsVoiceScreenSharing] = useState(false);
+  const [localVoiceScreenStream, setLocalVoiceScreenStream] = useState<MediaStream | null>(null);
+  const [remoteVoiceScreenShare, setRemoteVoiceScreenShare] = useState<{
+    userId: string;
+    userName: string;
+    stream: MediaStream;
+  } | null>(null);
+  const [voicePeerStates, setVoicePeerStates] = useState<Record<string, 'connecting' | 'connected'>>({});
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   const [callSession, setCallSession] = useState<CallSession | null>(null);
 
   // Modals
@@ -334,10 +381,25 @@ export default function App() {
 
   useEffect(() => {
     const onPopState = () => {
+      const nextInvite = parseInviteTokenFromLocation();
+      setInviteRouteToken(nextInvite);
+      if (nextInvite) savePendingInviteToken(nextInvite);
       setActiveTab(parseTabFromPath(window.location.pathname));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    let cleanupInviteLinks = () => {};
+    void subscribeInviteDeepLinks((token) => {
+      savePendingInviteToken(token);
+      setInviteRouteToken(token);
+      setInviteAuthPrompt(false);
+    }).then((fn) => {
+      cleanupInviteLinks = fn;
+    });
+    return () => cleanupInviteLinks();
   }, []);
 
   // Capacitor Android Native Bridge (Back button, SplashScreen, Keyboard, StatusBar)
@@ -348,6 +410,11 @@ export default function App() {
         if (callSession.state === 'failed') {
           callManager.cleanup();
         }
+        return true;
+      }
+      if (inviteRouteToken) {
+        setInviteRouteToken(null);
+        savePendingInviteToken(null);
         return true;
       }
       if (lightboxMedia) {
@@ -395,6 +462,9 @@ export default function App() {
         return true;
       }
       if (activeTab === 'home' && activeConversationId) {
+        if (groupBackHandlerRef.current && groupBackHandlerRef.current()) {
+          return true;
+        }
         setActiveConversationId(null);
         return true;
       }
@@ -408,6 +478,7 @@ export default function App() {
     });
     return () => cleanup();
   }, [
+    inviteRouteToken,
     lightboxMedia,
     forwardingMessage,
     discoverCreateKind,
@@ -461,13 +532,29 @@ export default function App() {
   }, []);
 
   const loadWorkspaceData = useCallback(async (uid: string) => {
+    setWorkspaceLoading(true);
+    setWorkspaceError(null);
     // Wave 1: Critical path for fast interactive Home rendering
-    const [myProf, friends, convRes, notifs] = await Promise.all([
-      api.fetchMyProfile(uid),
-      api.fetchFriendships(uid),
-      api.fetchConversations(uid),
-      api.fetchNotifications(uid),
-    ]);
+    let myProf: Profile | null = null;
+    let friends: Friendship[] = [];
+    let convRes: Awaited<ReturnType<typeof api.fetchConversations>> = {
+      memberConversations: [],
+      discoverPublicGroups: [],
+    };
+    let notifs: AppNotification[] = [];
+    try {
+      [myProf, friends, convRes, notifs] = await Promise.all([
+        api.fetchMyProfile(uid),
+        api.fetchFriendships(uid),
+        api.fetchConversations(uid),
+        api.fetchNotifications(uid),
+      ]);
+    } catch (err) {
+      setWorkspaceError(api.extractApiErrorMessage(err, 'Unable to load workspace data.'));
+      setWorkspaceLoading(false);
+      throw err;
+    }
+    setWorkspaceLoading(false);
 
     if (myProf) {
       setProfile((prev) => ({
@@ -1199,7 +1286,7 @@ export default function App() {
     };
   }, [profile?.id]);
 
-  // Global 1:1 Voice & Video Call session + incoming call inbox listener
+  // Global 1:1 Voice & Video Call session + incoming call inbox + pending call recovery + push action routing
   useEffect(() => {
     const unsubSession = callManager.subscribe(setCallSession);
     if (!profile) {
@@ -1209,11 +1296,52 @@ export default function App() {
       };
     }
     const stopInbox = callManager.listenForIncomingCalls(profile);
+    void callManager.recoverPendingCalls(profile);
+
+    let stopResume = () => {};
+    let stopPushActions = () => {};
+    void subscribeAppResume(() => {
+      void callManager.recoverPendingCalls(profile);
+    }).then((fn) => {
+      stopResume = fn;
+    });
+    void subscribePushNotificationActions({
+      onForegroundReceived: (data) => {
+        if (data.type === 'incoming_call') {
+          void callManager.recoverPendingCalls(profile);
+        }
+        void api.fetchNotifications(profile.id).then((list) => setNotifications(dedupeById(list))).catch(() => {});
+      },
+      onActionPerformed: (data) => {
+        if (data.type === 'incoming_call') {
+          void callManager.recoverPendingCalls(profile);
+          return;
+        }
+        if (data.type === 'dm_message' && data.conversationId) {
+          setActiveTab('home');
+          void handleSelectConversation(String(data.conversationId));
+          return;
+        }
+        if (data.type === 'group_invite') {
+          if (data.inviteToken) {
+            savePendingInviteToken(String(data.inviteToken));
+            setInviteRouteToken(String(data.inviteToken));
+          } else {
+            setActiveTab('notification');
+          }
+        }
+      },
+    }).then((fn) => {
+      stopPushActions = fn;
+    });
+
     return () => {
       unsubSession();
       stopInbox();
+      stopResume();
+      stopPushActions();
     };
-  }, [profile]);
+  }, [profile, handleSelectConversation]);
 
   const profileStatusRef = useRef(profile?.status);
   useEffect(() => {
@@ -1748,38 +1876,164 @@ export default function App() {
     }
   };
 
-  const handleJoinVoice = async (convId: string) => {
-    if (!profile) return;
-    if (voiceSessionRef.current) {
-      await voiceSessionRef.current.leave();
-      voiceSessionRef.current = null;
-    }
-    try {
-      const session = await joinGroupVoiceRoom({
-        conversationId: convId,
-        userId: profile.id,
-        onSpeakingChange: setIsSpeaking,
-        onError: (msg) => setGlobalNotice(msg),
-      });
-      voiceSessionRef.current = session;
-      setActiveVoiceConvId(convId);
-      setIsMuted(false);
-      setIsDeafened(false);
-    } catch (err) {
-      setGlobalNotice(
-        err instanceof Error ? err.message : 'Microphone permission required for voice room.'
-      );
-    }
-  };
-
-  const handleLeaveVoice = async () => {
+  const handleLeaveVoice = useCallback(async () => {
     if (voiceSessionRef.current) {
       await voiceSessionRef.current.leave();
       voiceSessionRef.current = null;
     }
     setActiveVoiceConvId(null);
+    setActiveVoiceChannelId(null);
+    setIsJoiningVoice(false);
     setIsSpeaking(false);
+    setIsMuted(false);
+    setIsDeafened(false);
+    setIsVoiceScreenSharing(false);
+    setLocalVoiceScreenStream(null);
+    setRemoteVoiceScreenShare(null);
+    setVoicePeerStates({});
+    setVoiceError(null);
+  }, []);
+
+  const handleJoinVoice = async (convId: string, channelId?: string | null) => {
+    if (!profile || isJoiningVoice) return;
+
+    const targetConv = conversationsRef.current.find((c) => c.id === convId);
+    const voiceCh =
+      (channelId ? targetConv?.channels?.find((ch) => ch.id === channelId) : null) ??
+      targetConv?.channels?.find((ch) => ch.channel_type === 'voice') ??
+      null;
+
+    // Permission check BEFORE requesting microphone permission (Phase 09)
+    if (targetConv?.type === 'group') {
+      const myMember = targetConv.members?.find((m) => m.user_id === profile.id);
+      const isOwner = myMember?.role === 'owner' || targetConv.created_by === profile.id;
+      const roles = groupRolesByConv[convId] ?? targetConv.roles ?? [];
+      const merged: Record<string, boolean> = {};
+      const roleSlugs: string[] = [];
+      const everyoneRole = roles.find((r) => isEveryoneRole(r));
+      if (everyoneRole) {
+        roleSlugs.push(everyoneRole.slug, 'everyone');
+        for (const [k, v] of Object.entries(everyoneRole.permissions ?? {})) {
+          if (typeof v === 'boolean') merged[k] = v;
+        }
+      } else {
+        roleSlugs.push('everyone');
+      }
+      const sysSlug = myMember?.role ?? 'member';
+      roleSlugs.push(sysSlug);
+      for (const r of roles) {
+        if (
+          r.slug === sysSlug ||
+          r.id === myMember?.custom_role_id ||
+          myMember?.additional_role_ids?.includes(r.id)
+        ) {
+          if (r.slug && !roleSlugs.includes(r.slug)) roleSlugs.push(r.slug);
+          for (const [k, v] of Object.entries(r.permissions ?? {})) {
+            if (v === true) merged[k] = true;
+          }
+        }
+      }
+      const cats = groupCategoriesByConv[convId] ?? targetConv.categories ?? [];
+      const parentCat = voiceCh?.category_id ? cats.find((c) => c.id === voiceCh.category_id) ?? null : null;
+      const resolved = resolveChannelPermissions({
+        isOwner,
+        userId: profile.id,
+        roleSlugs,
+        rolePermissions: merged,
+        channel: voiceCh,
+        category: parentCat,
+        overrides: groupOverridesByConv[convId] ?? [],
+      }).permissions;
+
+      if (!resolved.connect_voice) {
+        const deniedMsg = 'You do not have permission to join this voice channel.';
+        setVoiceError(deniedMsg);
+        setGlobalNotice(deniedMsg);
+        return;
+      }
+    }
+
+    setVoiceError(null);
+    setIsJoiningVoice(true);
+    try {
+      if (voiceSessionRef.current) {
+        await voiceSessionRef.current.leave();
+        voiceSessionRef.current = null;
+      }
+      const session = await joinGroupVoiceRoom({
+        conversationId: convId,
+        channelId: voiceCh?.id ?? channelId ?? null,
+        userId: profile.id,
+        onSpeakingChange: setIsSpeaking,
+        onPeerStateChange: (peerId, state) => {
+          setVoicePeerStates((prev) => ({ ...prev, [peerId]: state }));
+        },
+        onRemoteScreenStream: (peerId, stream) => {
+          const peerProfile = conversationsRef.current
+            .find((c) => c.id === convId)
+            ?.members?.find((m) => m.user_id === peerId)?.profile;
+          setRemoteVoiceScreenShare({
+            userId: peerId,
+            userName: peerProfile?.display_name || peerProfile?.username || 'Participant',
+            stream,
+          });
+        },
+        onRemoteScreenStopped: (peerId) => {
+          setRemoteVoiceScreenShare((prev) => (prev && prev.userId === peerId ? null : prev));
+        },
+        onLocalScreenStopped: (reason) => {
+          setIsVoiceScreenSharing(false);
+          setLocalVoiceScreenStream(null);
+          if (reason) setVoiceError(reason);
+        },
+        onError: (msg) => {
+          setVoiceError(msg);
+          setGlobalNotice(msg);
+        },
+      });
+      voiceSessionRef.current = session;
+      setActiveVoiceConvId(convId);
+      setActiveVoiceChannelId(voiceCh?.id ?? channelId ?? null);
+      setIsMuted(false);
+      setIsDeafened(false);
+      setIsVoiceScreenSharing(false);
+      setLocalVoiceScreenStream(null);
+      setRemoteVoiceScreenShare(null);
+      setVoicePeerStates({});
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Microphone permission required for voice room.';
+      setVoiceError(msg);
+      setGlobalNotice(msg);
+    } finally {
+      setIsJoiningVoice(false);
+    }
   };
+
+  const handleToggleVoiceScreenShare = useCallback(async () => {
+    const session = voiceSessionRef.current;
+    if (!session) {
+      setVoiceError('Join the Voice Room first before sharing your screen.');
+      return;
+    }
+    setVoiceError(null);
+    if (session.isScreenSharing()) {
+      await session.stopScreenShare();
+      setIsVoiceScreenSharing(false);
+      setLocalVoiceScreenStream(null);
+      return;
+    }
+    try {
+      const stream = await session.startScreenShare();
+      setLocalVoiceScreenStream(stream);
+      setIsVoiceScreenSharing(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to start screen sharing.';
+      setVoiceError(msg);
+      setIsVoiceScreenSharing(false);
+      setLocalVoiceScreenStream(null);
+    }
+  }, []);
 
   const unreadNotificationsCount = useMemo(
     () => notifications.filter((n) => !n.is_read).length,
@@ -1972,13 +2226,41 @@ export default function App() {
     return <NativeGoogleLoginBridge />;
   }
 
-  // Seamless #050505 startup frame with brand emblem (no black void and no 2nd splash animation).
-  // Also stay on the startup frame while an already-authenticated Firebase user finishes initial sync.
+  const activeConversation = useMemo(
+    () => conversations.find((c) => c.id === activeConversationId) ?? null,
+    [conversations, activeConversationId]
+  );
+
+  // Hide BottomNav completely inside the Group System (Phase 02)
+  const isInGroupSystem = activeTab === 'home' && activeConversation?.type === 'group';
+
+  const closeInviteLanding = useCallback(() => {
+    setInviteRouteToken(null);
+    setInviteAuthPrompt(false);
+    savePendingInviteToken(null);
+    if (typeof window !== 'undefined' && /^\/invite\//i.test(window.location.pathname)) {
+      window.history.replaceState({}, '', profile ? pathForTab(activeTab) : '/');
+    }
+  }, [profile, activeTab]);
+
+  // Global centered circular monochrome loading indicator on #050505 startup (Phase 01.3)
   if (!authReady || (!profile && !pendingAuthSuccess && !redirectAuthError && Boolean(firebaseAuth?.currentUser))) {
     return (
-      <div className="fixed inset-0 bg-[#050505] flex items-center justify-center" aria-hidden="true">
-        <BrandLogo size="lg" showWordmark={false} />
+      <div className="fixed inset-0 bg-[#050505] flex items-center justify-center">
+        <LoadingSpinner fullScreen size="lg" label="Loading FLICK CHAT" />
       </div>
+    );
+  }
+
+  if (!profile && inviteRouteToken && !inviteAuthPrompt) {
+    return (
+      <InviteLandingPage
+        inviteToken={inviteRouteToken}
+        isAuthenticated={false}
+        onRequireAuth={() => setInviteAuthPrompt(true)}
+        onJoinedServer={async () => {}}
+        onClose={closeInviteLanding}
+      />
     );
   }
 
@@ -1999,6 +2281,7 @@ export default function App() {
           setRedirectSuccessKind(null);
           setRedirectAuthError(null);
           setRedirectPendingLink(null);
+          setInviteAuthPrompt(false);
 
           if (confirmedProfile) {
             if (firebaseAuth?.currentUser) {
@@ -2037,6 +2320,23 @@ export default function App() {
     );
   }
 
+  if (inviteRouteToken) {
+    return (
+      <InviteLandingPage
+        inviteToken={inviteRouteToken}
+        isAuthenticated={true}
+        onRequireAuth={() => setInviteAuthPrompt(true)}
+        onJoinedServer={async (conversationId) => {
+          closeInviteLanding();
+          await loadWorkspaceData(profile.id);
+          setActiveTab('home');
+          await handleSelectConversation(conversationId, { isGroup: true });
+        }}
+        onClose={closeInviteLanding}
+      />
+    );
+  }
+
   return (
     <div className="h-dvh w-screen overflow-hidden bg-[#050505] light:bg-[#F5F5F7] text-white light:text-[#0A0A0A] flex flex-col pt-safe transition-colors duration-200">
       {!isOnline && (
@@ -2066,12 +2366,14 @@ export default function App() {
       )}
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        <BottomNav
-          activeTab={activeTab}
-          unreadNotifications={unreadNotificationsCount}
-          onSelectTab={navigateToTab}
-          reducedMotion={motionPrefs.reducedMotion}
-        />
+        {!isInGroupSystem && (
+          <BottomNav
+            activeTab={activeTab}
+            unreadNotifications={unreadNotificationsCount}
+            onSelectTab={navigateToTab}
+            reducedMotion={motionPrefs.reducedMotion}
+          />
+        )}
 
         {/* Strictly 3 Primary Destinations: HOME, NOTIFICATION, PROFILE */}
         <div className="flex-1 min-w-0 h-full overflow-hidden relative bg-[#050505]">
@@ -2397,6 +2699,13 @@ export default function App() {
                     }
                   }}
                   onExecuteCommand={handleExecuteCommand}
+                  activeVoiceChannelId={activeVoiceChannelId}
+                  isJoiningVoice={isJoiningVoice}
+                  isVoiceScreenSharing={isVoiceScreenSharing}
+                  localVoiceScreenStream={localVoiceScreenStream}
+                  remoteVoiceScreenShare={remoteVoiceScreenShare}
+                  voicePeerStates={voicePeerStates}
+                  voiceError={voiceError}
                   onJoinVoice={handleJoinVoice}
                   onLeaveVoice={handleLeaveVoice}
                   onToggleMute={() => {
@@ -2408,6 +2717,16 @@ export default function App() {
                     const next = !isDeafened;
                     setIsDeafened(next);
                     voiceSessionRef.current?.setDeafened(next);
+                  }}
+                  onToggleVoiceScreenShare={handleToggleVoiceScreenShare}
+                  onDismissVoiceError={() => setVoiceError(null)}
+                  registerGroupBackHandler={(fn) => {
+                    groupBackHandlerRef.current = fn;
+                  }}
+                  workspaceLoading={workspaceLoading}
+                  workspaceError={workspaceError}
+                  onRetryWorkspace={() => {
+                    if (profile) void loadWorkspaceData(profile.id).catch(() => {});
                   }}
                   onPreviewMedia={(url, alt) => setLightboxMedia({ url, alt })}
                   onJoinPublicGroup={async (codeOrId) => {
@@ -2440,6 +2759,7 @@ export default function App() {
                 <NotificationsView
                   notifications={notifications}
                   reducedMotion={motionPrefs.reducedMotion}
+                  loading={workspaceLoading && notifications.length === 0}
                   onMarkRead={async (id) => {
                     setNotifications((prev) =>
                       prev.map((n) => (n.id === id ? { ...n, is_read: true } : n))
@@ -2455,6 +2775,21 @@ export default function App() {
                     await api.clearAllNotifications(profile.id);
                   }}
                   onOpenEntity={(notif) => {
+                    if (notif.type === 'group_invite') {
+                      const token =
+                        notif.metadata?.invite_token ||
+                        (notif.body?.match(/\[code:([A-Za-z0-9_-]{4,64})\]/i)?.[1] ?? null);
+                      if (token) {
+                        savePendingInviteToken(token);
+                        setInviteRouteToken(token);
+                        return;
+                      }
+                      if (notif.entity_id) {
+                        navigateToTab('home');
+                        void handleSelectConversation(notif.entity_id, { isGroup: true });
+                        return;
+                      }
+                    }
                     if (
                       notif.type === 'gift_received' ||
                       (notif.type === 'system' && notif.title.toLowerCase().includes('gift'))
@@ -2510,6 +2845,33 @@ export default function App() {
                     await api.respondFriendRequest(friendshipId, 'declined');
                     await api.markNotificationRead(notifId);
                     await loadWorkspaceData(profile.id);
+                  }}
+                  onAcceptGroupInvite={async (token, notifId, groupId) => {
+                    try {
+                      const res = await api.acceptGroupInvite(token, notifId);
+                      await loadWorkspaceData(profile.id);
+                      const targetConvId = res.conversationId || groupId;
+                      if (targetConvId) {
+                        navigateToTab('home');
+                        await handleSelectConversation(targetConvId, { isGroup: true });
+                      }
+                    } catch (err) {
+                      setGlobalNotice(
+                        api.extractApiErrorMessage(err, 'Unable to join server from invite.')
+                      );
+                    }
+                  }}
+                  onDeclineGroupInvite={async (token, notifId, groupId) => {
+                    try {
+                      await api.declineGroupInvite(token, { notificationId: notifId, groupId });
+                      setNotifications((prev) =>
+                        prev.map((n) => (n.id === notifId ? { ...n, is_read: true } : n))
+                      );
+                    } catch (err) {
+                      setGlobalNotice(
+                        api.extractApiErrorMessage(err, 'Unable to decline invite.')
+                      );
+                    }
                   }}
                 />
               </motion.div>

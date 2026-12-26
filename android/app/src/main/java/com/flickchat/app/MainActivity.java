@@ -1,6 +1,13 @@
 package com.flickchat.app;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.Intent;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
 import android.view.Window;
@@ -23,6 +30,8 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(VoiceRecorderPlugin.class);
         registerPlugin(UnityAdsPlugin.class);
         super.onCreate(savedInstanceState);
+
+        ensureNotificationChannels();
 
         try {
             CookieManager.getInstance().setAcceptCookie(true);
@@ -64,6 +73,67 @@ public class MainActivity extends BridgeActivity {
                 return WindowInsetsCompat.CONSUMED;
             });
             ViewCompat.requestApplyInsets(contentView);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+    }
+
+    private void ensureNotificationChannels() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        try {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager == null) return;
+
+            NotificationChannel callChannel = new NotificationChannel(
+                    "flick_calls_incoming",
+                    "Incoming Voice & Video Calls",
+                    NotificationManager.IMPORTANCE_HIGH
+            );
+            callChannel.setDescription("High priority alerts for incoming FLICK CHAT calls");
+            callChannel.enableLights(true);
+            callChannel.setLightColor(Color.WHITE);
+            callChannel.enableVibration(true);
+            callChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            AudioAttributes ringAttr = new AudioAttributes.Builder()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .build();
+            callChannel.setSound(
+                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
+                    ringAttr
+            );
+            manager.createNotificationChannel(callChannel);
+
+            NotificationChannel messagesChannel = new NotificationChannel(
+                    "flick_messages",
+                    "Direct Messages",
+                    NotificationManager.IMPORTANCE_HIGH
+            );
+            messagesChannel.setDescription("Direct message notifications");
+            messagesChannel.enableVibration(true);
+            manager.createNotificationChannel(messagesChannel);
+
+            NotificationChannel invitesChannel = new NotificationChannel(
+                    "flick_invites",
+                    "Server & Friend Invitations",
+                    NotificationManager.IMPORTANCE_DEFAULT
+            );
+            invitesChannel.setDescription("Group invitations and friend updates");
+            manager.createNotificationChannel(invitesChannel);
+
+            NotificationChannel generalChannel = new NotificationChannel(
+                    "flick_general",
+                    "General Notifications",
+                    NotificationManager.IMPORTANCE_DEFAULT
+            );
+            generalChannel.setDescription("General FLICK CHAT alerts");
+            manager.createNotificationChannel(generalChannel);
+        } catch (Throwable ignored) {
+            // Do not crash app startup if NotificationManager rejects channel registration
         }
     }
 

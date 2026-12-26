@@ -1,0 +1,459 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  HeadphoneOff,
+  Headphones,
+  MessageSquare,
+  Mic,
+  MicOff,
+  MonitorOff,
+  MonitorUp,
+  PhoneOff,
+  RefreshCw,
+  UserPlus,
+  Volume2,
+  X,
+} from 'lucide-react';
+import { Avatar } from './Avatar';
+import { LoadingSpinner } from './LoadingSpinner';
+import { canSupportScreenShare } from '../lib/callManager';
+import type { GroupChannel, Profile, VoiceParticipant } from '../types/flick';
+
+interface VoiceRoomViewProps {
+  channel: GroupChannel;
+  groupName: string;
+  currentUser: Profile;
+  participants: VoiceParticipant[];
+  isJoined: boolean;
+  isJoining?: boolean;
+  isMuted: boolean;
+  isDeafened: boolean;
+  isSpeaking: boolean;
+  isScreenSharing?: boolean;
+  localScreenStream?: MediaStream | null;
+  remoteScreenShare?: { userId: string; userName: string; stream: MediaStream } | null;
+  peerConnectionStates?: Record<string, 'connecting' | 'connected'>;
+  error?: string | null;
+  canInvite?: boolean;
+  onBack: () => void;
+  onJoinVoice: () => Promise<void> | void;
+  onLeaveVoice: () => Promise<void> | void;
+  onToggleMute: () => void;
+  onToggleDeafen: () => void;
+  onToggleScreenShare: () => Promise<void> | void;
+  onOpenChannelChat: () => void;
+  onOpenInvite: () => void;
+  onDismissError?: () => void;
+}
+
+export const VoiceRoomView: React.FC<VoiceRoomViewProps> = ({
+  channel,
+  groupName,
+  currentUser,
+  participants,
+  isJoined,
+  isJoining = false,
+  isMuted,
+  isDeafened,
+  isSpeaking,
+  isScreenSharing = false,
+  localScreenStream = null,
+  remoteScreenShare = null,
+  peerConnectionStates = {},
+  error = null,
+  canInvite = true,
+  onBack,
+  onJoinVoice,
+  onLeaveVoice,
+  onToggleMute,
+  onToggleDeafen,
+  onToggleScreenShare,
+  onOpenChannelChat,
+  onOpenInvite,
+  onDismissError,
+}) => {
+  const screenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [leaving, setLeaving] = useState(false);
+  const [togglingShare, setTogglingShare] = useState(false);
+
+  const activeScreenStream = localScreenStream || remoteScreenShare?.stream || null;
+  const activePresenterName = localScreenStream
+    ? `${currentUser.display_name} (You)`
+    : remoteScreenShare?.userName || 'Participant';
+
+  useEffect(() => {
+    const el = screenVideoRef.current;
+    if (!el) return;
+    if (!activeScreenStream) {
+      el.srcObject = null;
+      return;
+    }
+    if (el.srcObject !== activeScreenStream) {
+      el.srcObject = activeScreenStream;
+    }
+    void el.play().catch(() => {});
+  }, [activeScreenStream]);
+
+  const handleLeave = async () => {
+    if (leaving) return;
+    setLeaving(true);
+    try {
+      await onLeaveVoice();
+    } finally {
+      setLeaving(false);
+    }
+  };
+
+  const handleShareClick = async () => {
+    if (togglingShare || !isJoined) return;
+    setTogglingShare(true);
+    try {
+      await onToggleScreenShare();
+    } finally {
+      setTogglingShare(false);
+    }
+  };
+
+  const displayParticipants = participants.filter((p) => p.user_id);
+
+  return (
+    <div className="h-full w-full flex flex-col bg-[#050505] text-white overflow-hidden">
+      {/* Header: Back | Channel Name | Screen Share + Invite */}
+      <header className="px-4 py-3.5 border-b border-white/10 bg-[#0A0A0A] flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={onBack}
+            aria-label="Back to server channels"
+            className="w-10 h-10 rounded-[14px] bg-[#151515] border border-[#303030] flex items-center justify-center text-white hover:border-white/40 cursor-pointer shrink-0 press-scale"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+
+          <div className="w-9 h-9 rounded-[12px] bg-[#151515] border border-[#303030] flex items-center justify-center shrink-0">
+            <Volume2 className="w-4 h-4 text-white" />
+          </div>
+
+          <div className="min-w-0">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-[#9A9AA6] truncate">
+              {groupName} · Voice Room
+            </p>
+            <h1 className="text-sm sm:text-base font-bold text-white truncate">
+              {channel.name}
+            </h1>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {isJoined && (
+            <button
+              type="button"
+              disabled={togglingShare || (!isScreenSharing && !canSupportScreenShare())}
+              onClick={() => void handleShareClick()}
+              title={
+                !canSupportScreenShare()
+                  ? 'Screen sharing unsupported on this browser'
+                  : isScreenSharing
+                  ? 'Stop Screen Share'
+                  : 'Share Screen'
+              }
+              aria-label={isScreenSharing ? 'Stop sharing screen' : 'Share screen'}
+              className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 press-scale ${
+                isScreenSharing
+                  ? 'bg-white text-black border-white'
+                  : 'bg-[#151515] text-white border-[#303030] hover:border-white/40'
+              }`}
+            >
+              {togglingShare ? (
+                <LoadingSpinner size="xs" inverted={isScreenSharing} />
+              ) : isScreenSharing ? (
+                <MonitorOff className="w-3.5 h-3.5" />
+              ) : (
+                <MonitorUp className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {isScreenSharing ? 'Stop Share' : 'Share Screen'}
+              </span>
+            </button>
+          )}
+
+          {canInvite && (
+            <button
+              type="button"
+              onClick={onOpenInvite}
+              aria-label="Invite friends to voice channel"
+              className="min-h-[38px] px-3 rounded-xl bg-[#151515] border border-[#303030] hover:border-white/40 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Invite</span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
+        {error && (
+          <div
+            role="alert"
+            className="max-w-3xl mx-auto p-3.5 rounded-[18px] bg-[#161214] border border-[#DC2626]/45 text-xs text-white flex items-start gap-2.5"
+          >
+            <AlertCircle className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
+            <span className="flex-1 leading-relaxed">{error}</span>
+            {!isJoined && (
+              <button
+                type="button"
+                onClick={() => void onJoinVoice()}
+                className="px-2.5 py-1 rounded-lg bg-white text-black font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Retry</span>
+              </button>
+            )}
+            {onDismissError && (
+              <button
+                type="button"
+                onClick={onDismissError}
+                aria-label="Dismiss voice error"
+                className="opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Active Screen Share Stage */}
+        {activeScreenStream && (
+          <section className="max-w-4xl mx-auto rounded-[24px] bg-[#0B0B0E] border border-white/15 overflow-hidden shadow-2xl">
+            <div className="px-4 py-2.5 border-b border-white/10 bg-[#121216] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-[#DC2626] animate-pulse" />
+                <span className="text-xs font-semibold text-white">
+                  {activePresenterName} is sharing screen
+                </span>
+              </div>
+              {localScreenStream && (
+                <button
+                  type="button"
+                  disabled={togglingShare}
+                  onClick={() => void handleShareClick()}
+                  className="min-h-[30px] px-3 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white text-[11px] font-bold cursor-pointer"
+                >
+                  Stop Share
+                </button>
+              )}
+            </div>
+            <div className="aspect-video max-h-[420px] w-full bg-black flex items-center justify-center">
+              <video
+                ref={screenVideoRef}
+                autoPlay
+                playsInline
+                muted={Boolean(localScreenStream)}
+                className="w-full h-full object-contain"
+              />
+            </div>
+          </section>
+        )}
+
+        {/* Pre-join preview card (NEVER triggers microphone permission on preview) */}
+        {!isJoined && (
+          <section className="max-w-xl mx-auto rounded-[24px] bg-[#111114] border border-white/12 p-6 text-center space-y-4">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-[#18181D] border border-white/15 flex items-center justify-center">
+              <Volume2 className="w-6 h-6 text-white" />
+            </div>
+            <div className="space-y-1">
+              <h2 className="font-display text-lg font-bold text-white">{channel.name}</h2>
+              <p className="text-xs text-[#A1A1AA]">
+                {displayParticipants.length === 0
+                  ? 'No one is currently in this voice room.'
+                  : `${displayParticipants.length} member${displayParticipants.length === 1 ? '' : 's'} connected`}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={isJoining}
+                onClick={() => void onJoinVoice()}
+                className="min-h-[46px] px-6 rounded-2xl bg-white hover:bg-[#E5E5E5] text-black font-display font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 press-scale shadow-[0_8px_24px_rgba(255,255,255,0.12)]"
+              >
+                {isJoining ? <LoadingSpinner size="xs" inverted /> : <Volume2 className="w-4 h-4" />}
+                <span>{isJoining ? 'Connecting Audio...' : 'Join VC'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenChannelChat}
+                className="min-h-[46px] px-4 rounded-2xl bg-[#18181D] border border-white/15 hover:border-white/35 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale"
+              >
+                <MessageSquare className="w-4 h-4" />
+                <span>Open Channel Chat</span>
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* Participant Cards Grid */}
+        <section className="max-w-4xl mx-auto">
+          <div className="flex items-center justify-between mb-3 px-1">
+            <h2 className="text-[11px] font-bold uppercase tracking-wider text-[#9A9AA6]">
+              Connected Participants ({displayParticipants.length})
+            </h2>
+            {isJoined && (
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-400">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                Voice Connected
+              </span>
+            )}
+          </div>
+
+          {displayParticipants.length === 0 ? (
+            <div className="py-10 rounded-[22px] bg-[#111114]/60 border border-white/10 text-center text-xs text-[#8E8E93]">
+              Waiting for participants to join {channel.name}...
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+              {displayParticipants.map((p) => {
+                const isSelf = p.user_id === currentUser.id;
+                const speakingNow = isSelf ? isSpeaking && !isMuted : p.is_speaking;
+                const mutedNow = isSelf ? isMuted : p.is_muted;
+                const deafenedNow = isSelf ? isDeafened : p.is_deafened;
+                const peerState = isSelf
+                  ? isJoined
+                    ? 'connected'
+                    : 'connecting'
+                  : peerConnectionStates[p.user_id] ?? 'connected';
+                const sharingNow = isSelf
+                  ? isScreenSharing
+                  : remoteScreenShare?.userId === p.user_id || Boolean(p.is_screen_sharing);
+
+                return (
+                  <div
+                    key={p.user_id}
+                    className={`rounded-[22px] p-4 bg-[#111114] border flex flex-col items-center text-center gap-2.5 transition-all ${
+                      speakingNow
+                        ? 'border-white shadow-[0_0_0_1px_rgba(255,255,255,0.6),0_12px_28px_rgba(255,255,255,0.08)]'
+                        : 'border-white/12'
+                    }`}
+                  >
+                    <div className="relative">
+                      <Avatar
+                        src={p.profile?.avatar_url ?? (isSelf ? currentUser.avatar_url : null)}
+                        name={p.profile?.display_name || (isSelf ? currentUser.display_name : 'Member')}
+                        size="lg"
+                        ring={speakingNow}
+                        decorationId={p.profile?.equipped_decoration_id}
+                      />
+                      {mutedNow && (
+                        <span
+                          title="Muted"
+                          className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full bg-[#1C1C22] border border-white/25 flex items-center justify-center"
+                        >
+                          <MicOff className="w-3 h-3 text-[#DC2626]" />
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="min-w-0 w-full">
+                      <p className="text-xs font-bold text-white truncate">
+                        {p.profile?.display_name || (isSelf ? currentUser.display_name : 'Member')}
+                        {isSelf ? ' (You)' : ''}
+                      </p>
+                      <p className="text-[10px] text-[#9E9EA8] mt-0.5">
+                        {sharingNow
+                          ? 'Sharing Screen'
+                          : deafenedNow
+                          ? 'Deafened'
+                          : speakingNow
+                          ? 'Speaking'
+                          : peerState === 'connecting'
+                          ? 'Connecting...'
+                          : 'Connected'}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Bottom Controls Dock (when connected to Voice Room) */}
+      {isJoined && (
+        <nav
+          aria-label="Voice room controls"
+          className="px-4 py-3 border-t border-white/10 bg-[#0A0A0A] pb-[max(0.75rem,env(safe-area-inset-bottom))] shrink-0"
+        >
+          <div className="max-w-xl mx-auto grid grid-cols-5 gap-2">
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-pressed={isMuted}
+              className={`min-h-[56px] rounded-2xl border px-1 py-1.5 flex flex-col items-center justify-center gap-1 cursor-pointer press-scale ${
+                isMuted
+                  ? 'bg-[#22222A] border-white/35 text-white'
+                  : 'bg-[#151518] border-white/10 text-white hover:border-white/25'
+              }`}
+            >
+              {isMuted ? <MicOff className="w-4 h-4 text-[#DC2626]" /> : <Mic className="w-4 h-4" />}
+              <span className="text-[10px] font-semibold">{isMuted ? 'Unmute' : 'Mute'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleDeafen}
+              aria-pressed={isDeafened}
+              className={`min-h-[56px] rounded-2xl border px-1 py-1.5 flex flex-col items-center justify-center gap-1 cursor-pointer press-scale ${
+                isDeafened
+                  ? 'bg-[#22222A] border-white/35 text-white'
+                  : 'bg-[#151518] border-white/10 text-white hover:border-white/25'
+              }`}
+            >
+              {isDeafened ? <HeadphoneOff className="w-4 h-4 text-[#DC2626]" /> : <Headphones className="w-4 h-4" />}
+              <span className="text-[10px] font-semibold">{isDeafened ? 'Undeafen' : 'Deafen'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={togglingShare || (!isScreenSharing && !canSupportScreenShare())}
+              onClick={() => void handleShareClick()}
+              aria-pressed={isScreenSharing}
+              className={`min-h-[56px] rounded-2xl border px-1 py-1.5 flex flex-col items-center justify-center gap-1 cursor-pointer disabled:opacity-40 press-scale ${
+                isScreenSharing
+                  ? 'bg-white text-black border-white'
+                  : 'bg-[#151518] border-white/10 text-white hover:border-white/25'
+              }`}
+            >
+              {togglingShare ? (
+                <LoadingSpinner size="xs" inverted={isScreenSharing} />
+              ) : (
+                <MonitorUp className="w-4 h-4" />
+              )}
+              <span className="text-[10px] font-semibold">Screen</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenChannelChat}
+              className="min-h-[56px] rounded-2xl bg-[#151518] border border-white/10 hover:border-white/25 text-white px-1 py-1.5 flex flex-col items-center justify-center gap-1 cursor-pointer press-scale"
+            >
+              <MessageSquare className="w-4 h-4" />
+              <span className="text-[10px] font-semibold">Chat</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={leaving}
+              onClick={() => void handleLeave()}
+              className="min-h-[56px] rounded-2xl bg-[#1A1214] border border-[#DC2626]/45 hover:border-[#DC2626]/70 text-white px-1 py-1.5 flex flex-col items-center justify-center gap-1 cursor-pointer disabled:opacity-50 press-scale"
+            >
+              {leaving ? <LoadingSpinner size="xs" /> : <PhoneOff className="w-4 h-4 text-[#DC2626]" />}
+              <span className="text-[10px] font-semibold">Leave</span>
+            </button>
+          </div>
+        </nav>
+      )}
+    </div>
+  );
+};

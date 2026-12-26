@@ -3000,6 +3000,9 @@ export async function sendMessage(params: {
   if (waveformPeaks && !created.waveform_peaks) {
     created.waveform_peaks = waveformPeaks;
   }
+  if (!params.channelId && created?.id && firebaseAuth?.currentUser) {
+    void dispatchDmPushNotification(params.conversationId, created.id).catch(() => {});
+  }
   if (created.attachment_url?.startsWith('storage://chat-media/')) {
     const objectPath = created.attachment_url.replace('storage://chat-media/', '');
     const { data: signed } = await client.storage.from('chat-media').createSignedUrl(objectPath, 3600);
@@ -3787,6 +3790,16 @@ export async function reviewGroupJoinRequest(
   );
 }
 
+export async function fetchGroupInvitesList(groupId: string): Promise<{
+  invites: GroupInvite[];
+  fallbackInviteCode: string | null;
+}> {
+  return fetchGroupApi<{ invites: GroupInvite[]; fallbackInviteCode: string | null }>(
+    `/${encodeURIComponent(groupId)}/invites`,
+    { method: 'GET' }
+  );
+}
+
 export async function createGroupInvite(
   groupId: string,
   payload: { expiresInHours?: number | null; maxUses?: number | null }
@@ -3806,6 +3819,73 @@ export async function revokeGroupInvite(groupId: string, inviteId: string): Prom
     `/${encodeURIComponent(groupId)}/invites/${encodeURIComponent(inviteId)}`,
     {
       method: 'DELETE',
+    }
+  );
+}
+
+export async function fetchInvitePreview(
+  token: string
+): Promise<import('../types/flick').InvitePreviewPayload> {
+  const clean = token.trim();
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (firebaseAuth?.currentUser) {
+    try {
+      const idToken = await firebaseAuth.currentUser.getIdToken();
+      if (idToken) headers.Authorization = `Bearer ${idToken}`;
+    } catch {
+      // Unauthenticated preview is allowed
+    }
+  }
+  const resp = await fetch(`/api/groups/invites/${encodeURIComponent(clean)}/preview`, {
+    method: 'GET',
+    headers,
+  });
+  const payload = (await resp.json().catch(() => ({}))) as import('../types/flick').InvitePreviewPayload;
+  if (!payload || typeof payload !== 'object') {
+    return { valid: false, status: 'error', error: 'Unable to load invite preview.' };
+  }
+  return payload;
+}
+
+export async function sendGroupFriendInvite(
+  groupId: string,
+  friendUserId: string,
+  inviteToken?: string
+): Promise<{ sent: boolean; inviteToken: string; notification?: AppNotification }> {
+  return fetchGroupApi<{ sent: boolean; inviteToken: string; notification?: AppNotification }>(
+    `/${encodeURIComponent(groupId)}/invites/send-friend`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ friendUserId, inviteToken }),
+    }
+  );
+}
+
+export async function acceptGroupInvite(
+  token: string,
+  notificationId?: string | null
+): Promise<{ status: 'joined' | 'already_member'; conversationId: string }> {
+  return fetchGroupApi<{ status: 'joined' | 'already_member'; conversationId: string }>(
+    `/invites/${encodeURIComponent(token.trim())}/accept`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ notificationId: notificationId ?? null }),
+    }
+  );
+}
+
+export async function declineGroupInvite(
+  token: string,
+  options?: { notificationId?: string | null; groupId?: string | null }
+): Promise<{ declined: boolean }> {
+  return fetchGroupApi<{ declined: boolean }>(
+    `/invites/${encodeURIComponent(token.trim() || 'invite')}/decline`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        notificationId: options?.notificationId ?? null,
+        groupId: options?.groupId ?? null,
+      }),
     }
   );
 }
@@ -4382,7 +4462,7 @@ export async function receiveShopGift(giftId: string): Promise<{
 }
 
 async function fetchAuthedJsonApi<T>(
-  basePath: '/api/shards' | '/api/media' | '/api/settings' | '/api/coins',
+  basePath: '/api' | '/api/calls' | '/api/shards' | '/api/media' | '/api/settings' | '/api/coins',
   path: string,
   init: RequestInit = {},
   requireAuth = true
@@ -4870,6 +4950,66 @@ export async function fetchAllChatStreaks(): Promise<{
 }> {
   return fetchAuthedJsonApi('/api/coins', '/streaks', { method: 'GET' });
 }
+
+export async function dispatchDmPushNotification(
+  conversationId: string,
+  messageId: string
+): Promise<{ ok?: boolean }> {
+  return fetchAuthedJsonApi('/api', '/notifications/dm', {
+    method: 'POST',
+    body: JSON.stringify({ conversationId, messageId }),
+  });
+}
+
+export async function createCallSession(payload: {
+  callId?: string;
+  calleeId: string;
+  conversationId?: string | null;
+  callType: 'voice' | 'video';
+}): Promise<{ call: import('../types/flick').CallSessionRecord; persistenceAvailable?: boolean }> {
+  return fetchAuthedJsonApi('/api/calls', '/create', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchPendingCallSessions(): Promise<{
+  calls: import('../types/flick').CallSessionRecord[];
+  persistenceAvailable?: boolean;
+}> {
+  return fetchAuthedJsonApi('/api/calls', '/pending', { method: 'GET' });
+}
+
+export async function acceptCallSession(
+  callId: string
+): Promise<{ accepted: boolean; call?: import('../types/flick').CallSessionRecord }> {
+  return fetchAuthedJsonApi('/api/calls', `/${encodeURIComponent(callId)}/accept`, {
+    method: 'POST',
+  });
+}
+
+export async function declineCallSession(callId: string): Promise<{ declined: boolean }> {
+  return fetchAuthedJsonApi('/api/calls', `/${encodeURIComponent(callId)}/decline`, {
+    method: 'POST',
+  });
+}
+
+export async function cancelCallSession(
+  callId: string,
+  reason: 'cancelled' | 'missed' = 'cancelled'
+): Promise<{ cancelled: boolean }> {
+  return fetchAuthedJsonApi('/api/calls', `/${encodeURIComponent(callId)}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+}
+
+export async function endCallSession(callId: string): Promise<{ ended: boolean }> {
+  return fetchAuthedJsonApi('/api/calls', `/${encodeURIComponent(callId)}/end`, {
+    method: 'POST',
+  });
+}
+
 
 
 

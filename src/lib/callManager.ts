@@ -6,7 +6,15 @@ import {
   type ScreenShareCaptureSession,
 } from './screenShareBridge';
 import { appendLocalCallHistory, getEffectiveVideoConstraints } from './appPreferences';
-import { recordCallHistoryEntry } from '../services/flickApi';
+import {
+  acceptCallSession,
+  cancelCallSession,
+  createCallSession,
+  declineCallSession,
+  endCallSession,
+  fetchPendingCallSessions,
+  recordCallHistoryEntry,
+} from '../services/flickApi';
 import { supabase } from './supabase';
 import type { Profile } from '../types/flick';
 
@@ -329,6 +337,79 @@ export class WebRtcCallManager {
     this.inboxUserId = null;
   }
 
+  /**
+   * Recover ringing incoming calls stored in backend call_sessions when waking from
+   * background/killed Android state or tapping an FCM notification.
+   */
+  public async recoverPendingCalls(currentUser: Profile): Promise<void> {
+    this.selfProfile = currentUser;
+    if (this.currentSession && !isTerminalCallState(this.currentSession.state)) {
+      return;
+    }
+    try {
+      const res = await fetchPendingCallSessions();
+      const pending = (res.calls ?? []).filter(
+        (c) => c.callee_id === currentUser.id && c.status === 'ringing' && c.caller
+      );
+      if (pending.length === 0) return;
+      const latest = pending[0];
+      if (this.seenIncomingCallIds.has(latest.id)) return;
+      this.seenIncomingCallIds.add(latest.id);
+      const rawCaller = latest.caller!;
+      const nowIso = new Date().toISOString();
+      const callerProfile: Profile = {
+        id: rawCaller.id,
+        flick_id: '',
+        username: rawCaller.username,
+        display_name: rawCaller.display_name,
+        avatar_url: rawCaller.avatar_url ?? null,
+        banner_url: null,
+        bio: '',
+        gender: 'male',
+        status: 'online',
+        favorite_games: [],
+        privacy_profile: 'public',
+        show_online_status: true,
+        notification_prefs: {
+          messages: true,
+          friend_requests: true,
+          group_invites: true,
+          mentions: true,
+          system: true,
+        },
+        last_seen_at: nowIso,
+        created_at: nowIso,
+      };
+
+      this.currentCallId = latest.id;
+      this.currentSession = {
+        callId: latest.id,
+        type: latest.call_type === 'video' ? 'video' : 'voice',
+        peer: callerProfile,
+        self: currentUser,
+        state: 'ringing',
+        isCaller: false,
+        localStream: null,
+        remoteStream: null,
+        isMuted: false,
+        isVideoOff: latest.call_type !== 'video',
+        isSpeaker: true,
+        isScreenSharing: false,
+        remoteScreenSharing: false,
+        facingMode: 'user',
+        localVideoActive: false,
+        remoteVideoActive: false,
+        startedAt: null,
+        error: null,
+        mediaNotice: null,
+      };
+      this.emit();
+      await this.setupSignaling(latest.id, callerProfile.id, currentUser.id);
+    } catch {
+      // Ignore silent recovery failures when offline
+    }
+  }
+
   private async waitForSubscribed(channel: RealtimeChannel, timeoutMs = 4500): Promise<void> {
     await new Promise<void>((resolve) => {
       let settled = false;
@@ -581,6 +662,18 @@ export class WebRtcCallManager {
 
       await this.setupSignaling(callId, peer.id, caller.id);
 
+      // Persist authoritative call session on server + trigger high-priority Android FCM push
+      void createCallSession({
+        callId,
+        calleeId: peer.id,
+        callType: type,
+      }).catch((apiErr) => {
+        const msg = apiErr instanceof Error ? apiErr.message : '';
+        if (/busy|already on a call/i.test(msg) && this.currentCallId === callId) {
+          this.failAndRelease(`${peer.display_name || 'User'} is currently busy on another call.`);
+        }
+      });
+
       const invitePayload: IncomingCallPayload = {
         callId,
         type,
@@ -668,6 +761,7 @@ export class WebRtcCallManager {
 
       await this.setupSignaling(callId, peer.id, resolvedSelf?.id ?? '');
       await this.initPeerConnection(peer.id, false);
+      void acceptCallSession(callId).catch(() => {});
 
       await this.channel?.send({
         type: 'broadcast',
@@ -748,6 +842,9 @@ export class WebRtcCallManager {
     const resolvedCallId = callId ?? this.currentCallId;
     const resolvedPeerId = peerId ?? this.currentSession?.peer.id;
     this.recordCallHistory('declined');
+    if (resolvedCallId) {
+      void declineCallSession(resolvedCallId).catch(() => {});
+    }
     if (resolvedCallId && resolvedPeerId) {
       if (this.channel) {
         void this.channel.send({
@@ -769,6 +866,9 @@ export class WebRtcCallManager {
   public cancelCall(peerId?: string) {
     const resolvedPeerId = peerId ?? this.currentSession?.peer.id;
     this.recordCallHistory('cancelled');
+    if (this.currentCallId) {
+      void cancelCallSession(this.currentCallId, 'cancelled').catch(() => {});
+    }
     if (this.currentCallId && this.channel && resolvedPeerId) {
       void this.channel.send({
         type: 'broadcast',
@@ -791,6 +891,13 @@ export class WebRtcCallManager {
         ? 'completed'
         : 'cancelled';
     this.recordCallHistory(status);
+    if (this.currentCallId) {
+      if (finalState === 'missed') {
+        void cancelCallSession(this.currentCallId, 'missed').catch(() => {});
+      } else {
+        void endCallSession(this.currentCallId).catch(() => {});
+      }
+    }
     if (this.currentCallId && this.channel && this.currentSession) {
       void this.channel.send({
         type: 'broadcast',

@@ -20,6 +20,7 @@ import { Avatar } from './Avatar';
 import { BrandLogo } from './BrandLogo';
 import { StreakFlameBadge } from './ChatStreakModal';
 import { ChatThread } from './ChatThread';
+import { AsyncStateView } from './LoadingSpinner';
 import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { useI18n } from '../lib/i18n';
 import { isSafeMediaUrl } from '../lib/validation';
@@ -133,10 +134,23 @@ interface HomeWorkspaceProps {
     command: string,
     channelId?: string | null
   ) => Promise<{ message: string; clearedIds?: string[] } | void>;
-  onJoinVoice: (convId: string) => Promise<void>;
+  activeVoiceChannelId?: string | null;
+  isJoiningVoice?: boolean;
+  isVoiceScreenSharing?: boolean;
+  localVoiceScreenStream?: MediaStream | null;
+  remoteVoiceScreenShare?: { userId: string; userName: string; stream: MediaStream } | null;
+  voicePeerStates?: Record<string, 'connecting' | 'connected'>;
+  voiceError?: string | null;
+  onJoinVoice: (convId: string, channelId?: string | null) => Promise<void>;
   onLeaveVoice: () => Promise<void>;
   onToggleMute: () => void;
   onToggleDeafen: () => void;
+  onToggleVoiceScreenShare?: () => Promise<void>;
+  onDismissVoiceError?: () => void;
+  registerGroupBackHandler?: (fn: (() => boolean) | null) => void;
+  workspaceLoading?: boolean;
+  workspaceError?: string | null;
+  onRetryWorkspace?: () => void;
   onPreviewMedia: (url: string, alt: string) => void;
   onJoinPublicGroup: (
     codeOrId: string
@@ -208,10 +222,23 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   onCreateCategory,
   onRefreshChannels,
   onExecuteCommand,
+  activeVoiceChannelId = null,
+  isJoiningVoice = false,
+  isVoiceScreenSharing = false,
+  localVoiceScreenStream = null,
+  remoteVoiceScreenShare = null,
+  voicePeerStates = {},
+  voiceError = null,
   onJoinVoice,
   onLeaveVoice,
   onToggleMute,
   onToggleDeafen,
+  onToggleVoiceScreenShare,
+  onDismissVoiceError,
+  registerGroupBackHandler,
+  workspaceLoading = false,
+  workspaceError = null,
+  onRetryWorkspace,
   onPreviewMedia,
   onJoinPublicGroup,
   isVisible = true,
@@ -476,10 +503,20 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               onTypingSignal={() => onTypingSignal(activeConversation.id)}
               onOpenProfile={onOpenFriendProfile}
               onOpenGroupSettings={(section) => onOpenGroupSettings(activeConversation, section)}
-              onJoinVoice={() => onJoinVoice(activeConversation.id)}
+              activeVoiceChannelId={activeVoiceChannelId}
+              isJoiningVoice={isJoiningVoice}
+              isVoiceScreenSharing={isVoiceScreenSharing}
+              localVoiceScreenStream={localVoiceScreenStream}
+              remoteVoiceScreenShare={remoteVoiceScreenShare}
+              voicePeerStates={voicePeerStates}
+              voiceError={voiceError}
+              onJoinVoice={(chId) => onJoinVoice(activeConversation.id, chId)}
               onLeaveVoice={onLeaveVoice}
               onToggleMute={onToggleMute}
               onToggleDeafen={onToggleDeafen}
+              onToggleVoiceScreenShare={onToggleVoiceScreenShare}
+              onDismissVoiceError={onDismissVoiceError}
+              registerGroupBackHandler={registerGroupBackHandler}
               onPreviewMedia={onPreviewMedia}
               isVisible={isVisible}
               chatStreak={streaksByConv?.[activeConversation.id] ?? null}
@@ -553,6 +590,17 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
             {/* Home Main Content */}
             <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 pb-28 lg:pb-10 relative">
               <div className="max-w-3xl mx-auto space-y-5 relative z-10">
+                {workspaceLoading && conversations.length === 0 && acceptedFriends.length === 0 && (
+                  <AsyncStateView kind="loading" title="Loading chats and servers..." />
+                )}
+                {workspaceError && conversations.length === 0 && (
+                  <AsyncStateView
+                    kind="error"
+                    title="Unable to sync workspace"
+                    message={workspaceError}
+                    onRetry={onRetryWorkspace}
+                  />
+                )}
                 {/* Segmented Navigation: Friends | Chats | Groups */}
                 <nav
                   aria-label="Home sections"

@@ -16,6 +16,7 @@ import {
   computeRealRoleMemberCounts,
   isEveryoneRole,
 } from '../src/lib/rolePermissions.ts';
+import { isBlockedPair, sendPushToUser } from './pushService.ts';
 
 export function isMissingMigration028Error(err: unknown): boolean {
   const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
@@ -483,7 +484,7 @@ function slugify(raw: string): string {
 }
 
 function makeInviteToken(): string {
-  return 'FLK-' + crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 6);
+  return 'FLK-' + crypto.randomBytes(10).toString('hex').toUpperCase();
 }
 
 // Sliding-window rate limiter per user+action
@@ -523,6 +524,8 @@ export interface GroupsRouterDeps {
     fbUser: GroupsVerifiedUser,
     supabaseAdmin: SupabaseClient | null
   ) => Promise<boolean>;
+  optionalAuthUser?: (req: Request) => Promise<GroupsVerifiedUser | null>;
+  hasFirebaseAdminCredential?: () => boolean;
 }
 
 const VALID_ROLES = new Set<GroupRole>(['owner', 'admin', 'moderator', 'staff', 'member']);
@@ -1485,11 +1488,24 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       if (joinErr) throw joinErr;
 
       if (inviteRow) {
-        await supabase
+        let updateQuery = supabase
           .from('group_invites')
           .update({ uses_count: (inviteRow.uses_count ?? 0) + 1 })
           .eq('id', inviteRow.id);
+        if (inviteRow.max_uses !== null && inviteRow.max_uses !== undefined) {
+          updateQuery = updateQuery.lt('uses_count', inviteRow.max_uses);
+        }
+        await updateQuery;
       }
+
+      // Mark any pending group_invite notifications for this user & group as read
+      await supabase
+        .from('notifications')
+        .update({ is_read: true })
+        .eq('user_id', caller.id)
+        .eq('type', 'group_invite')
+        .eq('entity_id', groupRow.id)
+        .then(() => undefined, () => undefined);
 
       await recordAudit(supabase, {
         conversationId: groupRow.id,
@@ -1506,6 +1522,386 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         error: err instanceof Error ? err.message : 'Unable to join group.',
       });
     }
+  });
+
+  // 4b. Public / Optional-Auth Invite Preview (for /invite/:token & ?invite= landing page)
+  router.get('/invites/:token/preview', async (req: Request, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+
+    let rawToken = typeof req.params.token === 'string' ? req.params.token.trim() : '';
+    if (rawToken.toLowerCase().includes('invite=')) {
+      rawToken = rawToken.split(/invite=/i).pop()!.split('&')[0]!.trim();
+    } else if (rawToken.includes('/')) {
+      rawToken = rawToken.split('/').filter(Boolean).pop()!.trim();
+    }
+    if (!rawToken || rawToken.length < 3 || rawToken.length > 64) {
+      res.status(400).json({
+        valid: false,
+        status: 'invalid',
+        error: 'Invalid invite link format.',
+      });
+      return;
+    }
+
+    try {
+      let viewerProfileId: string | null = null;
+      if (deps.optionalAuthUser) {
+        const fbUser = await deps.optionalAuthUser(req).catch(() => null);
+        if (fbUser?.uid) {
+          const { data: viewerProf } = await supabase
+            .from('profiles')
+            .select('id')
+            .eq('firebase_uid', fbUser.uid)
+            .maybeSingle();
+          viewerProfileId = viewerProf?.id ? String(viewerProf.id) : null;
+        }
+      }
+
+      let inviteRow: Record<string, any> | null = null;
+      let groupRow: Record<string, any> | null = null;
+
+      const invRes = await supabase
+        .from('group_invites')
+        .select('*')
+        .ilike('token', rawToken)
+        .maybeSingle();
+
+      if (!invRes.error && invRes.data) {
+        inviteRow = invRes.data as Record<string, any>;
+        const { data: gData } = await supabase
+          .from('conversations')
+          .select('*')
+          .eq('id', inviteRow.conversation_id)
+          .eq('type', 'group')
+          .maybeSingle();
+        groupRow = gData;
+      } else {
+        const { data: byCode } = await supabase
+          .from('conversations')
+          .select('*')
+          .eq('type', 'group')
+          .ilike('invite_code', rawToken)
+          .maybeSingle();
+        if (byCode) {
+          groupRow = byCode;
+        } else if (/^[0-9a-f-]{36}$/i.test(rawToken)) {
+          const { data: byId } = await supabase
+            .from('conversations')
+            .select('*')
+            .eq('type', 'group')
+            .eq('is_public', true)
+            .eq('id', rawToken)
+            .maybeSingle();
+          groupRow = byId;
+        }
+      }
+
+      if (!groupRow) {
+        res.status(404).json({
+          valid: false,
+          status: 'not_found',
+          error: 'Invite link is invalid or this server is no longer available.',
+        });
+        return;
+      }
+
+      const { count: memberCount } = await supabase
+        .from('conversation_members')
+        .select('user_id', { count: 'exact', head: true })
+        .eq('conversation_id', groupRow.id);
+
+      let status:
+        | 'valid'
+        | 'revoked'
+        | 'expired'
+        | 'exhausted'
+        | 'banned'
+        | 'already_member' = 'valid';
+
+      if (inviteRow?.is_revoked) {
+        status = 'revoked';
+      } else if (inviteRow?.expires_at && new Date(inviteRow.expires_at).getTime() <= Date.now()) {
+        status = 'expired';
+      } else if (
+        inviteRow?.max_uses !== null &&
+        inviteRow?.max_uses !== undefined &&
+        (inviteRow.uses_count ?? 0) >= inviteRow.max_uses
+      ) {
+        status = 'exhausted';
+      }
+
+      if (viewerProfileId) {
+        const [{ data: ban }, { data: mem }] = await Promise.all([
+          supabase
+            .from('group_bans')
+            .select('id')
+            .eq('conversation_id', groupRow.id)
+            .eq('user_id', viewerProfileId)
+            .maybeSingle(),
+          supabase
+            .from('conversation_members')
+            .select('user_id')
+            .eq('conversation_id', groupRow.id)
+            .eq('user_id', viewerProfileId)
+            .maybeSingle(),
+        ]);
+        if (ban) {
+          status = 'banned';
+        } else if (mem) {
+          status = 'already_member';
+        }
+      }
+
+      let inviter: { display_name: string; avatar_url: string | null } | null = null;
+      if (inviteRow?.created_by) {
+        const { data: inviterProf } = await supabase
+          .from('profiles')
+          .select('display_name, avatar_url')
+          .eq('id', inviteRow.created_by)
+          .maybeSingle();
+        if (inviterProf) {
+          inviter = {
+            display_name: String(inviterProf.display_name || 'Member'),
+            avatar_url: (inviterProf.avatar_url as string | null) ?? null,
+          };
+        }
+      }
+
+      const safeGroup = {
+        id: groupRow.id,
+        name: groupRow.name || 'Community Server',
+        description: groupRow.description || '',
+        icon_url: groupRow.icon_url ?? null,
+        banner_url: groupRow.banner_url ?? null,
+        icon_emoji: groupRow.icon_emoji ?? null,
+        accent_color: groupRow.accent_color ?? '#FFFFFF',
+        category: groupRow.category ?? 'Community',
+        is_verified: Boolean(groupRow.is_verified),
+        is_public: Boolean(groupRow.is_public),
+        require_approval: Boolean(groupRow.require_approval),
+        server_tag: groupRow.server_tag ?? null,
+        member_count: typeof memberCount === 'number' ? memberCount : 1,
+      };
+
+      res.json({
+        valid: status === 'valid' || status === 'already_member',
+        status,
+        invite: {
+          token: inviteRow?.token ?? rawToken,
+          expires_at: inviteRow?.expires_at ?? null,
+          max_uses: inviteRow?.max_uses ?? null,
+          uses_count: inviteRow?.uses_count ?? 0,
+        },
+        inviter,
+        group: safeGroup,
+      });
+    } catch (err) {
+      res.status(500).json({
+        valid: false,
+        status: 'error',
+        error: err instanceof Error ? err.message : 'Unable to load server invitation preview.',
+      });
+    }
+  });
+
+  // 4c. Accept / Decline Server Invitation Explicitly
+  router.post('/invites/:token/accept', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const token = typeof req.params.token === 'string' ? req.params.token.trim() : '';
+    const notificationId =
+      typeof req.body?.notificationId === 'string' ? req.body.notificationId.trim() : null;
+    if (!token) {
+      res.status(400).json({ error: 'Invite token is required.' });
+      return;
+    }
+
+    try {
+      let inviteRow: Record<string, any> | null = null;
+      let groupRow: Record<string, any> | null = null;
+
+      const invRes = await supabase
+        .from('group_invites')
+        .select('*')
+        .ilike('token', token)
+        .maybeSingle();
+
+      if (!invRes.error && invRes.data) {
+        inviteRow = invRes.data as Record<string, any>;
+        if (inviteRow.is_revoked) {
+          res.status(410).json({ error: 'This invite link has been revoked.' });
+          return;
+        }
+        if (inviteRow.expires_at && new Date(inviteRow.expires_at).getTime() <= Date.now()) {
+          res.status(410).json({ error: 'This invite link has expired.' });
+          return;
+        }
+        if (inviteRow.max_uses !== null && inviteRow.uses_count >= inviteRow.max_uses) {
+          res.status(410).json({ error: 'This invite link has reached its maximum usage limit.' });
+          return;
+        }
+        const gRes = await supabase
+          .from('conversations')
+          .select('*')
+          .eq('id', inviteRow.conversation_id)
+          .eq('type', 'group')
+          .maybeSingle();
+        groupRow = gRes.data;
+      } else {
+        const byCodeRes = await supabase
+          .from('conversations')
+          .select('*')
+          .eq('type', 'group')
+          .ilike('invite_code', token)
+          .maybeSingle();
+        groupRow = byCodeRes.data;
+      }
+
+      if (!groupRow) {
+        res.status(404).json({ error: 'Invite link is invalid or the server no longer exists.' });
+        return;
+      }
+
+      const { data: banRow } = await supabase
+        .from('group_bans')
+        .select('id, reason')
+        .eq('conversation_id', groupRow.id)
+        .eq('user_id', caller.id)
+        .maybeSingle();
+
+      if (banRow) {
+        res.status(403).json({
+          error: `You are banned from this group${banRow.reason ? `: ${banRow.reason}` : '.'}`,
+        });
+        return;
+      }
+
+      const { data: existingMem } = await supabase
+        .from('conversation_members')
+        .select('user_id')
+        .eq('conversation_id', groupRow.id)
+        .eq('user_id', caller.id)
+        .maybeSingle();
+
+      if (existingMem) {
+        if (notificationId) {
+          await supabase
+            .from('notifications')
+            .update({ is_read: true })
+            .eq('id', notificationId)
+            .eq('user_id', caller.id)
+            .then(() => undefined, () => undefined);
+        }
+        res.json({ status: 'already_member', conversationId: groupRow.id });
+        return;
+      }
+
+      const { error: joinErr } = await supabase.from('conversation_members').insert({
+        conversation_id: groupRow.id,
+        user_id: caller.id,
+        role: 'member',
+      });
+      if (joinErr) throw joinErr;
+
+      if (inviteRow) {
+        let updateQuery = supabase
+          .from('group_invites')
+          .update({ uses_count: (inviteRow.uses_count ?? 0) + 1 })
+          .eq('id', inviteRow.id);
+        if (inviteRow.max_uses !== null && inviteRow.max_uses !== undefined) {
+          updateQuery = updateQuery.lt('uses_count', inviteRow.max_uses);
+        }
+        await updateQuery;
+      }
+
+      await supabase
+        .from('notifications')
+        .update({ is_read: true })
+        .eq('user_id', caller.id)
+        .eq('type', 'group_invite')
+        .eq('entity_id', groupRow.id)
+        .then(() => undefined, () => undefined);
+
+      await recordAudit(supabase, {
+        conversationId: groupRow.id,
+        actorId: caller.id,
+        action: 'member_joined',
+        targetType: 'member',
+        targetId: caller.id,
+        details: { viaInvite: true },
+      });
+
+      res.json({ status: 'joined', conversationId: groupRow.id });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to accept group invite.',
+      });
+    }
+  });
+
+  router.post('/invites/:token/decline', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const token = typeof req.params.token === 'string' ? req.params.token.trim() : '';
+    const notificationId =
+      typeof req.body?.notificationId === 'string' ? req.body.notificationId.trim() : null;
+    const groupId = typeof req.body?.groupId === 'string' ? req.body.groupId.trim() : null;
+
+    if (notificationId) {
+      await supabase
+        .from('notifications')
+        .update({ is_read: true })
+        .eq('id', notificationId)
+        .eq('user_id', caller.id)
+        .then(() => undefined, () => undefined);
+    } else if (groupId) {
+      await supabase
+        .from('notifications')
+        .update({ is_read: true })
+        .eq('user_id', caller.id)
+        .eq('type', 'group_invite')
+        .eq('entity_id', groupId)
+        .then(() => undefined, () => undefined);
+    } else if (token) {
+      const { data: invRow } = await supabase
+        .from('group_invites')
+        .select('conversation_id')
+        .ilike('token', token)
+        .maybeSingle();
+      if (invRow?.conversation_id) {
+        await supabase
+          .from('notifications')
+          .update({ is_read: true })
+          .eq('user_id', caller.id)
+          .eq('type', 'group_invite')
+          .eq('entity_id', invRow.conversation_id)
+          .then(() => undefined, () => undefined);
+      }
+    }
+
+    res.json({ declined: true });
   });
 
   // 5. Full Group Workspace & Dashboard (Permissions-filtered on server)
@@ -3523,7 +3919,48 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     res.json({ ok: true, status: action });
   });
 
-  // 14. Invites with Expiration & Usage Limits
+  // 14. Invites List, Expiration/Usage Limits & Direct Friend Invitation
+  router.get('/:groupId/invites', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group || !ctx.member) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    if (!ctx.permissions.invite_members && !ctx.permissions.manage_invites && !ctx.permissions.manage_group_settings) {
+      res.status(403).json({ error: 'Forbidden: missing invite_members permission.' });
+      return;
+    }
+
+    const { data: invites, error } = await supabase
+      .from('group_invites')
+      .select('*')
+      .eq('conversation_id', groupId)
+      .order('created_at', { ascending: false })
+      .limit(25);
+
+    if (error && !isMissingMigration009TableError(error)) {
+      res.status(500).json({ error: error.message });
+      return;
+    }
+
+    res.json({
+      invites: invites ?? [],
+      fallbackInviteCode: ctx.group.invite_code ?? null,
+    });
+  });
+
   router.post('/:groupId/invites', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
@@ -3544,7 +3981,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
     const groupId = req.params.groupId;
     const ctx = await getGroupContext(supabase, groupId, caller.id);
-    if (!ctx.permissions.invite_members) {
+    if (!ctx.permissions.invite_members && !ctx.permissions.manage_invites) {
       res.status(403).json({ error: 'Forbidden: missing invite_members permission.' });
       return;
     }
@@ -3589,6 +4026,254 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     res.status(201).json({ invite: data });
   });
 
+  router.post('/:groupId/invites/send-friend', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const rate = checkSlidingRateLimit(`send-invite:${caller.id}`, 15, 60_000);
+    if (!rate.allowed) {
+      res.status(429).json({ error: `Invite rate limit exceeded. Retry in ${rate.retryAfterSec}s.` });
+      return;
+    }
+
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group || !ctx.member) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    if (!ctx.permissions.invite_members && !ctx.permissions.manage_invites) {
+      res.status(403).json({ error: 'Forbidden: missing invite_members permission.' });
+      return;
+    }
+
+    const friendUserId = typeof req.body?.friendUserId === 'string' ? req.body.friendUserId.trim() : '';
+    if (!/^[0-9a-f-]{36}$/i.test(friendUserId) || friendUserId === caller.id) {
+      res.status(400).json({ error: 'Valid friendUserId is required.' });
+      return;
+    }
+
+    try {
+      const { data: targetUser } = await supabase
+        .from('profiles')
+        .select('id, display_name, username, avatar_url')
+        .eq('id', friendUserId)
+        .maybeSingle();
+
+      if (!targetUser) {
+        res.status(404).json({ error: 'Friend profile not found.' });
+        return;
+      }
+
+      const blocked = await isBlockedPair(supabase, caller.id, friendUserId);
+      if (blocked) {
+        res.status(403).json({ error: 'Cannot invite a blocked user.' });
+        return;
+      }
+
+      const [{ data: banRow }, { data: existingMem }] = await Promise.all([
+        supabase
+          .from('group_bans')
+          .select('id')
+          .eq('conversation_id', groupId)
+          .eq('user_id', friendUserId)
+          .maybeSingle(),
+        supabase
+          .from('conversation_members')
+          .select('user_id')
+          .eq('conversation_id', groupId)
+          .eq('user_id', friendUserId)
+          .maybeSingle(),
+      ]);
+
+      if (banRow) {
+        res.status(403).json({ error: 'This user is banned from the server.' });
+        return;
+      }
+      if (existingMem) {
+        res.status(409).json({ error: `${targetUser.display_name || 'User'} is already a member.`, alreadyMember: true });
+        return;
+      }
+
+      // Prevent duplicate active invite notifications within 15 minutes
+      const duplicateWindowIso = new Date(Date.now() - 15 * 60_000).toISOString();
+      const { data: recentNotif } = await supabase
+        .from('notifications')
+        .select('id')
+        .eq('user_id', friendUserId)
+        .eq('type', 'group_invite')
+        .eq('entity_id', groupId)
+        .eq('is_read', false)
+        .gte('created_at', duplicateWindowIso)
+        .limit(1)
+        .maybeSingle();
+
+      if (recentNotif) {
+        res.status(409).json({
+          error: `An active invite was already sent to ${targetUser.display_name || 'this friend'}.`,
+          duplicate: true,
+        });
+        return;
+      }
+
+      // Ensure an active invite token exists for this server
+      const nowIso = new Date().toISOString();
+      let inviteToken = typeof req.body?.inviteToken === 'string' ? req.body.inviteToken.trim() : '';
+      let activeInviteRow: Record<string, any> | null = null;
+
+      if (inviteToken) {
+        const { data: found } = await supabase
+          .from('group_invites')
+          .select('*')
+          .eq('conversation_id', groupId)
+          .ilike('token', inviteToken)
+          .eq('is_revoked', false)
+          .maybeSingle();
+        if (
+          found &&
+          (!found.expires_at || found.expires_at > nowIso) &&
+          (found.max_uses === null || (found.uses_count ?? 0) < found.max_uses)
+        ) {
+          activeInviteRow = found;
+          inviteToken = String(found.token);
+        } else {
+          inviteToken = '';
+        }
+      }
+
+      if (!activeInviteRow) {
+        const { data: existingInvites } = await supabase
+          .from('group_invites')
+          .select('*')
+          .eq('conversation_id', groupId)
+          .eq('is_revoked', false)
+          .order('created_at', { ascending: false })
+          .limit(5);
+
+        const usable = (existingInvites ?? []).find(
+          (inv) =>
+            (!inv.expires_at || inv.expires_at > nowIso) &&
+            (inv.max_uses === null || (inv.uses_count ?? 0) < inv.max_uses)
+        );
+        if (usable) {
+          activeInviteRow = usable;
+          inviteToken = String(usable.token);
+        } else {
+          inviteToken = makeInviteToken();
+          const expiresAt = new Date(Date.now() + 7 * 24 * 3_600_000).toISOString();
+          const { data: createdInv } = await supabase
+            .from('group_invites')
+            .insert({
+              conversation_id: groupId,
+              token: inviteToken,
+              created_by: caller.id,
+              expires_at: expiresAt,
+            })
+            .select('*')
+            .maybeSingle();
+          if (createdInv) activeInviteRow = createdInv;
+        }
+      }
+
+      if (!inviteToken) {
+        inviteToken = String(ctx.group.invite_code || makeInviteToken());
+      }
+
+      const { count: memberCount } = await supabase
+        .from('conversation_members')
+        .select('user_id', { count: 'exact', head: true })
+        .eq('conversation_id', groupId);
+
+      const notifMetadata = {
+        group_id: groupId,
+        group_name: ctx.group.name || 'Community Server',
+        group_icon_url: ctx.group.icon_url ?? null,
+        group_member_count: typeof memberCount === 'number' ? memberCount : 1,
+        inviter_id: caller.id,
+        inviter_name: caller.display_name || 'Member',
+        inviter_avatar_url: caller.avatar_url ?? null,
+        invite_token: inviteToken,
+      };
+
+      const notifBase = {
+        user_id: friendUserId,
+        actor_id: caller.id,
+        type: 'group_invite',
+        title: `Invited to ${ctx.group.name || 'Server'}`,
+        body: `${caller.display_name || 'A friend'} invited you to join ${ctx.group.name || 'their server'}.`,
+        entity_id: groupId,
+      };
+
+      let notifRes = await supabase
+        .from('notifications')
+        .insert({ ...notifBase, metadata: notifMetadata })
+        .select('*')
+        .single();
+
+      if (notifRes.error && (notifRes.error.code === '42703' || String(notifRes.error.message || '').includes('metadata'))) {
+        notifRes = await supabase
+          .from('notifications')
+          .insert({
+            ...notifBase,
+            body: `${notifBase.body} [code:${inviteToken}]`,
+          })
+          .select('*')
+          .single();
+      }
+
+      if (notifRes.error) throw notifRes.error;
+
+      const push = await sendPushToUser(
+        supabase,
+        {
+          recipientId: friendUserId,
+          actorId: caller.id,
+          category: 'group_invite',
+          title: `Server invite: ${ctx.group.name || 'FLICK CHAT'}`,
+          body: `${caller.display_name || 'A friend'} invited you to join ${ctx.group.name || 'their server'}`,
+          channelId: 'flick_invites',
+          tag: `invite:${groupId}`,
+          data: {
+            type: 'group_invite',
+            groupId,
+            groupName: String(ctx.group.name || 'Server'),
+            inviteToken,
+            notificationId: String(notifRes.data?.id ?? ''),
+          },
+        },
+        { hasFirebaseAdminCredential: deps.hasFirebaseAdminCredential?.() }
+      );
+
+      await recordAudit(supabase, {
+        conversationId: groupId,
+        actorId: caller.id,
+        action: 'friend_invited',
+        targetType: 'member',
+        targetId: friendUserId,
+        details: { inviteToken },
+      });
+
+      res.status(201).json({
+        sent: true,
+        inviteToken,
+        notification: notifRes.data,
+        push,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to send server invitation.',
+      });
+    }
+  });
+
   router.delete('/:groupId/invites/:inviteId', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
@@ -3603,7 +4288,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
     const { groupId, inviteId } = req.params;
     const ctx = await getGroupContext(supabase, groupId, caller.id);
-    if (!ctx.permissions.invite_members && !ctx.permissions.manage_group_settings) {
+    if (!ctx.permissions.invite_members && !ctx.permissions.manage_invites && !ctx.permissions.manage_group_settings) {
       res.status(403).json({ error: 'Forbidden: missing permission to revoke invite links.' });
       return;
     }

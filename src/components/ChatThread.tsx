@@ -54,10 +54,14 @@ import {
   Zap,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
+import { CategoryChannelsView } from './CategoryChannelsView';
 import { CategoryManagementPage } from './CategoryManagementPage';
 import { ChatMediaPicker, type MediaPickerTab } from './ChatMediaPicker';
 import { ChatStreakModal, StreakFlameBadge } from './ChatStreakModal';
+import { LoadingSpinner } from './LoadingSpinner';
+import { ServerInviteView } from './ServerInviteView';
 import { VoiceMessageBubble } from './VoiceMessageBubble';
+import { VoiceRoomView } from './VoiceRoomView';
 import { isNativeAndroid, pickNativeImageAsFile } from '../lib/capacitorBridge';
 import { formatBytes, formatClockTime, formatDuration, isSafeMediaUrl } from '../lib/validation';
 import {
@@ -169,10 +173,20 @@ interface ChatThreadProps {
   onTypingSignal: () => void;
   onOpenProfile: (profile: Profile) => void;
   onOpenGroupSettings: (initialSection?: 'menu' | 'overview' | 'channels' | 'roles' | 'members' | 'permissions' | 'invites' | 'boost' | 'moderation') => void;
-  onJoinVoice: () => Promise<void>;
+  activeVoiceChannelId?: string | null;
+  isJoiningVoice?: boolean;
+  isVoiceScreenSharing?: boolean;
+  localVoiceScreenStream?: MediaStream | null;
+  remoteVoiceScreenShare?: { userId: string; userName: string; stream: MediaStream } | null;
+  voicePeerStates?: Record<string, 'connecting' | 'connected'>;
+  voiceError?: string | null;
+  onJoinVoice: (channelId?: string | null) => Promise<void>;
   onLeaveVoice: () => Promise<void>;
   onToggleMute: () => void;
   onToggleDeafen: () => void;
+  onToggleVoiceScreenShare?: () => Promise<void>;
+  onDismissVoiceError?: () => void;
+  registerGroupBackHandler?: (fn: (() => boolean) | null) => void;
   onPreviewMedia: (url: string, alt: string) => void;
   isVisible?: boolean;
   chatStreak?: ChatStreakState | null;
@@ -249,10 +263,20 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   onTypingSignal,
   onOpenProfile,
   onOpenGroupSettings,
+  activeVoiceChannelId = null,
+  isJoiningVoice = false,
+  isVoiceScreenSharing = false,
+  localVoiceScreenStream = null,
+  remoteVoiceScreenShare = null,
+  voicePeerStates = {},
+  voiceError = null,
   onJoinVoice,
   onLeaveVoice,
   onToggleMute,
   onToggleDeafen,
+  onToggleVoiceScreenShare,
+  onDismissVoiceError,
+  registerGroupBackHandler,
   onPreviewMedia,
   isVisible = true,
   chatStreak = null,
@@ -268,7 +292,6 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [sending, setSending] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [voiceOpen, setVoiceOpen] = useState(false);
   const [pinsOpen, setPinsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -417,17 +440,54 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   });
   const [commandNotice, setCommandNotice] = useState<string | null>(null);
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
-  const [mobileGroupView, setMobileGroupView] = useState<'sidebar' | 'category' | 'channel'>('sidebar');
+  const [selectedVoiceChannelId, setSelectedVoiceChannelId] = useState<string | null>(null);
+  const [groupView, setGroupView] = useState<
+    'sidebar' | 'categoryChannels' | 'categoryManage' | 'channel' | 'voiceRoom' | 'invite'
+  >('sidebar');
   const [refreshingChannels, setRefreshingChannels] = useState(false);
   const [contextMenuTarget, setContextMenuTarget] = useState<
     { type: 'category'; cat: GroupCategory } | { type: 'channel'; ch: GroupChannel } | null
   >(null);
 
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressTriggeredRef = useRef(false);
+
+  const clearCategoryLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStartRef.current = null;
+  };
+
+  useEffect(() => clearCategoryLongPress, []);
+
   useEffect(() => {
     setSelectedCategoryId(null);
-    setMobileGroupView('sidebar');
+    setSelectedVoiceChannelId(null);
+    setGroupView('sidebar');
     setContextMenuTarget(null);
   }, [conversation.id]);
+
+  useEffect(() => {
+    if (inVoiceRoom && activeVoiceChannelId && !selectedVoiceChannelId) {
+      setSelectedVoiceChannelId(activeVoiceChannelId);
+    }
+  }, [inVoiceRoom, activeVoiceChannelId, selectedVoiceChannelId]);
+
+  useEffect(() => {
+    if (!isGroup || !registerGroupBackHandler) return;
+    registerGroupBackHandler(() => {
+      if (groupView !== 'sidebar') {
+        setSelectedCategoryId(null);
+        setGroupView('sidebar');
+        return true;
+      }
+      return false;
+    });
+    return () => registerGroupBackHandler(null);
+  }, [isGroup, groupView, registerGroupBackHandler]);
 
   const channels = useMemo(() => {
     const seen = new Set<string>();
@@ -455,25 +515,35 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   useEffect(() => {
     if (selectedCategoryId && !categories.some((c) => c.id === selectedCategoryId)) {
       setSelectedCategoryId(null);
-      setMobileGroupView((prev) => (prev === 'category' ? 'sidebar' : prev));
+      setGroupView((prev) =>
+        prev === 'categoryChannels' || prev === 'categoryManage' ? 'sidebar' : prev
+      );
     }
   }, [categories, selectedCategoryId]);
 
-  const openCategoryPage = (cat: GroupCategory) => {
+  const openCategoryChannelsView = (cat: GroupCategory) => {
     setContextMenuTarget(null);
     setSelectedCategoryId(cat.id);
-    setMobileGroupView('category');
+    setGroupView('categoryChannels');
+  };
+
+  const openCategoryManagePage = (cat: GroupCategory) => {
+    if (!showSettingsButton) return;
+    setContextMenuTarget(null);
+    setSelectedCategoryId(cat.id);
+    setGroupView('categoryManage');
   };
 
   const openChannelView = (ch: GroupChannel) => {
     setContextMenuTarget(null);
     setSelectedCategoryId(null);
     if (ch.channel_type === 'voice') {
-      setVoiceOpen(true);
+      setSelectedVoiceChannelId(ch.id);
+      setGroupView('voiceRoom');
     } else {
       onSelectChannel?.(ch.id);
+      setGroupView('channel');
     }
-    setMobileGroupView('channel');
   };
 
   useEffect(() => {
@@ -1068,7 +1138,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   const renderChannelRow = (ch: GroupChannel) => {
     const isVoice = ch.channel_type === 'voice';
-    const isActive = !selectedCategory && (isVoice ? voiceOpen || inVoiceRoom : activeChannel?.id === ch.id);
+    const isActive =
+      !selectedCategory &&
+      (isVoice
+        ? groupView === 'voiceRoom' || (inVoiceRoom && activeVoiceChannelId === ch.id)
+        : activeChannel?.id === ch.id && groupView !== 'voiceRoom' && groupView !== 'invite');
     return (
       <div key={`ch-${ch.id}`} className="space-y-1">
         <div
@@ -1189,8 +1263,45 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 >
                   <button
                     type="button"
-                    onClick={() => openCategoryPage(cat)}
-                    className="flex-1 min-w-0 min-h-[28px] text-[11px] font-bold uppercase tracking-wider flex items-center gap-2 text-left cursor-pointer"
+                    onPointerDown={(e) => {
+                      clearCategoryLongPress();
+                      longPressTriggeredRef.current = false;
+                      if (!showSettingsButton) return;
+                      longPressStartRef.current = { x: e.clientX, y: e.clientY };
+                      longPressTimerRef.current = window.setTimeout(() => {
+                        longPressTriggeredRef.current = true;
+                        longPressTimerRef.current = null;
+                        openCategoryManagePage(cat);
+                      }, 480);
+                    }}
+                    onPointerMove={(e) => {
+                      if (!longPressStartRef.current || longPressTimerRef.current === null) return;
+                      const dx = e.clientX - longPressStartRef.current.x;
+                      const dy = e.clientY - longPressStartRef.current.y;
+                      if (Math.hypot(dx, dy) > 8) {
+                        clearCategoryLongPress();
+                      }
+                    }}
+                    onPointerUp={clearCategoryLongPress}
+                    onPointerCancel={clearCategoryLongPress}
+                    onPointerLeave={clearCategoryLongPress}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                    }}
+                    onClick={() => {
+                      clearCategoryLongPress();
+                      if (longPressTriggeredRef.current) {
+                        longPressTriggeredRef.current = false;
+                        return;
+                      }
+                      openCategoryChannelsView(cat);
+                    }}
+                    aria-label={
+                      showSettingsButton
+                        ? `Open ${cat.name} channels (hold to manage category)`
+                        : `Open ${cat.name} channels`
+                    }
+                    className="flex-1 min-w-0 min-h-[28px] text-[11px] font-bold uppercase tracking-wider flex items-center gap-2 text-left cursor-pointer select-none"
                   >
                     <ChevronRight className="w-3.5 h-3.5 shrink-0 text-neutral-400" />
                     <span className="truncate">{cat.name}</span>
@@ -1216,7 +1327,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     {showSettingsButton && (
                       <button
                         type="button"
-                        onClick={() => openCategoryPage(cat)}
+                        onClick={() => openCategoryManagePage(cat)}
                         aria-label={`Category options for ${cat.name}`}
                         className="h-7 w-7 rounded-xl text-neutral-500 hover:text-white hover:bg-white/10 flex items-center justify-center cursor-pointer"
                       >
@@ -1256,7 +1367,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       </button>
       <button
         type="button"
-        onClick={() => onCopyInviteLink?.()}
+        onClick={() => {
+          setSelectedCategoryId(null);
+          setGroupView('invite');
+        }}
         className={`${
           compact ? 'py-2 px-1' : 'py-2.5 px-1.5'
         } rounded-[14px] bg-[#1C1C20] border border-white/[0.08] hover:border-white/25 text-white flex flex-col items-center justify-center gap-1 cursor-pointer press-scale transition-colors`}
@@ -1302,7 +1416,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         <aside
           aria-label="Community sidebar"
           className={`${
-            mobileGroupView === 'sidebar' ? 'flex w-full' : 'hidden'
+            groupView === 'sidebar' ? 'flex w-full' : 'hidden'
           } lg:flex lg:w-[304px] xl:w-[320px] shrink-0 h-full flex-col bg-[#0D0D0F] border-r border-white/[0.07] overflow-hidden`}
         >
           {/* Optional Group Banner */}
@@ -1415,13 +1529,97 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         </aside>
       )}
 
-      {/* Full-Screen Category Management Page (when a category is clicked) */}
-      {isGroup && selectedCategory && (
-        <div
-          className={`${
-            mobileGroupView === 'category' ? 'flex' : 'hidden'
-          } lg:flex flex-1 min-w-0 h-full`}
-        >
+      {/* Dedicated Server Invite Screen (Phase 05) */}
+      {isGroup && groupView === 'invite' && (
+        <div className="flex flex-1 min-w-0 h-full">
+          <ServerInviteView
+            group={conversation}
+            friendships={friendships}
+            currentUserId={currentUser.id}
+            canCreateInvites={showSettingsButton || combinedRoleContext.merged.create_invites !== false}
+            onBack={() => setGroupView('sidebar')}
+          />
+        </div>
+      )}
+
+      {/* Dedicated Voice Room Screen (Phase 09 - 11) */}
+      {isGroup && groupView === 'voiceRoom' && (() => {
+        const resolvedVoiceCh: GroupChannel =
+          groupChannels.find((c) => c.id === (selectedVoiceChannelId || activeVoiceChannelId)) ??
+          groupChannels.find((c) => c.channel_type === 'voice') ?? {
+            id: `${conversation.id}-voice`,
+            conversation_id: conversation.id,
+            name: 'Voice Room',
+            slug: 'voice-room',
+            description: 'Voice Room',
+            channel_type: 'voice',
+            position: 99,
+            is_readonly: false,
+            is_private: false,
+            category_id: null,
+            allowed_roles: [],
+            slowmode_seconds: 0,
+            created_at: conversation.created_at,
+            updated_at: conversation.updated_at,
+          };
+        return (
+          <div className="flex flex-1 min-w-0 h-full">
+            <VoiceRoomView
+              channel={resolvedVoiceCh}
+              groupName={title || 'Server'}
+              currentUser={currentUser}
+              participants={uniqueVoiceParticipants}
+              isJoined={inVoiceRoom}
+              isJoining={isJoiningVoice}
+              isMuted={isMuted}
+              isDeafened={isDeafened}
+              isSpeaking={isSpeaking}
+              isScreenSharing={isVoiceScreenSharing}
+              localScreenStream={localVoiceScreenStream}
+              remoteScreenShare={remoteVoiceScreenShare}
+              peerConnectionStates={voicePeerStates}
+              error={voiceError}
+              canInvite={showSettingsButton || combinedRoleContext.merged.create_invites !== false}
+              onBack={() => setGroupView('sidebar')}
+              onJoinVoice={() => onJoinVoice(resolvedVoiceCh.id)}
+              onLeaveVoice={onLeaveVoice}
+              onToggleMute={onToggleMute}
+              onToggleDeafen={onToggleDeafen}
+              onToggleScreenShare={() => onToggleVoiceScreenShare?.()}
+              onOpenChannelChat={() => {
+                const textCh = groupChannels.find((c) => c.channel_type !== 'voice');
+                if (textCh) onSelectChannel?.(textCh.id);
+                setSelectedCategoryId(null);
+                setGroupView('channel');
+              }}
+              onOpenInvite={() => setGroupView('invite')}
+              onDismissError={onDismissVoiceError}
+            />
+          </div>
+        );
+      })()}
+
+      {/* Read-Only Category Channels View (Single Tap - Phase 03) */}
+      {isGroup && selectedCategory && groupView === 'categoryChannels' && (
+        <div className="flex flex-1 min-w-0 h-full">
+          <CategoryChannelsView
+            category={selectedCategory}
+            channels={groupChannels.filter((c) => c.category_id === selectedCategory.id)}
+            activeChannelId={activeChannel?.id ?? null}
+            voiceParticipants={uniqueVoiceParticipants}
+            reducedMotion={reducedMotion}
+            onBack={() => {
+              setSelectedCategoryId(null);
+              setGroupView('sidebar');
+            }}
+            onSelectChannel={(ch) => openChannelView(ch)}
+          />
+        </div>
+      )}
+
+      {/* Full-Screen Category Management Page (Authorized Long-Press - Phase 03 / 04) */}
+      {isGroup && selectedCategory && groupView === 'categoryManage' && showSettingsButton && (
+        <div className="flex flex-1 min-w-0 h-full">
           <CategoryManagementPage
             groupId={conversation.id}
             category={selectedCategory}
@@ -1431,7 +1629,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             reducedMotion={reducedMotion}
             onBack={() => {
               setSelectedCategoryId(null);
-              setMobileGroupView('sidebar');
+              setGroupView('sidebar');
             }}
             onOpenChannel={(ch) => openChannelView(ch)}
             onManageCategoryPermissions={onManageCategoryPermissions}
@@ -1450,9 +1648,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       <div
         className={`${
           isGroup
-            ? selectedCategory
+            ? groupView === 'invite' ||
+              groupView === 'voiceRoom' ||
+              groupView === 'categoryChannels' ||
+              groupView === 'categoryManage'
               ? 'hidden'
-              : mobileGroupView === 'channel'
+              : groupView === 'channel'
               ? 'flex'
               : 'hidden lg:flex'
             : 'flex'
@@ -1471,7 +1672,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (isGroup) setMobileGroupView('sidebar');
+                  if (isGroup) setGroupView('sidebar');
                   else onBack?.();
                 }}
                 aria-label={isGroup ? 'Back to channels' : 'Back to home'}
@@ -1656,18 +1857,22 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             {isGroup && conversation.voice_room_enabled && (
               <button
                 type="button"
-                onClick={() => setVoiceOpen((v) => !v)}
-                aria-label="Toggle voice room"
+                onClick={() => {
+                  const voiceCh = groupChannels.find((c) => c.channel_type === 'voice');
+                  if (voiceCh) setSelectedVoiceChannelId(voiceCh.id);
+                  setGroupView('voiceRoom');
+                }}
+                aria-label="Open voice room"
                 className={`min-h-[40px] px-2.5 rounded-xl border flex items-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer press-scale whitespace-nowrap ${
-                  inVoiceRoom || voiceOpen
+                  inVoiceRoom
                     ? 'bg-white text-black border-white'
                     : 'bg-[#161618] text-white border-[#2C2C30] hover:bg-[#1E1E22] hover:border-white/40'
                 }`}
               >
                 <Radio className="w-4 h-4" />
-                <span className="hidden sm:inline">Voice Room</span>
-                {voiceParticipants.length > 0 && (
-                  <span className="font-mono-tabular">{voiceParticipants.length}</span>
+                <span className="hidden sm:inline">{inVoiceRoom ? 'In VC' : 'Voice Room'}</span>
+                {uniqueVoiceParticipants.length > 0 && (
+                  <span className="font-mono-tabular">{uniqueVoiceParticipants.length}</span>
                 )}
               </button>
             )}
@@ -1783,115 +1988,62 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Group Voice Room Panel */}
+      {/* Persistent Active Voice Room Bar while chatting in a channel (Phase 11) */}
       <AnimatePresence>
-        {isGroup && voiceOpen && (
+        {isGroup && inVoiceRoom && (
           <motion.section
-            aria-label="Group Voice Room"
+            aria-label="Active Voice Room"
             initial={{ opacity: 0, y: -10 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -10 }}
-            transition={{ duration: reducedMotion ? 0 : 0.2 }}
-            className="px-4 py-3 bg-[#101013] border-b border-white/12 shrink-0"
+            transition={{ duration: reducedMotion ? 0 : 0.18 }}
+            className="px-4 py-2.5 bg-[#101013] border-b border-white/15 shrink-0 flex flex-wrap items-center justify-between gap-2"
           >
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <Users className="w-4 h-4 text-white" />
-                <span className="font-display text-sm font-semibold text-white">
-                  Group Voice Room
-                </span>
-                <span className="text-xs text-neutral-400 font-mono-tabular">
-                  {voiceParticipants.length} active
-                </span>
-              </div>
+            <button
+              type="button"
+              onClick={() => setGroupView('voiceRoom')}
+              className="flex items-center gap-2 text-left cursor-pointer hover:opacity-90 min-w-0"
+            >
+              <span className="w-2 h-2 rounded-full bg-white animate-pulse shrink-0" />
+              <Volume2 className="w-4 h-4 text-white shrink-0" />
+              <span className="text-xs font-bold text-white truncate">
+                Voice Connected · {uniqueVoiceParticipants.length} active
+              </span>
+              <span className="text-[11px] text-neutral-400 underline underline-offset-2 shrink-0">
+                Return to VC
+              </span>
+            </button>
 
-              <div className="flex items-center gap-2">
-                {inVoiceRoom ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={onToggleMute}
-                      className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 border cursor-pointer press-scale ${
-                        isMuted
-                          ? 'bg-white text-black border-white'
-                          : 'bg-[#181818] text-white border-white/15'
-                      }`}
-                    >
-                      {isMuted ? (
-                        <MicOff className="w-3.5 h-3.5" />
-                      ) : (
-                        <Mic className="w-3.5 h-3.5 text-white" />
-                      )}
-                      {isMuted ? 'Muted' : 'Mic On'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onToggleDeafen}
-                      className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 border cursor-pointer press-scale ${
-                        isDeafened
-                          ? 'bg-white text-black border-white'
-                          : 'bg-[#181818] text-white border-white/15'
-                      }`}
-                    >
-                      {isDeafened ? (
-                        <HeadphoneOff className="w-3.5 h-3.5" />
-                      ) : (
-                        <Headphones className="w-3.5 h-3.5" />
-                      )}
-                      {isDeafened ? 'Deafened' : 'Audio'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void onLeaveVoice()}
-                      className="min-h-[38px] px-3 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer press-scale"
-                    >
-                      <PhoneOff className="w-3.5 h-3.5" />
-                      Leave
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void onJoinVoice()}
-                    className="min-h-[38px] px-4 rounded-xl bg-white hover:bg-neutral-200 text-black text-xs font-bold flex items-center gap-1.5 cursor-pointer press-scale"
-                  >
-                    <Mic className="w-3.5 h-3.5" />
-                    Join Voice
-                  </button>
-                )}
-              </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onToggleMute}
+                aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                className={`min-h-[34px] px-2.5 rounded-xl text-xs font-medium flex items-center gap-1 border cursor-pointer press-scale ${
+                  isMuted ? 'bg-white text-black border-white' : 'bg-[#18181B] text-white border-white/15'
+                }`}
+              >
+                {isMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={onToggleDeafen}
+                aria-label={isDeafened ? 'Undeafen audio' : 'Deafen audio'}
+                className={`min-h-[34px] px-2.5 rounded-xl text-xs font-medium flex items-center gap-1 border cursor-pointer press-scale ${
+                  isDeafened ? 'bg-white text-black border-white' : 'bg-[#18181B] text-white border-white/15'
+                }`}
+              >
+                {isDeafened ? <HeadphoneOff className="w-3.5 h-3.5" /> : <Headphones className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => void onLeaveVoice()}
+                className="min-h-[34px] px-2.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer press-scale"
+              >
+                <PhoneOff className="w-3.5 h-3.5" />
+                <span>Leave</span>
+              </button>
             </div>
-
-            {uniqueVoiceParticipants.length > 0 && (
-              <div className="mt-3 flex items-center gap-2.5 smooth-scroll-x pb-1">
-                {uniqueVoiceParticipants.map((vp) => {
-                  const speakingNow =
-                    vp.user_id === currentUser.id ? isSpeaking : Boolean(vp.is_speaking);
-                  return (
-                    <div
-                      key={vp.user_id}
-                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border shrink-0 transition-colors ${
-                        speakingNow
-                          ? 'bg-[#181818] border-white'
-                          : 'bg-[#181818] border-white/12'
-                      }`}
-                    >
-                      <Avatar
-                        src={vp.profile?.avatar_url}
-                        name={vp.profile?.display_name || 'Player'}
-                        size="xs"
-                        ring={speakingNow}
-                        decorationId={vp.profile?.equipped_decoration_id}
-                      />
-                      <span className="text-xs font-medium text-white whitespace-nowrap">
-                        {vp.profile?.display_name || 'Player'}
-                      </span>
-                      {vp.is_muted && <MicOff className="w-3 h-3 text-neutral-400" />}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
           </motion.section>
         )}
       </AnimatePresence>
@@ -2620,10 +2772,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
       {/* Composer */}
       <footer
-        className={`relative p-3 sm:p-4 border-t shrink-0 pb-[max(5.25rem,calc(4.75rem+env(safe-area-inset-bottom)))] lg:pb-4 ${
-          isPrivateDm
-            ? 'border-white/[0.08] bg-[#0A0A0C]/95 backdrop-blur-md'
-            : 'border-white/12 bg-[#08080A]'
+        className={`relative p-3 sm:p-4 border-t shrink-0 ${
+          isGroup
+            ? 'pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:pb-4 border-white/12 bg-[#08080A]'
+            : 'pb-[max(5.25rem,calc(4.75rem+env(safe-area-inset-bottom)))] lg:pb-4 border-white/[0.08] bg-[#0A0A0C]/95 backdrop-blur-md'
         }`}
       >
         {sendError && (
@@ -3180,7 +3332,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         : 'bg-[#DC2626] hover:bg-[#EF4444] text-white'
                     }`}
                   >
-                    <ArrowRight className="w-4 h-4" />
+                    {sending ? (
+                      <LoadingSpinner size="xs" />
+                    ) : (
+                      <ArrowRight className="w-4 h-4" />
+                    )}
                   </button>
                 </div>
 

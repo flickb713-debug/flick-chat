@@ -677,11 +677,14 @@ export interface Message {
 export interface VoiceParticipant {
   conversation_id: string;
   user_id: string;
+  channel_id?: string | null;
   is_muted: boolean;
   is_deafened: boolean;
   joined_at: string;
   profile?: Profile;
   is_speaking?: boolean;
+  is_screen_sharing?: boolean;
+  connection_state?: 'connecting' | 'connected' | 'reconnecting';
 }
 
 export type NotificationType =
@@ -695,6 +698,23 @@ export type NotificationType =
   | 'system'
   | 'gift_received';
 
+export interface NotificationMetadata {
+  group_id?: string;
+  group_name?: string;
+  group_icon_url?: string | null;
+  group_member_count?: number;
+  inviter_id?: string;
+  inviter_name?: string;
+  inviter_avatar_url?: string | null;
+  invite_token?: string;
+  conversation_id?: string;
+  channel_id?: string | null;
+  message_id?: string;
+  call_id?: string;
+  status?: string;
+  [key: string]: unknown;
+}
+
 export interface AppNotification {
   id: string;
   user_id: string;
@@ -703,9 +723,64 @@ export interface AppNotification {
   title: string;
   body: string;
   entity_id: string | null;
+  metadata?: NotificationMetadata | null;
   is_read: boolean;
   created_at: string;
   actor?: Profile;
+}
+
+export interface InvitePreviewPayload {
+  valid: boolean;
+  status:
+    | 'valid'
+    | 'revoked'
+    | 'expired'
+    | 'exhausted'
+    | 'not_found'
+    | 'already_member'
+    | 'banned'
+    | 'invalid'
+    | 'error';
+  error?: string;
+  invite?: {
+    token: string;
+    expires_at: string | null;
+    max_uses: number | null;
+    uses_count: number;
+  };
+  inviter?: {
+    display_name: string;
+    avatar_url: string | null;
+  } | null;
+  group?: {
+    id: string;
+    name: string;
+    description: string;
+    icon_url: string | null;
+    banner_url: string | null;
+    icon_emoji?: string | null;
+    accent_color?: string | null;
+    category?: string;
+    is_verified?: boolean;
+    is_public?: boolean;
+    require_approval?: boolean;
+    server_tag?: string | null;
+    member_count: number;
+  };
+}
+
+export interface CallSessionRecord {
+  id: string;
+  caller_id: string;
+  callee_id: string;
+  conversation_id?: string | null;
+  call_type: 'voice' | 'video';
+  status: 'ringing' | 'accepted' | 'declined' | 'cancelled' | 'missed' | 'ended';
+  created_at: string;
+  answered_at?: string | null;
+  ended_at?: string | null;
+  metadata?: Record<string, unknown>;
+  caller?: Pick<Profile, 'id' | 'display_name' | 'username' | 'avatar_url'> | null;
 }
 
 export interface GamingEvent {

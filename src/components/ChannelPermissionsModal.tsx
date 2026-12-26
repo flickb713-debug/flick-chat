@@ -8,6 +8,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Search,
   Shield,
   Trash2,
   UserPlus,
@@ -97,6 +98,8 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
     return { subject_type: 'role', subject_id: 'member' };
   });
   const [addSubjectMode, setAddSubjectMode] = useState<'none' | 'role' | 'member'>('none');
+  const [subjectSearch, setSubjectSearch] = useState('');
+  const [confirmRemoveRec, setConfirmRemoveRec] = useState<ChannelPermissionOverrideRecord | null>(null);
   const [localOverrides, setLocalOverrides] = useState<ChannelPermissionOverrideRecord[]>(overrides);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -119,6 +122,8 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
     setErrorMsg(null);
     setNoticeMsg(null);
     setAddSubjectMode('none');
+    setSubjectSearch('');
+    setConfirmRemoveRec(null);
     setNameInput(target.name || '');
     setDescInput(target.description || '');
     setIsPrivateInput(Boolean(target.is_private));
@@ -272,6 +277,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
     try {
       await api.deletePermissionOverride(groupId, rec.id);
       setLocalOverrides((prev) => prev.filter((o) => o.id !== rec.id));
+      setConfirmRemoveRec(null);
       await onUpdated?.();
       setNoticeMsg('Override removed.');
     } catch (err) {
@@ -452,7 +458,7 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
 
           {activeTab === 'overrides' && (
             <div className="space-y-4">
-              {/* Subject Picker Card */}
+              {/* Subject Picker Card with Search */}
               <div className="p-3.5 rounded-[18px] bg-[#151515] border border-[#303030] space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-[#A0A0A0]">
@@ -478,10 +484,26 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                   </div>
                 </div>
 
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-[#777777] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={subjectSearch}
+                    onChange={(e) => setSubjectSearch(e.target.value)}
+                    placeholder="Search roles or members..."
+                    aria-label="Search roles or members"
+                    className="w-full min-h-[36px] pl-8.5 pr-3 rounded-xl bg-black border border-[#303030] text-xs text-white placeholder:text-[#777777] focus:outline-none focus:border-white"
+                  />
+                </div>
+
                 {addSubjectMode === 'role' && (
                   <div className="flex flex-wrap gap-1.5 pt-1">
                     {roleOptions
                       .filter((r) => r.slug !== 'owner')
+                      .filter((r) => {
+                        const q = subjectSearch.trim().toLowerCase();
+                        return !q || r.name.toLowerCase().includes(q) || (r.slug || '').toLowerCase().includes(q);
+                      })
                       .map((r) => {
                         const sid = r.slug || r.id;
                         return (
@@ -504,75 +526,133 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
 
                 {addSubjectMode === 'member' && (
                   <div className="max-h-36 overflow-y-auto space-y-1 pt-1">
-                    {uniqueMembers.map((m) => (
-                      <button
-                        key={m.user_id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedSubject({ subject_type: 'member', subject_id: m.user_id });
-                          setAddSubjectMode('none');
-                        }}
-                        className="w-full px-3 py-2 rounded-lg bg-black border border-[#303030] text-left text-xs text-white hover:border-white/40 flex items-center justify-between cursor-pointer"
-                      >
-                        <span className="truncate">
-                          {m.profile?.display_name || m.profile?.username || m.user_id.slice(0, 8)}
-                        </span>
-                        <span className="text-[10px] text-[#A0A0A0] capitalize">{m.role}</span>
-                      </button>
-                    ))}
+                    {uniqueMembers
+                      .filter((m) => {
+                        const q = subjectSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        const label = (m.profile?.display_name || m.profile?.username || m.user_id).toLowerCase();
+                        return label.includes(q);
+                      })
+                      .map((m) => (
+                        <button
+                          key={m.user_id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedSubject({ subject_type: 'member', subject_id: m.user_id });
+                            setAddSubjectMode('none');
+                          }}
+                          className="w-full px-3 py-2 rounded-lg bg-black border border-[#303030] text-left text-xs text-white hover:border-white/40 flex items-center justify-between cursor-pointer"
+                        >
+                          <span className="truncate">
+                            {m.profile?.display_name || m.profile?.username || m.user_id.slice(0, 8)}
+                          </span>
+                          <span className="text-[10px] text-[#A0A0A0] capitalize">{m.role}</span>
+                        </button>
+                      ))}
                   </div>
                 )}
 
                 <div className="flex flex-wrap gap-1.5">
-                  {activeSubjectKeys.map((compound) => {
-                    const [st, sid] = compound.split(':') as ['role' | 'member', string];
-                    const rec = existingSubjects.get(compound);
-                    const isSelected =
-                      selectedSubject?.subject_type === st && selectedSubject?.subject_id === sid;
-                    return (
-                      <div
-                        key={compound}
-                        className={`flex items-center gap-1 rounded-xl border text-xs font-semibold transition ${
-                          isSelected
-                            ? 'bg-white text-black border-white'
-                            : 'bg-black text-neutral-200 border-[#303030]'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setSelectedSubject({ subject_type: st, subject_id: sid })}
-                          className="pl-3 pr-2 py-1.5 flex items-center gap-1.5 cursor-pointer"
+                  {activeSubjectKeys
+                    .filter((compound) => {
+                      const q = subjectSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      const [st, sid] = compound.split(':') as ['role' | 'member', string];
+                      return subjectLabel(st, sid).toLowerCase().includes(q);
+                    })
+                    .map((compound) => {
+                      const [st, sid] = compound.split(':') as ['role' | 'member', string];
+                      const rec = existingSubjects.get(compound);
+                      const isSelected =
+                        selectedSubject?.subject_type === st && selectedSubject?.subject_id === sid;
+                      const overrideCount = rec
+                        ? Object.values(rec.overrides ?? {}).filter((v) => v === 'allow' || v === 'deny').length
+                        : 0;
+                      return (
+                        <div
+                          key={compound}
+                          className={`flex items-center gap-1 rounded-xl border text-xs font-semibold transition ${
+                            isSelected
+                              ? 'bg-white text-black border-white'
+                              : 'bg-black text-neutral-200 border-[#303030]'
+                          }`}
                         >
-                          {st === 'role' ? (
-                            <Users className="w-3 h-3 shrink-0" />
-                          ) : (
-                            <Shield className="w-3 h-3 shrink-0" />
-                          )}
-                          <span>{subjectLabel(st, sid)}</span>
-                        </button>
-                        {rec && (
                           <button
                             type="button"
-                            disabled={saving}
-                            aria-label={`Remove override for ${subjectLabel(st, sid)}`}
-                            onClick={() => void handleRemoveSubjectOverride(rec)}
-                            className={`pr-2 py-1.5 cursor-pointer opacity-70 hover:opacity-100 ${
-                              isSelected ? 'text-black' : 'text-[#A0A0A0]'
-                            }`}
+                            onClick={() => setSelectedSubject({ subject_type: st, subject_id: sid })}
+                            className="pl-3 pr-2 py-1.5 flex items-center gap-1.5 cursor-pointer"
                           >
-                            <Trash2 className="w-3 h-3" />
+                            {st === 'role' ? (
+                              <Users className="w-3 h-3 shrink-0" />
+                            ) : (
+                              <Shield className="w-3 h-3 shrink-0" />
+                            )}
+                            <span>{subjectLabel(st, sid)}</span>
+                            <span
+                              className={`text-[9px] px-1.5 py-0.2 rounded font-mono-tabular ${
+                                isSelected ? 'bg-black/15 text-black' : 'bg-white/10 text-neutral-300'
+                              }`}
+                            >
+                              {overrideCount > 0 ? `${overrideCount} custom` : 'Inherited'}
+                            </span>
                           </button>
-                        )}
-                      </div>
-                    );
-                  })}
+                          {rec && (
+                            <button
+                              type="button"
+                              disabled={saving}
+                              aria-label={`Remove override for ${subjectLabel(st, sid)}`}
+                              onClick={() => setConfirmRemoveRec(rec)}
+                              className={`pr-2 py-1.5 cursor-pointer opacity-70 hover:opacity-100 ${
+                                isSelected ? 'text-black' : 'text-[#A0A0A0]'
+                              }`}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                 </div>
+
+                {confirmRemoveRec && (
+                  <div
+                    role="alertdialog"
+                    aria-label="Confirm override removal"
+                    className="p-3 rounded-xl bg-black border border-white/25 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <p className="text-neutral-200">
+                      Remove custom overrides for{' '}
+                      <span className="font-semibold text-white">
+                        {subjectLabel(confirmRemoveRec.subject_type, confirmRemoveRec.subject_id)}
+                      </span>
+                      ? They will revert to inherited permissions.
+                    </p>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => setConfirmRemoveRec(null)}
+                        className="px-2.5 py-1 rounded-lg bg-[#151515] border border-[#303030] text-neutral-300 hover:text-white cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleRemoveSubjectOverride(confirmRemoveRec)}
+                        className="px-2.5 py-1 rounded-lg bg-white text-black font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {saving ? 'Removing...' : 'Remove'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* 12 Permission Matrix */}
+              {/* Grouped Permission Sections with Inherited vs Overridden Indicators */}
               {selectedSubject && (
-                <div className="rounded-[18px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                  <div className="px-4 py-3 flex items-center justify-between gap-2 bg-[#1E1E1E]">
+                <div className="space-y-3">
+                  <div className="rounded-[18px] bg-[#1E1E1E] border border-[#303030] px-4 py-3 flex items-center justify-between gap-2">
                     <span className="text-xs font-bold text-white">
                       {subjectLabel(selectedSubject.subject_type, selectedSubject.subject_id)}
                     </span>
@@ -580,62 +660,107 @@ export const ChannelPermissionsModal: React.FC<ChannelPermissionsModalProps> = (
                       Deny overrides conflicting role grants (Owner bypasses all)
                     </span>
                   </div>
-                  {CHANNEL_PERMISSION_META.map((item) => {
-                    const currentState: PermissionOverrideState =
-                      currentSubjectRecord?.overrides?.[item.key] ?? 'inherit';
+
+                  {(['General', 'Messaging', 'Voice', 'Management'] as const).map((groupName) => {
+                    const groupItems = CHANNEL_PERMISSION_META.filter((item) => item.group === groupName);
+                    if (groupItems.length === 0) return null;
                     return (
                       <div
-                        key={item.key}
-                        className="px-4 py-3 flex items-center justify-between gap-3"
+                        key={groupName}
+                        className="rounded-[18px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden"
                       >
-                        <div className="min-w-0">
-                          <p className="text-xs font-semibold text-white">{item.label}</p>
-                          <p className="text-[11px] text-[#A0A0A0]">{item.description}</p>
+                        <div className="px-4 py-2 bg-[#1A1A1D]">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-[#A0A0A0]">
+                            {groupName} Permissions
+                          </span>
                         </div>
-                        <div className="flex items-center rounded-xl bg-black border border-[#303030] p-0.5 shrink-0">
-                          <button
-                            type="button"
-                            disabled={saving}
-                            aria-label={`Deny ${item.label}`}
-                            onClick={() => void handleSetState(item.key, 'deny')}
-                            className={`w-8 h-7 rounded-[9px] flex items-center justify-center transition cursor-pointer ${
-                              currentState === 'deny'
-                                ? 'bg-neutral-300 text-black font-bold'
-                                : 'text-neutral-500 hover:text-white'
-                            }`}
-                            title="Deny"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={saving}
-                            aria-label={`Inherit ${item.label}`}
-                            onClick={() => void handleSetState(item.key, 'inherit')}
-                            className={`w-8 h-7 rounded-[9px] flex items-center justify-center transition cursor-pointer ${
-                              currentState === 'inherit'
-                                ? 'bg-[#1E1E1E] text-white'
-                                : 'text-neutral-500 hover:text-white'
-                            }`}
-                            title="Inherit"
-                          >
-                            <Minus className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={saving}
-                            aria-label={`Allow ${item.label}`}
-                            onClick={() => void handleSetState(item.key, 'allow')}
-                            className={`w-8 h-7 rounded-[9px] flex items-center justify-center transition cursor-pointer ${
-                              currentState === 'allow'
-                                ? 'bg-white text-black font-bold'
-                                : 'text-neutral-500 hover:text-white'
-                            }`}
-                            title="Allow"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                        {groupItems.map((item) => {
+                          const currentState: PermissionOverrideState =
+                            currentSubjectRecord?.overrides?.[item.key] ?? 'inherit';
+                          const inheritedFromParent =
+                            isCh &&
+                            parentCategory &&
+                            localOverrides.some(
+                              (o) =>
+                                o.target_type === 'category' &&
+                                o.target_id === parentCategory.id &&
+                                o.subject_type === selectedSubject.subject_type &&
+                                o.subject_id === selectedSubject.subject_id &&
+                                (o.overrides?.[item.key] === 'allow' || o.overrides?.[item.key] === 'deny')
+                            );
+                          return (
+                            <div
+                              key={item.key}
+                              className="px-4 py-3 flex items-center justify-between gap-3"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <p className="text-xs font-semibold text-white">{item.label}</p>
+                                  <span
+                                    className={`text-[9px] px-1.5 py-0.5 rounded font-semibold ${
+                                      currentState === 'inherit'
+                                        ? 'bg-black text-[#A0A0A0] border border-[#303030]'
+                                        : 'bg-white/15 text-white'
+                                    }`}
+                                  >
+                                    {currentState === 'inherit'
+                                      ? inheritedFromParent
+                                        ? 'Inherited (Category)'
+                                        : 'Inherited'
+                                      : currentState === 'allow'
+                                      ? 'Overridden · Allow'
+                                      : 'Overridden · Deny'}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-[#A0A0A0] mt-0.5">{item.description}</p>
+                              </div>
+                              <div className="flex items-center rounded-xl bg-black border border-[#303030] p-0.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  aria-label={`Deny ${item.label}`}
+                                  onClick={() => void handleSetState(item.key, 'deny')}
+                                  className={`w-8 h-7 rounded-[9px] flex items-center justify-center transition cursor-pointer ${
+                                    currentState === 'deny'
+                                      ? 'bg-neutral-300 text-black font-bold'
+                                      : 'text-neutral-500 hover:text-white'
+                                  }`}
+                                  title="Deny"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  aria-label={`Inherit ${item.label}`}
+                                  onClick={() => void handleSetState(item.key, 'inherit')}
+                                  className={`w-8 h-7 rounded-[9px] flex items-center justify-center transition cursor-pointer ${
+                                    currentState === 'inherit'
+                                      ? 'bg-[#1E1E1E] text-white'
+                                      : 'text-neutral-500 hover:text-white'
+                                  }`}
+                                  title="Inherit"
+                                >
+                                  <Minus className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  aria-label={`Allow ${item.label}`}
+                                  onClick={() => void handleSetState(item.key, 'allow')}
+                                  className={`w-8 h-7 rounded-[9px] flex items-center justify-center transition cursor-pointer ${
+                                    currentState === 'allow'
+                                      ? 'bg-white text-black font-bold'
+                                      : 'text-neutral-500 hover:text-white'
+                                  }`}
+                                  title="Allow"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     );
                   })}

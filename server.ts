@@ -8,10 +8,12 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { cert, getApps as getAdminApps, initializeApp as initializeAdminApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { SignJWT } from 'jose';
+import { createCallsRouter } from './server/callsRouter.ts';
 import { createCoinsRouter } from './server/coinsRouter.ts';
 import { createGroupsRouter } from './server/groupsRouter.ts';
 import { createMediaRouter } from './server/mediaRouter.ts';
 import { createOwnerRouter } from './server/ownerRouter.ts';
+import { isBlockedPair, sendPushToUser } from './server/pushService.ts';
 import { createSettingsRouter } from './server/settingsRouter.ts';
 import { createShardsRouter } from './server/shardsRouter.ts';
 import { createShopRouter } from './server/shopRouter.ts';
@@ -2771,12 +2773,179 @@ export function createApiRouter(
     })
   );
 
+  // Verified DM notification & push dispatch (never notifies unpersisted, self, muted, or blocked messages)
+  router.post('/notifications/dm', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+
+    const messageId = typeof req.body?.messageId === 'string' ? req.body.messageId.trim() : '';
+    const conversationId =
+      typeof req.body?.conversationId === 'string' ? req.body.conversationId.trim() : '';
+    if (!UUID_RE.test(messageId) || !UUID_RE.test(conversationId)) {
+      res.status(400).json({ error: 'Valid messageId and conversationId are required.' });
+      return;
+    }
+
+    try {
+      const { data: sender } = await supabaseAdmin
+        .from('profiles')
+        .select('id, display_name, username, avatar_url')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+
+      if (!sender?.id) {
+        res.status(401).json({ error: 'Authenticated profile not found.' });
+        return;
+      }
+
+      // Verify message actually exists and was persisted by the authenticated sender
+      const { data: msg } = await supabaseAdmin
+        .from('messages')
+        .select('id, conversation_id, sender_id, content, message_type, deleted_at, created_at')
+        .eq('id', messageId)
+        .eq('conversation_id', conversationId)
+        .eq('sender_id', sender.id)
+        .is('deleted_at', null)
+        .maybeSingle();
+
+      if (!msg || msg.message_type === 'system') {
+        res.status(404).json({ error: 'Persisted message not found.' });
+        return;
+      }
+
+      const { data: conv } = await supabaseAdmin
+        .from('conversations')
+        .select('id, type')
+        .eq('id', conversationId)
+        .maybeSingle();
+
+      if (!conv || conv.type !== 'dm') {
+        res.json({ sent: false, reason: 'not_direct_message' });
+        return;
+      }
+
+      const { data: members } = await supabaseAdmin
+        .from('conversation_members')
+        .select('user_id, muted, notify_level')
+        .eq('conversation_id', conversationId)
+        .neq('user_id', sender.id);
+
+      const recipients = (members ?? []) as Array<{
+        user_id: string;
+        muted?: boolean;
+        notify_level?: string;
+      }>;
+
+      if (recipients.length === 0) {
+        res.json({ sent: false, reason: 'no_recipient' });
+        return;
+      }
+
+      const results = [];
+      for (const rec of recipients) {
+        if (!rec.user_id || rec.user_id === sender.id) continue;
+        if (rec.muted || rec.notify_level === 'mute') {
+          results.push({ userId: rec.user_id, sent: false, reason: 'conversation_muted' });
+          continue;
+        }
+        const blocked = await isBlockedPair(supabaseAdmin, sender.id, rec.user_id);
+        if (blocked) {
+          results.push({ userId: rec.user_id, sent: false, reason: 'blocked' });
+          continue;
+        }
+
+        const { data: recProfile } = await supabaseAdmin
+          .from('profiles')
+          .select('id, notification_prefs')
+          .eq('id', rec.user_id)
+          .maybeSingle();
+
+        const prefs =
+          recProfile?.notification_prefs && typeof recProfile.notification_prefs === 'object'
+            ? (recProfile.notification_prefs as Record<string, unknown>)
+            : null;
+        const hidePreview = prefs?.show_preview === false;
+
+        const rawText = typeof msg.content === 'string' ? msg.content.trim() : '';
+        const attachmentLabel =
+          msg.message_type === 'image'
+            ? 'Sent a photo'
+            : msg.message_type === 'video'
+            ? 'Sent a video'
+            : msg.message_type === 'voice'
+            ? 'Sent a voice message'
+            : msg.message_type === 'gif'
+            ? 'Sent a GIF'
+            : msg.message_type === 'sticker'
+            ? 'Sent a sticker'
+            : msg.message_type === 'file'
+            ? 'Sent a file'
+            : 'Sent a message';
+        const previewBody = hidePreview
+          ? 'Sent you a new message'
+          : (rawText || attachmentLabel).slice(0, 140);
+
+        const push = await sendPushToUser(
+          supabaseAdmin,
+          {
+            recipientId: rec.user_id,
+            actorId: sender.id,
+            category: 'dm_message',
+            title: sender.display_name || 'New Message',
+            body: previewBody,
+            channelId: 'flick_messages',
+            tag: `dm:${conversationId}`,
+            data: {
+              type: 'dm_message',
+              conversationId,
+              messageId: String(msg.id),
+              senderId: sender.id,
+              senderName: sender.display_name || 'Friend',
+              senderAvatarUrl: sender.avatar_url || '',
+            },
+          },
+          { hasFirebaseAdminCredential: adminCredentialLoaded }
+        );
+        results.push({ userId: rec.user_id, ...push });
+      }
+
+      res.json({ ok: true, results });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to dispatch DM notification.',
+      });
+    }
+  });
+
+  router.use(
+    '/calls',
+    createCallsRouter({
+      authMiddleware,
+      resolveSupabaseAdmin,
+      hasFirebaseAdminCredential: () => adminCredentialLoaded,
+    })
+  );
+
   router.use(
     '/groups',
     createGroupsRouter({
       authMiddleware,
       resolveSupabaseAdmin,
       isVerifiedPlatformAdmin: isVerifiedPrimeFlickOwner,
+      optionalAuthUser: async (req) => {
+        const authHeader = req.headers.authorization;
+        if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+        try {
+          return await verifier(authHeader.slice(7).trim());
+        } catch {
+          return null;
+        }
+      },
+      hasFirebaseAdminCredential: () => adminCredentialLoaded,
     })
   );
 

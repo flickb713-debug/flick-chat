@@ -279,6 +279,115 @@ export async function pickNativeImageAsFile(): Promise<File | null> {
   });
 }
 
+export interface PushNotificationActionData {
+  type?: string;
+  callId?: string;
+  callerId?: string;
+  callType?: string;
+  conversationId?: string;
+  inviteToken?: string;
+  groupId?: string;
+}
+
+export async function subscribePushNotificationActions(handlers: {
+  onForegroundReceived?: (data: PushNotificationActionData) => void;
+  onActionPerformed?: (data: PushNotificationActionData) => void;
+}): Promise<() => void> {
+  if (!Capacitor.isNativePlatform()) {
+    return () => {};
+  }
+  const cleanups: Array<() => void> = [];
+  try {
+    const recv = await PushNotifications.addListener('pushNotificationReceived', (notif) => {
+      handlers.onForegroundReceived?.((notif.data ?? {}) as PushNotificationActionData);
+    });
+    cleanups.push(() => {
+      void recv.remove();
+    });
+  } catch {
+    // Ignore when push notifications plugin unavailable
+  }
+
+  try {
+    const act = await PushNotifications.addListener('pushNotificationActionPerformed', (event) => {
+      const rawData = (event.notification?.data ?? {}) as PushNotificationActionData;
+      handlers.onActionPerformed?.(rawData);
+    });
+    cleanups.push(() => {
+      void act.remove();
+    });
+  } catch {
+    // Ignore when push notifications plugin unavailable
+  }
+
+  return () => {
+    cleanups.forEach((fn) => fn());
+  };
+}
+
+export async function subscribeAppResume(onResume: () => void): Promise<() => void> {
+  if (!Capacitor.isNativePlatform()) {
+    return () => {};
+  }
+  try {
+    const listener = await CapApp.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) onResume();
+    });
+    return () => {
+      void listener.remove();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export async function subscribeInviteDeepLinks(
+  onInviteToken: (token: string) => void
+): Promise<() => void> {
+  if (!Capacitor.isNativePlatform()) {
+    return () => {};
+  }
+
+  const extractToken = (rawUrl: string | undefined | null): string | null => {
+    if (!rawUrl) return null;
+    try {
+      const parsed = new URL(rawUrl);
+      const qInvite = parsed.searchParams.get('invite');
+      if (qInvite) return qInvite.trim();
+      const match = parsed.pathname.match(/\/invite\/([^/?#]+)/i);
+      if (match?.[1]) return decodeURIComponent(match[1]).trim();
+      if (parsed.protocol === 'flickchat:' && parsed.host === 'invite') {
+        const seg = parsed.pathname.replace(/^\/+/, '').split('/')[0];
+        if (seg) return decodeURIComponent(seg).trim();
+      }
+    } catch {
+      const m = rawUrl.match(/\/invite\/([A-Za-z0-9_-]+)/i);
+      if (m?.[1]) return m[1];
+    }
+    return null;
+  };
+
+  try {
+    const launch = await CapApp.getLaunchUrl();
+    const token = extractToken(launch?.url);
+    if (token) onInviteToken(token);
+  } catch {
+    // Ignore
+  }
+
+  try {
+    const listener = await CapApp.addListener('appUrlOpen', ({ url }) => {
+      const token = extractToken(url);
+      if (token) onInviteToken(token);
+    });
+    return () => {
+      void listener.remove();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
 export async function registerPushNotifications(
   onToken: (token: string) => Promise<void> | void
 ): Promise<{ status: 'granted' | 'denied' | 'unsupported'; token?: string }> {
