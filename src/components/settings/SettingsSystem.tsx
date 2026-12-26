@@ -61,6 +61,7 @@ import {
   SettingsSectionLabel,
 } from './SettingsShell';
 import { fetchOwnerAccess } from '../../services/ownerApi';
+import { useI18n } from '../../lib/i18n';
 
 export type SettingsPageId =
   | 'main'
@@ -133,6 +134,7 @@ export const SettingsSystem: React.FC<SettingsSystemProps> = ({
   onOpenSwitchAccount,
   canOpenOwnerPanel,
 }) => {
+  const { t } = useI18n();
   const [page, setPage] = useState<SettingsPageId>(initialPage);
   const [serverOwnerVerified, setServerOwnerVerified] = useState(false);
   const reduced = motionPrefs.reducedMotion;
@@ -158,83 +160,89 @@ export const SettingsSystem: React.FC<SettingsSystemProps> = ({
 
   return (
     <MotionConfig reducedMotion={reduced ? 'always' : 'never'}>
-      <div className="min-h-full bg-[#000000] text-white">
-        <AnimatePresence mode="wait">
+      <div className="min-h-full bg-[#000000] light:bg-[#F5F5F7] text-white light:text-[#0A0A0B]">
+        <AnimatePresence initial={false}>
           {page === 'main' && (
             <SettingsPageFrame
               key="settings-main"
-              title="Settings"
+              title={t('settings.title')}
               subtitle="FLICK CHAT"
               onBack={onClose}
               reducedMotion={reduced}
             >
               <SettingsCard className="p-2.5 sm:p-3 space-y-1">
                 {/* ACCOUNT */}
-                <SettingsSectionLabel className="pt-1.5">Account</SettingsSectionLabel>
+                <SettingsSectionLabel className="pt-1.5">
+                  {t('settings.section.account')}
+                </SettingsSectionLabel>
                 <SettingsNavRow
                   icon={<User className="w-5 h-5" />}
-                  title="Account Information"
-                  subtitle="Name, username, country, email, mobile and UID"
+                  title={t('settings.accountInfo.title')}
+                  subtitle={t('settings.accountInfo.sub')}
                   onClick={() => setPage('account-info')}
                 />
                 <SettingsNavRow
                   icon={<Shield className="w-5 h-5" />}
-                  title="Security & Privacy"
-                  subtitle="Visibility, password, blocked users and deletion"
+                  title={t('settings.securityPrivacy.title')}
+                  subtitle={t('settings.securityPrivacy.sub')}
                   onClick={() => setPage('security-privacy')}
                 />
                 <SettingsNavRow
                   icon={<Smartphone className="w-5 h-5" />}
-                  title="Active Sessions"
-                  subtitle="Current device and session controls"
+                  title={t('settings.activeSessions.title')}
+                  subtitle={t('settings.activeSessions.sub')}
                   onClick={() => setPage('active-sessions')}
                 />
 
                 {/* PERSONALIZATION */}
-                <SettingsSectionLabel>Personalization</SettingsSectionLabel>
+                <SettingsSectionLabel>
+                  {t('settings.section.personalization')}
+                </SettingsSectionLabel>
                 <SettingsNavRow
                   icon={<Sparkles className="w-5 h-5" />}
-                  title="App Logo"
-                  subtitle="Choose between 4 FLICK CHAT emblems"
+                  title={t('settings.appLogo.title')}
+                  subtitle={t('settings.appLogo.sub')}
                   onClick={() => setPage('app-logo')}
                 />
                 <SettingsNavRow
                   icon={<ImageIcon className="w-5 h-5" />}
-                  title="Chat Background"
-                  subtitle="Customize conversation wallpaper"
+                  title={t('settings.chatBackground.title')}
+                  subtitle={t('settings.chatBackground.sub')}
                   onClick={() => setPage('chat-background')}
                 />
                 <SettingsNavRow
                   icon={<Palette className="w-5 h-5" />}
-                  title="Appearance"
-                  subtitle="Motion and interface feedback"
+                  title={t('settings.appearance.title')}
+                  subtitle={t('settings.appearance.sub')}
                   onClick={() => setPage('appearance')}
                 />
                 <SettingsNavRow
                   icon={<Globe className="w-5 h-5" />}
-                  title="Language"
-                  subtitle="Preferred interface language"
+                  title={t('settings.language.title')}
+                  subtitle={t('settings.language.sub')}
                   onClick={() => setPage('language')}
                 />
 
                 {/* MESSAGING */}
-                <SettingsSectionLabel>Messaging</SettingsSectionLabel>
+                <SettingsSectionLabel>
+                  {t('settings.section.messaging')}
+                </SettingsSectionLabel>
                 <SettingsNavRow
                   icon={<MessageSquare className="w-5 h-5" />}
-                  title="Chat Settings"
-                  subtitle="Enter to send, spacing and media previews"
+                  title={t('settings.chatSettings.title')}
+                  subtitle={t('settings.chatSettings.sub')}
                   onClick={() => setPage('chat-settings')}
                 />
                 <SettingsNavRow
                   icon={<Bell className="w-5 h-5" />}
-                  title="Notifications"
-                  subtitle="Push alerts, DMs, mentions and invites"
+                  title={t('settings.notifications.title')}
+                  subtitle={t('settings.notifications.sub')}
                   onClick={() => setPage('notifications')}
                 />
                 <SettingsNavRow
                   icon={<Users className="w-5 h-5" />}
-                  title="Friends & Requests"
-                  subtitle="Manage friends and pending requests"
+                  title={t('settings.friendsRequests.title')}
+                  subtitle={t('settings.friendsRequests.sub')}
                   onClick={() => {
                     if (onOpenFriends) onOpenFriends();
                     else onClose();
@@ -242,8 +250,8 @@ export const SettingsSystem: React.FC<SettingsSystemProps> = ({
                 />
                 <SettingsNavRow
                   icon={<Monitor className="w-5 h-5" />}
-                  title="Groups"
-                  subtitle="Open communities and group settings"
+                  title={t('settings.groups.title')}
+                  subtitle={t('settings.groups.sub')}
                   onClick={() => {
                     if (onOpenGroups) onOpenGroups();
                     else onClose();
@@ -251,63 +259,69 @@ export const SettingsSystem: React.FC<SettingsSystemProps> = ({
                 />
 
                 {/* CALLING & STREAMING */}
-                <SettingsSectionLabel>Calling &amp; Streaming</SettingsSectionLabel>
+                <SettingsSectionLabel>
+                  {t('settings.section.calling')}
+                </SettingsSectionLabel>
                 <SettingsNavRow
                   icon={<Video className="w-5 h-5" />}
-                  title="Video Call Quality"
-                  subtitle="2K Free · 4K Basic · 6K Shards"
+                  title={t('settings.videoQuality.title')}
+                  subtitle={t('settings.videoQuality.sub')}
                   onClick={() => setPage('video-quality')}
                 />
                 <SettingsNavRow
                   icon={<Radio className="w-5 h-5" />}
-                  title="Streaming Quality"
-                  subtitle="Screen-sharing resolution presets"
+                  title={t('settings.streamingQuality.title')}
+                  subtitle={t('settings.streamingQuality.sub')}
                   onClick={() => setPage('streaming-quality')}
                 />
                 <SettingsNavRow
                   icon={<Clock className="w-5 h-5" />}
-                  title="Call History"
-                  subtitle="Incoming, outgoing and missed calls"
+                  title={t('settings.callHistory.title')}
+                  subtitle={t('settings.callHistory.sub')}
                   onClick={() => setPage('call-history')}
                 />
 
                 {/* SUPPORT */}
-                <SettingsSectionLabel>Support</SettingsSectionLabel>
+                <SettingsSectionLabel>
+                  {t('settings.section.support')}
+                </SettingsSectionLabel>
                 <SettingsNavRow
                   icon={<HelpCircle className="w-5 h-5" />}
-                  title="Help Center"
-                  subtitle="FAQs, report a problem and contact support"
+                  title={t('settings.helpCenter.title')}
+                  subtitle={t('settings.helpCenter.sub')}
                   onClick={() => setPage('help-center')}
                 />
                 <SettingsNavRow
                   icon={<Info className="w-5 h-5" />}
-                  title="About FLICK CHAT"
-                  subtitle="App details and platform information"
+                  title={t('settings.about.title')}
+                  subtitle={t('settings.about.sub')}
                   onClick={() => setPage('about')}
                 />
 
                 {/* SESSION / OWNER / SWITCH ACCOUNT */}
-                <SettingsSectionLabel>Session</SettingsSectionLabel>
+                <SettingsSectionLabel>
+                  {t('settings.section.session')}
+                </SettingsSectionLabel>
                 {showOwnerPanelRow && onOpenOwnerPanel && (
                   <SettingsNavRow
-                    icon={<Shield className="w-5 h-5 text-white" />}
-                    title="Owner Panel"
-                    subtitle="Application administration and telemetry"
+                    icon={<Shield className="w-5 h-5" />}
+                    title={t('settings.ownerPanel.title')}
+                    subtitle={t('settings.ownerPanel.sub')}
                     onClick={onOpenOwnerPanel}
                   />
                 )}
                 {onOpenSwitchAccount && (
                   <SettingsNavRow
                     icon={<Users className="w-5 h-5" />}
-                    title="Switch Account"
-                    subtitle="Switch between saved accounts securely"
+                    title={t('settings.switchAccount.title')}
+                    subtitle={t('settings.switchAccount.sub')}
                     onClick={onOpenSwitchAccount}
                   />
                 )}
                 <SettingsNavRow
                   icon={<LogOut className="w-5 h-5" />}
-                  title="Log Out"
-                  subtitle="Sign out of this device"
+                  title={t('settings.logout.title')}
+                  subtitle={t('settings.logout.sub')}
                   onClick={onRequestLogout}
                 />
               </SettingsCard>
@@ -417,6 +431,7 @@ export const SettingsSystem: React.FC<SettingsSystemProps> = ({
         {page === 'appearance' && (
           <AppearancePage
             key="settings-appearance"
+            userId={profile.id}
             motionPrefs={motionPrefs}
             onUpdateMotionPrefs={onUpdateMotionPrefs}
             onBack={() => setPage('main')}
@@ -426,6 +441,7 @@ export const SettingsSystem: React.FC<SettingsSystemProps> = ({
         {page === 'language' && (
           <LanguagePage
             key="settings-language"
+            userId={profile.id}
             reducedMotion={reduced}
             onBack={() => setPage('main')}
           />

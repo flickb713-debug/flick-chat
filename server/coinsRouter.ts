@@ -1659,6 +1659,35 @@ export function createCoinsRouter(deps: {
         return;
       }
 
+      if (session.status === 'completed') {
+        const existingTaskRes = await supabaseAdmin
+          .from('daily_tasks')
+          .select('*')
+          .eq('id', session.task_id)
+          .eq('user_id', me.id)
+          .maybeSingle();
+        res.json({
+          ok: true,
+          rewardEligible: true,
+          alreadyCompleted: true,
+          status: 'completed',
+          completionState: 'COMPLETED',
+          sessionId: session.id,
+          task: existingTaskRes.data ?? null,
+          rewardCoins: DAILY_TASK_REWARD_COINS,
+        });
+        return;
+      }
+
+      if (session.status === 'skipped' || session.status === 'failed') {
+        res.status(409).json({
+          error: 'This ad session was already closed without completing.',
+          code: 'SESSION_CLOSED',
+          rewardEligible: false,
+        });
+        return;
+      }
+
       if (isUnityS2SRequired() && !session.s2s_verified) {
         res.status(202).json({
           ok: false,

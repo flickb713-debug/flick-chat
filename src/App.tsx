@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { WifiOff } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { BottomNav } from './components/BottomNav';
+import { BrandLogo } from './components/BrandLogo';
 import { HomeWorkspace } from './components/HomeWorkspace';
 import { NativeGoogleLoginBridge } from './components/NativeGoogleLoginBridge';
 import {
@@ -21,17 +22,46 @@ import {
   type ProfileSubView,
   type SettingsSectionId,
 } from './components/ProfileView';
-import { ChannelPermissionsModal } from './components/ChannelPermissionsModal';
-import { CoinCenterView } from './components/CoinCenterView';
-import { CommunityEventsModal } from './components/CommunityEventsModal';
-import { CommunityOverviewModal } from './components/CommunityOverviewModal';
 import { GiftReceivePopup } from './components/GiftReceivePopup';
 import type { GroupSettingsSectionId } from './components/GroupSettingsModal';
-import { ShardsView } from './components/ShardsView';
-import { ShopView, type ShopSubView } from './components/ShopView';
+import type { ShopSubView } from './components/ShopView';
+import { FullViewSkeleton } from './components/Skeletons';
+import {
+  APP_EVENTS,
+  getLanguage,
+  getTheme,
+  setLanguage as persistAppLanguage,
+  setTheme as persistAppTheme,
+  type ThemeMode,
+} from './lib/appPreferences';
+import { useI18n } from './lib/i18n';
+import { createDebouncedTask } from './lib/perfUtils';
+
+const ChannelPermissionsModal = lazy(() =>
+  import('./components/ChannelPermissionsModal').then((m) => ({ default: m.ChannelPermissionsModal }))
+);
+const CoinCenterView = lazy(() =>
+  import('./components/CoinCenterView').then((m) => ({ default: m.CoinCenterView }))
+);
+const CommunityEventsModal = lazy(() =>
+  import('./components/CommunityEventsModal').then((m) => ({ default: m.CommunityEventsModal }))
+);
+const CommunityOverviewModal = lazy(() =>
+  import('./components/CommunityOverviewModal').then((m) => ({ default: m.CommunityOverviewModal }))
+);
+const ShardsView = lazy(() =>
+  import('./components/ShardsView').then((m) => ({ default: m.ShardsView }))
+);
+const ShopView = lazy(() =>
+  import('./components/ShopView').then((m) => ({ default: m.ShopView }))
+);
+const CallOverlay = lazy(() =>
+  import('./components/CallOverlay').then((m) => ({ default: m.CallOverlay }))
+);
 import { DEFAULT_AVATAR_DECORATIONS, DEFAULT_PROFILE_EFFECTS } from './data/shopCatalog';
 import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
 import {
+  hideNativeSplashScreen,
   initializeCapacitorRuntime,
   subscribeDeepLinkAuthCallback,
 } from './lib/capacitorBridge';
@@ -45,7 +75,6 @@ import {
   setSupabaseBridgeToken,
   supabase,
 } from './lib/supabase';
-import { CallOverlay } from './components/CallOverlay';
 import { callManager, type CallSession } from './lib/callManager';
 import { dedupeById, dedupeByKey } from './lib/dedupe';
 import { mergeMessageReadReceipt } from './lib/readReceipts';
@@ -94,6 +123,7 @@ function pathForTab(tab: MainTab): string {
 }
 
 export default function App() {
+  const { t } = useI18n();
   const isNativeGoogleBridgeRoute =
     typeof window !== 'undefined' && window.location.pathname === '/native-google-login';
   const [authReady, setAuthReady] = useState(false);
@@ -431,90 +461,36 @@ export default function App() {
   }, []);
 
   const loadWorkspaceData = useCallback(async (uid: string) => {
-    const [myProf, friends, convRes, notifs, discover, discoverGroups, shopRes, shardsRes, streaksRes, giftsRes] =
-      await Promise.all([
-        api.fetchMyProfile(uid),
-        api.fetchFriendships(uid),
-        api.fetchConversations(uid),
-        api.fetchNotifications(uid),
-        api.fetchDiscoverFeed(uid),
-        firebaseAuth?.currentUser
-          ? api.fetchDiscoverCommunities().catch(() => null)
-          : Promise.resolve(null),
-        firebaseAuth?.currentUser
-          ? api.fetchShopState().catch(() => null)
-          : Promise.resolve(null),
-        firebaseAuth?.currentUser
-          ? api.fetchShardsState().catch(() => null)
-          : Promise.resolve(null),
-        firebaseAuth?.currentUser
-          ? api.fetchAllChatStreaks().catch(() => null)
-          : Promise.resolve(null),
-        firebaseAuth?.currentUser
-          ? api.fetchShopGiftsHistory().catch(() => null)
-          : Promise.resolve(null),
-      ]);
-    if (giftsRes && Array.isArray(giftsRes.gifts)) {
-      setShopGifts(dedupeById(giftsRes.gifts));
-    }
-    if (streaksRes && Array.isArray(streaksRes.streaks)) {
-      setStreaksByConv((prev) => {
-        const next = { ...prev };
-        for (const s of streaksRes.streaks) {
-          const existing = next[s.conversationId];
-          next[s.conversationId] = {
-            ...s,
-            iSentToday: existing?.iSentToday ?? false,
-            peerSentToday: existing?.peerSentToday ?? false,
-            qualifiedToday: existing?.qualifiedToday ?? false,
-            historyDays: existing?.historyDays ?? [],
-          };
-        }
-        return next;
-      });
-    }
-    if (shardsRes) {
-      setShardsState(shardsRes);
-    }
-    if (shopRes) {
-      if (Array.isArray(shopRes.catalog) && shopRes.catalog.length > 0) {
-        setShopCatalog(dedupeById(shopRes.catalog));
-      }
-      if (Array.isArray(shopRes.profileEffectsCatalog) && shopRes.profileEffectsCatalog.length > 0) {
-        setProfileEffectsCatalog(dedupeById(shopRes.profileEffectsCatalog));
-      }
-      setOwnedDecorationIds(Array.isArray(shopRes.ownedDecorationIds) ? shopRes.ownedDecorationIds : []);
-      setOwnedDecorationRecords(Array.isArray(shopRes.ownedRecords) ? shopRes.ownedRecords : []);
-      setOwnedProfileEffectIds(
-        Array.isArray(shopRes.ownedProfileEffectIds) ? shopRes.ownedProfileEffectIds : []
-      );
-      setOwnedProfileEffectRecords(
-        Array.isArray(shopRes.ownedProfileEffectRecords) ? shopRes.ownedProfileEffectRecords : []
-      );
-      setLastCoinClaimAt(shopRes.lastCoinClaimAt ?? null);
-    }
+    // Wave 1: Critical path for fast interactive Home rendering
+    const [myProf, friends, convRes, notifs] = await Promise.all([
+      api.fetchMyProfile(uid),
+      api.fetchFriendships(uid),
+      api.fetchConversations(uid),
+      api.fetchNotifications(uid),
+    ]);
+
     if (myProf) {
-      setProfile({
+      setProfile((prev) => ({
         ...myProf,
-        ...(shopRes
-          ? {
-              coins: shopRes.coins,
-              shards: shopRes.shards,
-              equipped_decoration_id: shopRes.equippedDecorationId,
-              equipped_profile_effect_id: shopRes.equippedProfileEffectId ?? null,
-              last_coin_claim_at: shopRes.lastCoinClaimAt,
-            }
+        ...(prev?.id === myProf.id && typeof prev.coins === 'number'
+          ? { coins: prev.coins }
           : {}),
-      });
+      }));
+      // Restore cloud-synced language/theme preferences only when user hasn't set an override locally
+      if (myProf.preferred_language && !getLanguage(myProf.id)) {
+        persistAppLanguage(myProf.preferred_language, myProf.id);
+      }
+      if (
+        (myProf.theme_mode === 'dark' || myProf.theme_mode === 'light') &&
+        getTheme(myProf.id) !== myProf.theme_mode
+      ) {
+        persistAppTheme(myProf.theme_mode, myProf.id);
+      }
     }
+
     const uniqueFriends = dedupeById(friends);
     const uniqueConvs = dedupeById(convRes.memberConversations);
     const uniqueNotifs = dedupeById(notifs);
-    const uniquePublicGroups = dedupeById(
-      Array.isArray(discoverGroups)
-        ? discoverGroups.filter((g) => !g.is_member)
-        : convRes.discoverPublicGroups
-    );
     setFriendships(uniqueFriends);
     setConversations(uniqueConvs);
     conversationsRef.current = uniqueConvs;
@@ -527,12 +503,94 @@ export default function App() {
       }
       return next;
     });
-    setPublicGroups(uniquePublicGroups);
+    setPublicGroups(dedupeById(convRes.discoverPublicGroups));
     setNotifications(uniqueNotifs);
-    setRecommendedPlayers(dedupeById(discover.recommendedPlayers));
-    setGamingEvents(dedupeById(discover.events));
-    setTeamRecruitments(dedupeById(discover.recruitments));
-    setCommunityAnnouncements(dedupeById(discover.announcements));
+
+    // Wave 2: Deferred non-blocking enrichment (shop, shards, discover, streaks, gifts)
+    void Promise.all([
+      api.fetchDiscoverFeed(uid).catch(() => null),
+      firebaseAuth?.currentUser
+        ? api.fetchDiscoverCommunities().catch(() => null)
+        : Promise.resolve(null),
+      firebaseAuth?.currentUser
+        ? api.fetchShopState().catch(() => null)
+        : Promise.resolve(null),
+      firebaseAuth?.currentUser
+        ? api.fetchShardsState().catch(() => null)
+        : Promise.resolve(null),
+      firebaseAuth?.currentUser
+        ? api.fetchAllChatStreaks().catch(() => null)
+        : Promise.resolve(null),
+      firebaseAuth?.currentUser
+        ? api.fetchShopGiftsHistory().catch(() => null)
+        : Promise.resolve(null),
+    ]).then(([discover, discoverGroups, shopRes, shardsRes, streaksRes, giftsRes]) => {
+      if (giftsRes && Array.isArray(giftsRes.gifts)) {
+        setShopGifts(dedupeById(giftsRes.gifts));
+      }
+      if (streaksRes && Array.isArray(streaksRes.streaks)) {
+        setStreaksByConv((prev) => {
+          const next = { ...prev };
+          for (const s of streaksRes.streaks) {
+            const existing = next[s.conversationId];
+            next[s.conversationId] = {
+              ...s,
+              iSentToday: existing?.iSentToday ?? false,
+              peerSentToday: existing?.peerSentToday ?? false,
+              qualifiedToday: existing?.qualifiedToday ?? false,
+              historyDays: existing?.historyDays ?? [],
+            };
+          }
+          return next;
+        });
+      }
+      if (shardsRes) {
+        setShardsState(shardsRes);
+      }
+      if (shopRes) {
+        if (Array.isArray(shopRes.catalog) && shopRes.catalog.length > 0) {
+          setShopCatalog(dedupeById(shopRes.catalog));
+        }
+        if (
+          Array.isArray(shopRes.profileEffectsCatalog) &&
+          shopRes.profileEffectsCatalog.length > 0
+        ) {
+          setProfileEffectsCatalog(dedupeById(shopRes.profileEffectsCatalog));
+        }
+        setOwnedDecorationIds(
+          Array.isArray(shopRes.ownedDecorationIds) ? shopRes.ownedDecorationIds : []
+        );
+        setOwnedDecorationRecords(Array.isArray(shopRes.ownedRecords) ? shopRes.ownedRecords : []);
+        setOwnedProfileEffectIds(
+          Array.isArray(shopRes.ownedProfileEffectIds) ? shopRes.ownedProfileEffectIds : []
+        );
+        setOwnedProfileEffectRecords(
+          Array.isArray(shopRes.ownedProfileEffectRecords) ? shopRes.ownedProfileEffectRecords : []
+        );
+        setLastCoinClaimAt(shopRes.lastCoinClaimAt ?? null);
+        setProfile((prev) =>
+          prev
+            ? {
+                ...prev,
+                coins: shopRes.coins,
+                shards: shopRes.shards,
+                equipped_decoration_id: shopRes.equippedDecorationId,
+                equipped_profile_effect_id: shopRes.equippedProfileEffectId ?? null,
+                last_coin_claim_at: shopRes.lastCoinClaimAt,
+              }
+            : prev
+        );
+      }
+      if (Array.isArray(discoverGroups)) {
+        setPublicGroups(dedupeById(discoverGroups.filter((g) => !g.is_member)));
+      }
+      if (discover) {
+        setRecommendedPlayers(dedupeById(discover.recommendedPlayers));
+        setGamingEvents(dedupeById(discover.events));
+        setTeamRecruitments(dedupeById(discover.recruitments));
+        setCommunityAnnouncements(dedupeById(discover.announcements));
+      }
+    });
   }, []);
 
   // Bootstrap & Monitor Real Firebase Authentication State + Sync Verified Supabase Session
@@ -548,7 +606,7 @@ export default function App() {
 
     const readySafetyTimer = window.setTimeout(() => {
       if (mounted) setAuthReady(true);
-    }, 1500);
+    }, 3500);
 
     const initAuth = async () => {
       // Kick off runtime config hydration without blocking initial authReady render (eliminates 5s black screen)
@@ -580,6 +638,7 @@ export default function App() {
 
           if (!fbUser) {
             clearSupabaseBridgeToken();
+            api.clearCachedProfile();
             setSessionUserId(null);
             setProfile(null);
             setAuthReady(true);
@@ -591,6 +650,15 @@ export default function App() {
           if (pendingAuthSuccessRef.current) {
             setAuthReady(true);
             return;
+          }
+
+          // Immediately restore the verified UID-scoped display profile snapshot so returning
+          // users never flash back to the Login/Sign-Up screen while the backend refreshes.
+          const cachedProfile = api.readCachedProfile(fbUser.uid);
+          if (cachedProfile) {
+            setProfile(cachedProfile);
+            setSessionUserId(cachedProfile.id);
+            setAuthReady(true);
           }
 
           await runtimeReadyPromise;
@@ -617,7 +685,9 @@ export default function App() {
               const formatted = api.formatWorkspaceAuthError(err, claimErrorNotice);
               console.error('[FLICK GoogleAuth] Backend session sync failed in onAuthStateChanged:', formatted);
               setGlobalNotice(formatted);
-              setRedirectAuthError(formatted);
+              if (!cachedProfile) {
+                setRedirectAuthError(formatted);
+              }
             }
           } finally {
             if (mounted) setAuthReady(true);
@@ -979,11 +1049,49 @@ export default function App() {
   useEffect(() => {
     if (!supabase || !sessionUserId) return;
 
+    const debouncedNotifs = createDebouncedTask(() => {
+      void api.fetchNotifications(sessionUserId).then((list) => setNotifications(dedupeById(list)));
+    }, 250);
+    const debouncedConvs = createDebouncedTask(() => {
+      void api.fetchConversations(sessionUserId).then((res) => {
+        setConversations(dedupeById(res.memberConversations));
+        setPublicGroups(dedupeById(res.discoverPublicGroups));
+      });
+    }, 300);
+    const debouncedProfiles = createDebouncedTask(() => {
+      void api.fetchFriendships(sessionUserId).then((list) => setFriendships(dedupeById(list)));
+      void api
+        .fetchRecommendedPlayers(sessionUserId)
+        .then((list) => setRecommendedPlayers(dedupeById(list)));
+    }, 350);
+    const debouncedStreaks = createDebouncedTask(() => {
+      if (!firebaseAuth?.currentUser) return;
+      void api
+        .fetchAllChatStreaks()
+        .then((res) => {
+          if (!Array.isArray(res.streaks)) return;
+          setStreaksByConv((prev) => {
+            const next = { ...prev };
+            for (const s of res.streaks) {
+              const existing = next[s.conversationId];
+              next[s.conversationId] = {
+                ...s,
+                iSentToday: existing?.iSentToday ?? false,
+                peerSentToday: existing?.peerSentToday ?? false,
+                qualifiedToday: existing?.qualifiedToday ?? false,
+                historyDays: existing?.historyDays ?? [],
+              };
+            }
+            return next;
+          });
+        })
+        .catch(() => {});
+    }, 350);
+
     const globalChannel = supabase
       .channel(`flick-user:${sessionUserId}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'friendships' }, () => {
-        void api.fetchFriendships(sessionUserId).then((list) => setFriendships(dedupeById(list)));
-        void api.fetchRecommendedPlayers(sessionUserId).then((list) => setRecommendedPlayers(dedupeById(list)));
+        debouncedProfiles.schedule();
       })
       .on(
         'postgres_changes',
@@ -994,7 +1102,7 @@ export default function App() {
           filter: `user_id=eq.${sessionUserId}`,
         },
         (payload) => {
-          void api.fetchNotifications(sessionUserId).then((list) => setNotifications(dedupeById(list)));
+          debouncedNotifs.schedule();
           const row = payload.new as { type?: string; title?: string } | null;
           if (
             row?.type === 'gift_received' ||
@@ -1033,14 +1141,10 @@ export default function App() {
         }
       )
       .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, () => {
-        void api.fetchConversations(sessionUserId).then((res) => {
-          setConversations(dedupeById(res.memberConversations));
-          setPublicGroups(dedupeById(res.discoverPublicGroups));
-        });
+        debouncedConvs.schedule();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, () => {
-        void api.fetchFriendships(sessionUserId).then((list) => setFriendships(dedupeById(list)));
-        void api.fetchRecommendedPlayers(sessionUserId).then((list) => setRecommendedPlayers(dedupeById(list)));
+        debouncedProfiles.schedule();
       })
       .on(
         'postgres_changes',
@@ -1058,35 +1162,42 @@ export default function App() {
         }
       )
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_streaks' }, () => {
-        if (firebaseAuth?.currentUser) {
-          void api
-            .fetchAllChatStreaks()
-            .then((res) => {
-              if (!Array.isArray(res.streaks)) return;
-              setStreaksByConv((prev) => {
-                const next = { ...prev };
-                for (const s of res.streaks) {
-                  const existing = next[s.conversationId];
-                  next[s.conversationId] = {
-                    ...s,
-                    iSentToday: existing?.iSentToday ?? false,
-                    peerSentToday: existing?.peerSentToday ?? false,
-                    qualifiedToday: existing?.qualifiedToday ?? false,
-                    historyDays: existing?.historyDays ?? [],
-                  };
-                }
-                return next;
-              });
-            })
-            .catch(() => {});
-        }
+        debouncedStreaks.schedule();
       })
       .subscribe();
 
     return () => {
+      debouncedNotifs.cancel();
+      debouncedConvs.cancel();
+      debouncedProfiles.cancel();
+      debouncedStreaks.cancel();
       void globalChannel.unsubscribe();
     };
   }, [sessionUserId, refreshShopGifts]);
+
+  // Persist user language & theme preferences to Supabase asynchronously (graceful no-op pre-migration-036)
+  useEffect(() => {
+    const uid = profile?.id;
+    if (!uid) return;
+    const onLang = (ev: Event) => {
+      const code = (ev as CustomEvent<string>).detail;
+      if (typeof code === 'string' && code) {
+        void api.updateUserPreferences(uid, { preferred_language: code });
+      }
+    };
+    const onTheme = (ev: Event) => {
+      const mode = (ev as CustomEvent<ThemeMode>).detail;
+      if (mode === 'dark' || mode === 'light') {
+        void api.updateUserPreferences(uid, { theme_mode: mode });
+      }
+    };
+    window.addEventListener(APP_EVENTS.languageChange, onLang);
+    window.addEventListener(APP_EVENTS.themeChange, onTheme);
+    return () => {
+      window.removeEventListener(APP_EVENTS.languageChange, onLang);
+      window.removeEventListener(APP_EVENTS.themeChange, onTheme);
+    };
+  }, [profile?.id]);
 
   // Global 1:1 Voice & Video Call session + incoming call inbox listener
   useEffect(() => {
@@ -1851,13 +1962,24 @@ export default function App() {
     void refreshShardsState();
   }, [refreshShardsState]);
 
+  useEffect(() => {
+    if (authReady || isNativeGoogleBridgeRoute) {
+      void hideNativeSplashScreen();
+    }
+  }, [authReady, isNativeGoogleBridgeRoute]);
+
   if (isNativeGoogleBridgeRoute) {
     return <NativeGoogleLoginBridge />;
   }
 
-  // Keep seamless #050505 canvas while Firebase checks existing session (no redundant 2nd splash screen)
-  if (!authReady) {
-    return <div className="fixed inset-0 bg-[#050505]" aria-hidden="true" />;
+  // Seamless #050505 startup frame with brand emblem (no black void and no 2nd splash animation).
+  // Also stay on the startup frame while an already-authenticated Firebase user finishes initial sync.
+  if (!authReady || (!profile && !pendingAuthSuccess && !redirectAuthError && Boolean(firebaseAuth?.currentUser))) {
+    return (
+      <div className="fixed inset-0 bg-[#050505] flex items-center justify-center" aria-hidden="true">
+        <BrandLogo size="lg" showWordmark={false} />
+      </div>
+    );
   }
 
   if (!profile || pendingAuthSuccess) {
@@ -1879,6 +2001,9 @@ export default function App() {
           setRedirectPendingLink(null);
 
           if (confirmedProfile) {
+            if (firebaseAuth?.currentUser) {
+              api.saveCachedProfile(firebaseAuth.currentUser.uid, confirmedProfile);
+            }
             setProfile(confirmedProfile);
             setSessionUserId(confirmedProfile.id);
             try {
@@ -1913,27 +2038,27 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-black text-white flex flex-col">
+    <div className="h-dvh w-screen overflow-hidden bg-[#050505] light:bg-[#F5F5F7] text-white light:text-[#0A0A0A] flex flex-col pt-safe transition-colors duration-200">
       {!isOnline && (
         <div
           role="status"
-          className="bg-[#FF3333] text-white px-4 py-1.5 text-xs font-semibold flex items-center justify-center gap-2 shrink-0"
+          className="bg-[#18181B] light:bg-[#0A0A0A] text-white px-4 py-1.5 text-xs font-semibold flex items-center justify-center gap-2 shrink-0 border-b border-white/15"
         >
           <WifiOff className="w-3.5 h-3.5" />
-          <span>You are offline. Reconnecting automatically when network returns.</span>
+          <span>{t('common.offline')}</span>
         </div>
       )}
 
       {globalNotice && (
         <div
           role="status"
-          className="bg-[#111111] border-b border-[#292929] px-4 py-2 text-xs text-white flex items-center justify-between shrink-0"
+          className="bg-[#111111] light:bg-white border-b border-[#292929] light:border-black/10 px-4 py-2 text-xs text-white light:text-[#0A0A0A] flex items-center justify-between shrink-0"
         >
           <span>{globalNotice}</span>
           <button
             type="button"
             onClick={() => setGlobalNotice(null)}
-            className="text-[#B3B3B3] hover:text-white cursor-pointer"
+            className="text-[#B3B3B3] light:text-[#555555] hover:text-white light:hover:text-[#0A0A0A] cursor-pointer"
           >
             Dismiss
           </button>
@@ -1949,24 +2074,20 @@ export default function App() {
         />
 
         {/* Strictly 3 Primary Destinations: HOME, NOTIFICATION, PROFILE */}
-        <div className="flex-1 min-w-0 h-full overflow-hidden relative">
-          <AnimatePresence mode="wait" custom={tabDirection}>
-            {activeTab === 'home' && (
-              <motion.div
-                key="tab-home"
-                initial={
-                  motionPrefs.reducedMotion ? false : { opacity: 0, x: tabDirection * 24 }
-                }
-                animate={{ opacity: 1, x: 0 }}
-                exit={
-                  motionPrefs.reducedMotion ? undefined : { opacity: 0, x: tabDirection * -24 }
-                }
-                transition={{
-                  duration: motionPrefs.reducedMotion ? 0 : 0.2,
-                  ease: [0.16, 1, 0.3, 1],
-                }}
-                className="h-full w-full"
-              >
+        <div className="flex-1 min-w-0 h-full overflow-hidden relative bg-[#050505]">
+          {activeTab === 'home' && (
+            <motion.div
+              key="tab-home"
+              initial={
+                motionPrefs.reducedMotion ? false : { opacity: 0.94, x: tabDirection * 12 }
+              }
+              animate={{ opacity: 1, x: 0 }}
+              transition={{
+                duration: motionPrefs.reducedMotion ? 0 : 0.14,
+                ease: [0.16, 1, 0.3, 1],
+              }}
+              className="h-full w-full"
+            >
                 <HomeWorkspace
                   currentUser={profile}
                   friendships={friendships}
@@ -2307,14 +2428,11 @@ export default function App() {
               <motion.div
                 key="tab-notification"
                 initial={
-                  motionPrefs.reducedMotion ? false : { opacity: 0, x: tabDirection * 24 }
+                  motionPrefs.reducedMotion ? false : { opacity: 0.94, x: tabDirection * 12 }
                 }
                 animate={{ opacity: 1, x: 0 }}
-                exit={
-                  motionPrefs.reducedMotion ? undefined : { opacity: 0, x: tabDirection * -24 }
-                }
                 transition={{
-                  duration: motionPrefs.reducedMotion ? 0 : 0.2,
+                  duration: motionPrefs.reducedMotion ? 0 : 0.14,
                   ease: [0.16, 1, 0.3, 1],
                 }}
                 className="h-full w-full"
@@ -2401,19 +2519,17 @@ export default function App() {
               <motion.div
                 key="tab-profile"
                 initial={
-                  motionPrefs.reducedMotion ? false : { opacity: 0, x: tabDirection * 24 }
+                  motionPrefs.reducedMotion ? false : { opacity: 0.94, x: tabDirection * 12 }
                 }
                 animate={{ opacity: 1, x: 0 }}
-                exit={
-                  motionPrefs.reducedMotion ? undefined : { opacity: 0, x: tabDirection * -24 }
-                }
                 transition={{
-                  duration: motionPrefs.reducedMotion ? 0 : 0.2,
+                  duration: motionPrefs.reducedMotion ? 0 : 0.14,
                   ease: [0.16, 1, 0.3, 1],
                 }}
                 className="h-full w-full"
               >
                 {shopOpen ? (
+                  <Suspense fallback={<FullViewSkeleton />}>
                   <ShopView
                     profile={profile}
                     catalog={shopCatalog}
@@ -2523,6 +2639,7 @@ export default function App() {
                       };
                     }}
                   />
+                  </Suspense>
                 ) : (
                   <ProfileView
                     profile={profile}
@@ -2666,7 +2783,6 @@ export default function App() {
                 )}
               </motion.div>
             )}
-          </AnimatePresence>
         </div>
       </div>
 
@@ -2894,6 +3010,7 @@ export default function App() {
           permConv.created_by === profile.id ||
           permConv.members?.find((m) => m.user_id === profile.id)?.role === 'owner';
         return (
+          <Suspense fallback={null}>
           <ChannelPermissionsModal
             open={Boolean(target)}
             onClose={() => setPermModalTarget(null)}
@@ -2939,10 +3056,12 @@ export default function App() {
               }
             }}
           />
+          </Suspense>
         );
       })()}
 
       {communityOverviewGroup && (
+        <Suspense fallback={null}>
         <CommunityOverviewModal
           group={communityOverviewGroup}
           myPermissions={groupPermissionsByConv[communityOverviewGroup.id] ?? null}
@@ -3039,9 +3158,11 @@ export default function App() {
             setSettingsGroupId(targetId);
           }}
         />
+        </Suspense>
       )}
 
       {communityEventsGroup && (
+        <Suspense fallback={null}>
         <CommunityEventsModal
           groupId={communityEventsGroup.id}
           groupName={communityEventsGroup.name || 'Community'}
@@ -3058,6 +3179,7 @@ export default function App() {
             setCommunityEventsInitialCreate(false);
           }}
         />
+        </Suspense>
       )}
 
       <ForwardMessageModal
@@ -3126,7 +3248,9 @@ export default function App() {
 
       <MediaLightboxModal media={lightboxMedia} onClose={() => setLightboxMedia(null)} />
 
-      <CallOverlay session={callSession} currentUser={profile} />
+      <Suspense fallback={null}>
+        <CallOverlay session={callSession} currentUser={profile} />
+      </Suspense>
 
       <AnimatePresence>
         {coinCenterOpen && (
@@ -3136,8 +3260,9 @@ export default function App() {
             animate={{ opacity: 1, y: 0 }}
             exit={motionPrefs.reducedMotion ? undefined : { opacity: 0, y: 18 }}
             transition={{ duration: motionPrefs.reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="fixed inset-0 z-[65] bg-[#000000]"
+            className="fixed inset-0 z-[65] bg-[#000000] light:bg-[#F5F5F7]"
           >
+            <Suspense fallback={<FullViewSkeleton />}>
             <CoinCenterView
               currentBalance={profile.coins ?? 1000}
               reducedMotion={motionPrefs.reducedMotion}
@@ -3152,6 +3277,7 @@ export default function App() {
                 setShopOpen(true);
               }}
             />
+            </Suspense>
           </motion.div>
         )}
       </AnimatePresence>
@@ -3164,8 +3290,9 @@ export default function App() {
             animate={{ opacity: 1, y: 0 }}
             exit={motionPrefs.reducedMotion ? undefined : { opacity: 0, y: 18 }}
             transition={{ duration: motionPrefs.reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="fixed inset-0 z-[60] bg-[#050608]"
+            className="fixed inset-0 z-[60] bg-[#050608] light:bg-[#F5F5F7]"
           >
+            <Suspense fallback={<FullViewSkeleton />}>
             <ShardsView
               profile={profile}
               shardsState={shardsState}
@@ -3173,6 +3300,7 @@ export default function App() {
               onClose={() => setShardsOpen(false)}
               onRefreshState={refreshShardsState}
             />
+            </Suspense>
           </motion.div>
         )}
       </AnimatePresence>

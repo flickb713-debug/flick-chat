@@ -26,7 +26,7 @@ const config: CapacitorConfig = {
   },
   plugins: {
     SplashScreen: {
-      launchShowDuration: 900,
+      launchShowDuration: 1600,
       launchAutoHide: true,
       backgroundColor: '#050505',
       androidSplashResourceName: 'splash',
@@ -39,6 +39,7 @@ const config: CapacitorConfig = {
       resizeOnFullScreen: true,
     },
     StatusBar: {
+      overlaysWebView: false,
       style: 'DARK',
       backgroundColor: '#050505',
     },

@@ -21,6 +21,7 @@ import { AnimatedAvatarDecoration } from './AnimatedAvatarDecoration';
 import { BrandLogo } from './BrandLogo';
 import { GiftHistoryModal } from './GiftHistoryModal';
 import { GiftModal } from './GiftModal';
+import { useI18n } from '../lib/i18n';
 
 export type ShopSubView =
   | 'home'
@@ -495,7 +496,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
         }`}
       >
         <div
-          className={`relative w-full aspect-square rounded-[24px] bg-[#151515] border transition-colors duration-200 flex items-center justify-center overflow-hidden shadow-[0_14px_34px_-18px_rgba(0,0,0,0.9)] p-1.5 ${
+          className={`relative w-full aspect-square rounded-[24px] bg-[#151515] border transition-colors duration-200 flex items-center justify-center overflow-hidden shadow-[0_14px_34px_-18px_rgba(0,0,0,0.9)] px-1.5 pt-5 pb-1.5 ${
             equipped
               ? 'border-white/75'
               : 'border-[#303030] group-hover:border-white/55'
@@ -506,14 +507,14 @@ export const ShopView: React.FC<ShopViewProps> = ({
               avatarUrl={profile.avatar_url}
               decorationId={dec.id}
               name={profile.display_name}
-              size={gridMode ? 74 : 66}
-              fitWithinPx={gridMode ? 152 : 134}
+              size={gridMode ? 70 : 62}
+              fitWithinPx={gridMode ? 144 : 126}
               animated={!reducedMotion}
             />
           </div>
 
           {(equipped || owned) ? (
-            <span className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#1C1C1C] border border-[#303030] text-[10px] font-semibold text-white">
+            <span className="absolute top-2 right-2 z-10 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#1C1C1C]/95 border border-[#303030] text-[9px] font-semibold text-white">
               {equipped ? (
                 <>
                   <Check className="w-2.5 h-2.5" />
@@ -524,7 +525,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
               )}
             </span>
           ) : (dec.sort_order ?? 99) <= 7 ? (
-            <span className="absolute top-2.5 left-2.5 inline-flex items-center px-2 py-0.5 rounded-full bg-white text-black font-bold text-[9px] tracking-wider uppercase">
+            <span className="absolute top-2 left-2 z-10 inline-flex items-center px-1.5 py-0.5 rounded-full bg-white text-black font-bold text-[9px] tracking-wider uppercase">
               NEW
             </span>
           ) : null}
@@ -555,15 +556,16 @@ export const ShopView: React.FC<ShopViewProps> = ({
     );
   };
 
+  const { t } = useI18n();
   return (
-    <div className="flex-1 h-full w-full flex flex-col bg-[#080808] text-white overflow-hidden">
+    <div className="flex-1 h-full w-full flex flex-col bg-[#080808] light:bg-[#F5F5F7] text-white light:text-[#0A0A0A] overflow-hidden transition-colors duration-200">
       {/* 1. MAIN SHOP HEADER — Horizontally Centered FLICK CHAT SHOP Logo */}
-      <div className="px-4 sm:px-6 pt-3 pb-2 shrink-0 pt-safe bg-[#080808]">
+      <div className="px-4 sm:px-6 pt-3 pb-2 shrink-0 bg-[#080808] light:bg-[#F5F5F7]">
         <motion.header
           initial={reducedMotion ? false : { opacity: 0, y: -10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: reducedMotion ? 0 : 0.25, ease: [0.16, 1, 0.3, 1] }}
-          className="max-w-4xl mx-auto rounded-[24px] bg-[#151515] border border-[#303030] px-3 sm:px-5 py-2.5 grid grid-cols-[1fr_auto_1fr] items-center gap-2 shadow-[0_14px_36px_-18px_rgba(0,0,0,0.95)]"
+          className="max-w-4xl mx-auto rounded-[24px] bg-[#151515] light:bg-white border border-[#303030] light:border-black/10 px-3 sm:px-5 py-2.5 grid grid-cols-[1fr_auto_1fr] items-center gap-2 shadow-[0_14px_36px_-18px_rgba(0,0,0,0.75)] light:shadow-[0_8px_24px_-12px_rgba(0,0,0,0.12)]"
         >
           {/* Left slot: Clean Back Navigation */}
           <div className="flex items-center justify-start">
@@ -576,18 +578,18 @@ export const ShopView: React.FC<ShopViewProps> = ({
                   onClose();
                 }
               }}
-              aria-label={collectionView !== 'main' ? 'Back to Shop' : 'Close Shop'}
-              className="min-h-[44px] min-w-[44px] rounded-full bg-[#1C1C1C] hover:bg-[#262626] border border-[#303030] flex items-center justify-center text-white cursor-pointer press-scale"
+              aria-label={collectionView !== 'main' ? t('common.back') : t('common.close')}
+              className="min-h-[44px] min-w-[44px] rounded-full bg-[#1C1C1C] light:bg-[#F1F1F4] hover:bg-[#262626] light:hover:bg-[#E4E4EA] border border-[#303030] light:border-black/12 flex items-center justify-center text-white light:text-[#0A0A0A] cursor-pointer press-scale"
             >
-              <ArrowLeft className="w-4 h-4" />
+              <ArrowLeft className="w-4 h-4 rtl-flip" />
             </button>
           </div>
 
           {/* Exact Horizontal Center: FLICK CHAT SHOP Logo & Title */}
           <div className="flex items-center justify-center gap-2.5 min-w-0">
             <BrandLogo size="sm" showWordmark={false} />
-            <h1 className="font-display text-sm sm:text-base font-bold tracking-[0.12em] text-white uppercase whitespace-nowrap">
-              FLICK CHAT SHOP
+            <h1 className="font-display text-sm sm:text-base font-bold tracking-[0.12em] uppercase whitespace-nowrap">
+              {t('shop.title')}
             </h1>
           </div>
 
@@ -597,8 +599,8 @@ export const ShopView: React.FC<ShopViewProps> = ({
               <button
                 type="button"
                 onClick={onOpenCoinCenter}
-                aria-label={`Open Coin Center (${formatCoins(coins)} Coins)`}
-                className="min-h-[36px] px-3 rounded-full bg-[#1C1C1C] hover:bg-[#262626] border border-[#303030] hover:border-amber-400/60 inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold text-white cursor-pointer press-scale transition-colors"
+                aria-label={`${t('home.openCoinCenter')} (${formatCoins(coins)} Coins)`}
+                className="min-h-[36px] px-3 rounded-full bg-[#1C1C1C] light:bg-[#F1F1F4] hover:bg-[#262626] light:hover:bg-[#E4E4EA] border border-[#303030] light:border-black/12 hover:border-white/50 light:hover:border-black/35 inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold cursor-pointer press-scale transition-colors"
               >
                 <CoinIcon className="w-3.5 h-3.5" />
                 <span>{formatCoins(coins)}</span>
@@ -606,7 +608,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
             ) : (
               <div
                 aria-label={`Balance ${formatCoins(coins)} Coins`}
-                className="min-h-[36px] px-3 rounded-full bg-[#1C1C1C] border border-[#303030] inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold text-white"
+                className="min-h-[36px] px-3 rounded-full bg-[#1C1C1C] light:bg-[#F1F1F4] border border-[#303030] light:border-black/12 inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold"
               >
                 <CoinIcon className="w-3.5 h-3.5" />
                 <span>{formatCoins(coins)}</span>
@@ -619,14 +621,13 @@ export const ShopView: React.FC<ShopViewProps> = ({
       {/* Main Vertically Scrollable Body */}
       <div className="flex-1 smooth-scroll-y px-4 sm:px-6 pt-4 pb-28">
         <div className="max-w-4xl mx-auto space-y-8">
-          <AnimatePresence mode="wait">
+          <AnimatePresence initial={false}>
             {collectionView === 'main' && (
               <motion.div
                 key="shop-main-view"
-                initial={reducedMotion ? false : { opacity: 0, y: 8 }}
+                initial={reducedMotion ? false : { opacity: 0.94, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
-                exit={reducedMotion ? undefined : { opacity: 0, y: -6 }}
-                transition={{ duration: reducedMotion ? 0 : 0.22, ease: [0.16, 1, 0.3, 1] }}
+                transition={{ duration: reducedMotion ? 0 : 0.14, ease: [0.16, 1, 0.3, 1] }}
                 className="space-y-8"
               >
                 {/* GIFTING & HISTORY QUICK BAR */}

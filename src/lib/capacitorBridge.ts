@@ -65,7 +65,12 @@ interface UnityAdsPluginInterface {
   }>;
   showRewarded(options: { placementId: string; sessionId?: string }): Promise<UnityAdsShowResult>;
   addListener(
-    eventName: 'onAdStarted' | 'onAdCompleted' | 'onAdLoadFailed' | 'onAdShowFailed',
+    eventName:
+      | 'onAdStarted'
+      | 'onAdCompleted'
+      | 'onAdLoadFailed'
+      | 'onAdShowFailed'
+      | 'onInitializationFailed',
     listenerFunc: (data: Record<string, unknown>) => void
   ): Promise<{ remove: () => Promise<void> }>;
 }
@@ -188,6 +193,15 @@ export async function subscribeDeepLinkAuthCallback(
   }
 }
 
+export async function hideNativeSplashScreen(): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return;
+  try {
+    await SplashScreen.hide({ fadeOutDuration: 180 });
+  } catch {
+    // Ignore splash hide errors
+  }
+}
+
 export async function initializeCapacitorRuntime(
   onHardwareBack: () => boolean
 ): Promise<() => void> {
@@ -198,16 +212,11 @@ export async function initializeCapacitorRuntime(
   }
 
   try {
+    await StatusBar.setOverlaysWebView({ overlay: false });
     await StatusBar.setStyle({ style: Style.Dark });
     await StatusBar.setBackgroundColor({ color: '#050505' });
   } catch {
     // Ignore on platforms where status bar customization is unsupported
-  }
-
-  try {
-    await SplashScreen.hide({ fadeOutDuration: 250 });
-  } catch {
-    // Ignore splash hide errors
   }
 
   try {
@@ -329,6 +338,21 @@ export async function getUnityAdsNativeStatus(): Promise<UnityAdsNativeStatus> {
     };
   }
   return UnityAdsNative.getStatus();
+}
+
+export async function initializeUnityAdsOnAndroid(options?: {
+  gameId?: string;
+  testMode?: boolean;
+}): Promise<{ initialized: boolean; gameId: string; testMode: boolean }> {
+  if (!isNativeAndroid()) {
+    throw new Error(
+      'Unity Rewarded Ads require the native FLICK CHAT Android app (Capacitor Android).'
+    );
+  }
+  return UnityAdsNative.initialize({
+    gameId: options?.gameId || UNITY_ADS_DEFAULTS.androidGameId,
+    testMode: typeof options?.testMode === 'boolean' ? options.testMode : true,
+  });
 }
 
 export async function playUnityRewardedAdOnAndroid(options: {

@@ -49,8 +49,8 @@ function createFirebaseAuth(app: FirebaseApp): Auth {
   try {
     return initializeAuth(app, {
       persistence: [
-        indexedDBLocalPersistence,
         browserLocalPersistence,
+        indexedDBLocalPersistence,
         browserSessionPersistence,
       ],
       popupRedirectResolver: browserPopupRedirectResolver,

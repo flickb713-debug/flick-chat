@@ -715,6 +715,8 @@ const DecorationAmbientLayer: React.FC<{
   }
 };
 
+const loadedDecoratedAvatarCache = new Set<string>();
+
 export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> = ({
   avatarUrl,
   decorationId,
@@ -730,7 +732,9 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
   className = '',
 }) => {
   const [failed, setFailed] = useState(false);
-  const [loaded, setLoaded] = useState(false);
+  const [loaded, setLoaded] = useState(() =>
+    Boolean(centerMode !== 'transparent' && avatarUrl && isSafeMediaUrl(avatarUrl) && loadedDecoratedAvatarCache.has(avatarUrl))
+  );
   const [inViewport, setInViewport] = useState(true);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -752,12 +756,13 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
 
   useEffect(() => {
     setFailed(false);
-    setLoaded(false);
+    setLoaded(Boolean(avatarUrl && isSafeMediaUrl(avatarUrl) && loadedDecoratedAvatarCache.has(avatarUrl)));
   }, [avatarUrl]);
 
   useEffect(() => {
     const img = imgRef.current;
-    if (img && img.complete && img.naturalWidth > 0) {
+    if (safeSrc && img && img.complete && img.naturalWidth > 0) {
+      loadedDecoratedAvatarCache.add(safeSrc);
       setLoaded(true);
     }
   }, [safeSrc]);
@@ -834,8 +839,12 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
               alt={name}
               decoding="async"
               referrerPolicy="no-referrer"
-              onLoad={() => setLoaded(true)}
+              onLoad={() => {
+                if (safeSrc) loadedDecoratedAvatarCache.add(safeSrc);
+                setLoaded(true);
+              }}
               onError={() => {
+                if (safeSrc) loadedDecoratedAvatarCache.delete(safeSrc);
                 setFailed(true);
                 setLoaded(false);
               }}

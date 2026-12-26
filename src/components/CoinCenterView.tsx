@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Clock,
   Coins,
+  Loader2,
   Play,
   RefreshCw,
   Search,
@@ -14,6 +15,7 @@ import {
   ShoppingBag,
   Sparkles,
   Trophy,
+  Video,
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
@@ -24,12 +26,15 @@ import type {
 } from '../types/flick';
 import { formatCoins } from '../data/shopCatalog';
 import {
+  UNITY_ADS_DEFAULTS,
   getUnityAdsNativeStatus,
+  initializeUnityAdsOnAndroid,
   isNativeAndroid,
   playUnityRewardedAdOnAndroid,
 } from '../lib/capacitorBridge';
 import * as api from '../services/flickApi';
 import { dedupeById } from '../lib/dedupe';
+import { useI18n } from '../lib/i18n';
 import { CoinLeaderboardView } from './CoinLeaderboardView';
 
 interface CoinCenterViewProps {
@@ -41,6 +46,8 @@ interface CoinCenterViewProps {
   onOpenShop?: () => void;
 }
 
+type SdkPhase = 'web_only' | 'idle' | 'initializing' | 'ready' | 'error';
+
 type AdModalState =
   | {
       step: 'playing';
@@ -49,7 +56,6 @@ type AdModalState =
       sessionToken: string;
       phase: 'initializing' | 'loading' | 'showing';
       testMode: boolean;
-      supportsPause: boolean;
       elapsedSeconds: number;
       confirmLeaveOpen: boolean;
     }
@@ -77,15 +83,76 @@ type AdModalState =
     };
 
 function formatCountdownUntil(isoDate: string | undefined): string {
-  if (!isoDate) return '00:00:00';
+  if (!isoDate) return '00h 00m 00s';
   const targetMs = Date.parse(isoDate);
-  if (Number.isNaN(targetMs)) return '00:00:00';
+  if (Number.isNaN(targetMs)) return '00h 00m 00s';
   const diff = Math.max(0, targetMs - Date.now());
   const totalSec = Math.floor(diff / 1000);
   const h = Math.floor(totalSec / 3600);
   const m = Math.floor((totalSec % 3600) / 60);
   const s = totalSec % 60;
   return `${String(h).padStart(2, '0')}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
+}
+
+function classifyUnityAdError(rawMessage: string): { title: string; message: string } {
+  const lower = rawMessage.toLowerCase();
+  if (
+    lower.includes('initializ') ||
+    lower.includes('sdk') ||
+    lower.includes('invalid_argument') ||
+    lower.includes('internal_error')
+  ) {
+    return {
+      title: 'SDK Initialization Failed',
+      message: rawMessage || 'Unity Ads SDK failed to initialize. Please retry in a moment.',
+    };
+  }
+  if (lower.includes('already claimed') || lower.includes('duplicate')) {
+    return {
+      title: 'Reward Already Claimed',
+      message: 'This rewarded ad session has already been credited. No duplicate reward was added.',
+    };
+  }
+  if (
+    lower.includes('network') ||
+    lower.includes('offline') ||
+    lower.includes('timeout') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('connection')
+  ) {
+    return {
+      title: 'Network Error',
+      message: 'Check your internet connection and try watching the rewarded video again.',
+    };
+  }
+  if (lower.includes('no_fill') || lower.includes('no fill') || lower.includes('unavailable')) {
+    return {
+      title: 'Ad Unavailable',
+      message: 'No rewarded video is available right now. Please try again shortly.',
+    };
+  }
+  if (lower.includes('skip') || lower.includes('closed') || lower.includes('not completed')) {
+    return {
+      title: 'Ad Closed Early',
+      message: 'Finish watching the entire rewarded video to unlock 250 Coins.',
+    };
+  }
+  if (lower.includes('validat') || lower.includes('signature') || lower.includes('token') || lower.includes('s2s')) {
+    return {
+      title: 'Reward Validation Failed',
+      message: rawMessage || 'The server could not verify this ad completion. Zero coins were added.',
+    };
+  }
+  if (lower.includes('load')) {
+    return {
+      title: 'Ad Load Failed',
+      message: rawMessage || 'Could not load the rewarded video right now. Please retry.',
+    };
+  }
+  return {
+    title: 'Advertisement Unavailable',
+    message: rawMessage || 'Unable to load rewarded video right now. Please try again shortly.',
+  };
 }
 
 export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
@@ -96,6 +163,7 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
   onClose,
   onOpenShop,
 }) => {
+  const { t, formatDate } = useI18n();
   const [centerState, setCenterState] = useState<CoinCenterStatePayload | null>(initialState);
   const [loading, setLoading] = useState(!initialState);
   const [error, setError] = useState<string | null>(null);
@@ -107,28 +175,80 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
     formatCountdownUntil(initialState?.nextResetAt)
   );
 
+  // Unity Ads SDK initialization state (proactive on Android WebView)
+  const [sdkPhase, setSdkPhase] = useState<SdkPhase>(() =>
+    isNativeAndroid() ? 'initializing' : 'web_only'
+  );
+  const [sdkErrorDetail, setSdkErrorDetail] = useState<string | null>(null);
+
   // Leaderboard sub-screen
   const [leaderboardOpen, setLeaderboardOpen] = useState(false);
   const [leaderboardData, setLeaderboardData] = useState<CoinLeaderboardPayload | null>(null);
   const [leaderboardLoading, setLeaderboardLoading] = useState(false);
   const [leaderboardError, setLeaderboardError] = useState<string | null>(null);
 
-  // Rewarded ad & claim flow state (single active request lock)
+  // Rewarded ad & claim flow state (single active request lock via refs to block rapid double-taps)
   const [adModal, setAdModal] = useState<AdModalState | null>(null);
   const [startingTaskId, setStartingTaskId] = useState<string | null>(null);
   const [claimIdempotencyKey, setClaimIdempotencyKey] = useState<string>('');
+  const playInFlightRef = useRef(false);
+  const claimInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const initUnitySdk = async (forceTestMode?: boolean) => {
+    if (!isNativeAndroid()) {
+      setSdkPhase('web_only');
+      return;
+    }
+    setSdkPhase('initializing');
+    setSdkErrorDetail(null);
+    try {
+      const status = await getUnityAdsNativeStatus();
+      if (!mountedRef.current) return;
+      if (status.initialized) {
+        setSdkPhase('ready');
+        return;
+      }
+      if (!status.isOnline) {
+        setSdkPhase('error');
+        setSdkErrorDetail('No internet connection.');
+        return;
+      }
+      await initializeUnityAdsOnAndroid({
+        gameId: status.gameId || UNITY_ADS_DEFAULTS.androidGameId,
+        testMode: typeof forceTestMode === 'boolean' ? forceTestMode : status.testMode,
+      });
+      if (!mountedRef.current) return;
+      setSdkPhase('ready');
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setSdkPhase('error');
+      setSdkErrorDetail(
+        err instanceof Error ? err.message : 'Unable to initialize Unity Ads SDK.'
+      );
+    }
+  };
 
   const loadCenter = async () => {
     setLoading(true);
     setError(null);
     try {
       const next = await api.fetchCoinCenterState();
+      if (!mountedRef.current) return;
       setCenterState(next);
       onBalanceUpdated(next.balance);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(api.extractApiErrorMessage(err, 'Unable to load Coin Center.'));
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   };
 
@@ -137,17 +257,22 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
     setLeaderboardError(null);
     try {
       const res = await api.fetchCoinLeaderboard(50);
+      if (!mountedRef.current) return;
       setLeaderboardData(res);
     } catch (err) {
+      if (!mountedRef.current) return;
       setLeaderboardError(api.extractApiErrorMessage(err, 'Unable to load leaderboard.'));
     } finally {
-      setLeaderboardLoading(false);
+      if (mountedRef.current) setLeaderboardLoading(false);
     }
   };
 
   useEffect(() => {
     if (!initialState) {
       void loadCenter();
+    }
+    if (isNativeAndroid()) {
+      void initUnitySdk();
     }
   }, []);
 
@@ -175,19 +300,29 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
   const displayedBalance = centerState?.balance ?? currentBalance;
 
   const activeTasks = useMemo(() => {
-    const raw = dedupeById((centerState?.tasks ?? []).filter((t) => t.status !== 'expired'));
+    const raw = dedupeById((centerState?.tasks ?? []).filter((tItem) => tItem.status !== 'expired'));
     const q = searchQuery.trim().toLowerCase();
     if (!q) return raw;
     return raw.filter(
-      (t) =>
-        t.title.toLowerCase().includes(q) ||
-        t.description.toLowerCase().includes(q) ||
-        String(t.reward_coins).includes(q)
+      (tItem) =>
+        tItem.title.toLowerCase().includes(q) ||
+        tItem.description.toLowerCase().includes(q) ||
+        String(tItem.reward_coins).includes(q)
     );
   }, [centerState?.tasks, searchQuery]);
 
+  const featuredChallenge = useMemo(() => {
+    const all = dedupeById((centerState?.tasks ?? []).filter((tItem) => tItem.status !== 'expired'));
+    return (
+      all.find((tItem) => tItem.title.toLowerCase().includes('#1')) ||
+      all.find((tItem) => tItem.title.toLowerCase().includes('daily video challenge')) ||
+      all[0] ||
+      null
+    );
+  }, [centerState?.tasks]);
+
   const completedTodayCount = useMemo(
-    () => (centerState?.tasks ?? []).filter((t) => t.status === 'claimed').length,
+    () => (centerState?.tasks ?? []).filter((tItem) => tItem.status === 'claimed').length,
     [centerState?.tasks]
   );
 
@@ -209,7 +344,7 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
   };
 
   const handlePlayNow = async (task: DailyTaskRecord) => {
-    if (startingTaskId || adModal?.step === 'playing') return;
+    if (playInFlightRef.current || startingTaskId || adModal?.step === 'playing') return;
 
     if (task.status === 'completed' && task.ad_session_id) {
       openClaimScreenForTask(task, task.ad_session_id);
@@ -218,14 +353,14 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
 
     if (task.status !== 'pending') return;
 
-    // Never simulate a rewarded ad or fake completion on Web browsers
+    // Never simulate a rewarded ad or grant fake coins on web browsers
     if (!isNativeAndroid()) {
       setAdModal({
         step: 'error',
         task,
         title: 'Android App Required',
         message:
-          'Unity Rewarded Video Ads (Game ID 800554800 · BP_Rewarded_Android) only run inside the native FLICK CHAT Android app. Web previews do not simulate ads or grant fake rewards.',
+          `Unity Rewarded Video Ads (Game ID ${UNITY_ADS_DEFAULTS.androidGameId} · ${UNITY_ADS_DEFAULTS.rewardedPlacementId}) only run inside the native FLICK CHAT Android app. Web browsers do not simulate ads or grant fake rewards.`,
         isPlatformNotice: true,
       });
       return;
@@ -235,13 +370,14 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
       setAdModal({
         step: 'error',
         task,
-        title: 'You Are Offline',
+        title: 'No Internet Connection',
         message: 'Connect to the internet to load and watch a Unity rewarded video.',
         isPlatformNotice: false,
       });
       return;
     }
 
+    playInFlightRef.current = true;
     setStartingTaskId(task.id);
     try {
       const nativeStatus = await getUnityAdsNativeStatus();
@@ -279,7 +415,6 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
         sessionToken: session.sessionToken,
         phase: 'initializing',
         testMode: session.testMode,
-        supportsPause: session.supportsPause,
         elapsedSeconds: 0,
         confirmLeaveOpen: false,
       });
@@ -290,6 +425,9 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
         testMode: session.testMode,
         sessionId: session.sessionId,
         onPhaseChange: (phase) => {
+          if (phase === 'loading' || phase === 'showing') {
+            setSdkPhase('ready');
+          }
           setAdModal((prev) =>
             prev?.step === 'playing' && prev.sessionId === session.sessionId
               ? { ...prev, phase }
@@ -297,6 +435,29 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
           );
         },
       });
+
+      if (showResult.completionState !== 'COMPLETED' || !showResult.rewardEligible) {
+        try {
+          await api.completeRewardedAdSession({
+            sessionId: session.sessionId,
+            sessionToken: session.sessionToken,
+            completionState: showResult.completionState || 'SKIPPED',
+            placementId: showResult.placementId,
+            errorMessage: 'Closed before completion',
+          });
+        } catch {
+          // Non-blocking audit report; zero coins granted
+        }
+        setAdModal({
+          step: 'error',
+          task,
+          title: 'Ad Closed Early',
+          message:
+            'The rewarded advertisement was closed before completion. Watch the full video to unlock 250 Coins.',
+          isPlatformNotice: false,
+        });
+        return;
+      }
 
       let verifyRes = await api.completeRewardedAdSession({
         sessionId: session.sessionId,
@@ -322,10 +483,12 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
         setAdModal({
           step: 'error',
           task,
-          title: verifyRes.awaitingS2SVerification ? 'Verifying Reward' : 'Ad Not Completed',
+          title: verifyRes.awaitingS2SVerification
+            ? 'Verifying Reward'
+            : 'Reward Validation Failed',
           message:
             verifyRes.message ||
-            'The rewarded advertisement did not finish. Complete the full video to unlock 250 Coins.',
+            'The server could not verify this completed advertisement. Zero coins were added.',
           isPlatformNotice: false,
         });
         return;
@@ -347,7 +510,7 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
             ? {
                 ...prev,
                 balance: nextCoins,
-                tasks: prev.tasks.map((t) => (t.id === claimedTask.id ? claimedTask : t)),
+                tasks: prev.tasks.map((item) => (item.id === claimedTask.id ? claimedTask : item)),
               }
             : prev
         );
@@ -370,25 +533,31 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
         prev
           ? {
               ...prev,
-              tasks: prev.tasks.map((t) => (t.id === updatedTask.id ? updatedTask : t)),
+              tasks: prev.tasks.map((item) => (item.id === updatedTask.id ? updatedTask : item)),
             }
           : prev
       );
       openClaimScreenForTask(updatedTask, session.sessionId);
     } catch (err) {
-      const msg = api.extractApiErrorMessage(
+      const rawMsg = api.extractApiErrorMessage(
         err,
         'Unable to load rewarded video right now. Please try again shortly.'
       );
+      const classified = classifyUnityAdError(rawMsg);
+      if (classified.title === 'SDK Initialization Failed') {
+        setSdkPhase('error');
+        setSdkErrorDetail(rawMsg);
+      }
       setAdModal({
         step: 'error',
         task,
-        title: 'Advertisement Unavailable',
-        message: msg,
+        title: classified.title,
+        message: classified.message,
         isPlatformNotice: false,
       });
     } finally {
-      setStartingTaskId(null);
+      playInFlightRef.current = false;
+      if (mountedRef.current) setStartingTaskId(null);
     }
   };
 
@@ -409,7 +578,8 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
   };
 
   const handleConfirmClaim = async () => {
-    if (adModal?.step !== 'claim_ready' || adModal.submitting) return;
+    if (adModal?.step !== 'claim_ready' || adModal.submitting || claimInFlightRef.current) return;
+    claimInFlightRef.current = true;
     const current = adModal;
     setAdModal({ ...current, submitting: true, claimError: null });
     try {
@@ -424,10 +594,10 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
         return {
           ...prev,
           balance: res.coins,
-          tasks: prev.tasks.map((t) =>
-            t.id === current.task.id
-              ? { ...t, status: 'claimed', claimed_at: res.claimedAt }
-              : t
+          tasks: prev.tasks.map((item) =>
+            item.id === current.task.id
+              ? { ...item, status: 'claimed', claimed_at: res.claimedAt }
+              : item
           ),
         };
       });
@@ -443,10 +613,21 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
         ...current,
         submitting: false,
         confirmPopupOpen: false,
-        claimError: api.extractApiErrorMessage(err, 'Could not claim reward.'),
+        claimError: api.extractApiErrorMessage(err, 'Could not validate and claim reward.'),
       });
+    } finally {
+      claimInFlightRef.current = false;
     }
   };
+
+  const sdkStatusLabel =
+    sdkPhase === 'ready'
+      ? 'SDK Ready'
+      : sdkPhase === 'initializing'
+      ? 'Initializing SDK…'
+      : sdkPhase === 'error'
+      ? 'SDK Error'
+      : 'Android App Only';
 
   if (leaderboardOpen) {
     return (
@@ -461,24 +642,24 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
   }
 
   return (
-    <div className="flex flex-col h-full w-full bg-[#000000] text-white overflow-hidden">
-      {/* Header: Back + Coin Center Title + Search Icon + Leaderboard Icon */}
-      <header className="px-4 sm:px-6 py-3.5 border-b border-white/20 bg-[#000000]/95 backdrop-blur-md flex items-center justify-between gap-3 shrink-0">
+    <div className="flex flex-col h-full w-full bg-[#000000] text-white light:bg-[#F5F5F7] light:text-[#0A0A0A] overflow-hidden transition-colors duration-200">
+      {/* Header */}
+      <header className="px-4 sm:px-6 py-3.5 border-b border-white/20 light:border-black/10 bg-[#000000]/95 light:bg-white/95 backdrop-blur-md flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close Coin Center"
-            className="min-h-[44px] min-w-[44px] rounded-[18px] bg-[#0B0B0B] border border-white/25 hover:border-white/60 text-white flex items-center justify-center cursor-pointer press-scale transition-colors shrink-0"
+            aria-label={t('common.back')}
+            className="min-h-[44px] min-w-[44px] rounded-[18px] bg-[#0B0B0B] border border-white/25 hover:border-white/60 text-white light:bg-[#F1F1F4] light:border-black/15 light:text-[#0A0A0A] flex items-center justify-center cursor-pointer press-scale transition-colors shrink-0"
           >
-            <ArrowLeft className="w-4 h-4 text-white" />
+            <ArrowLeft className="w-4 h-4 rtl-flip" />
           </button>
           <div className="min-w-0">
-            <h1 className="font-display text-base sm:text-lg font-bold text-white truncate">
-              Coin Center
+            <h1 className="font-display text-base sm:text-lg font-bold truncate">
+              {t('coins.title')}
             </h1>
-            <p className="text-xs text-[#A3A3A3] truncate">
-              Daily rewarded tasks · {centerState?.karachiDate ?? 'Asia/Karachi'}
+            <p className="text-xs text-[#A3A3A3] light:text-[#555555] truncate">
+              {t('coins.dailyTasks')} · {centerState?.karachiDate ?? 'Asia/Karachi'}
             </p>
           </div>
         </div>
@@ -492,11 +673,11 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                 return !v;
               });
             }}
-            aria-label="Search daily tasks"
+            aria-label={t('common.search')}
             className={`min-h-[44px] min-w-[44px] rounded-[18px] border flex items-center justify-center cursor-pointer press-scale transition-colors ${
               searchOpen
-                ? 'bg-white text-black border-white'
-                : 'bg-[#0B0B0B] text-white border-white/25 hover:border-white/60'
+                ? 'bg-white text-black border-white light:bg-[#0A0A0A] light:text-white light:border-[#0A0A0A]'
+                : 'bg-[#0B0B0B] text-white border-white/25 hover:border-white/60 light:bg-[#F1F1F4] light:text-[#0A0A0A] light:border-black/15'
             }`}
           >
             <Search className="w-4 h-4" />
@@ -509,9 +690,9 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
               void loadLeaderboard();
             }}
             aria-label="Open Coin Leaderboard"
-            className="min-h-[44px] min-w-[44px] rounded-[18px] bg-[#0B0B0B] border border-white/25 hover:border-white/60 text-white flex items-center justify-center cursor-pointer press-scale transition-colors"
+            className="min-h-[44px] min-w-[44px] rounded-[18px] bg-[#0B0B0B] border border-white/25 hover:border-white/60 text-white light:bg-[#F1F1F4] light:border-black/15 light:text-[#0A0A0A] flex items-center justify-center cursor-pointer press-scale transition-colors"
           >
-            <Trophy className="w-4 h-4 text-amber-400" />
+            <Trophy className="w-4 h-4" />
           </button>
         </div>
       </header>
@@ -524,24 +705,24 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
             animate={{ opacity: 1, height: 'auto' }}
             exit={reducedMotion ? undefined : { opacity: 0, height: 0 }}
             transition={{ duration: reducedMotion ? 0 : 0.18 }}
-            className="px-4 sm:px-6 py-3 border-b border-white/15 bg-[#080808] overflow-hidden shrink-0"
+            className="px-4 sm:px-6 py-3 border-b border-white/15 light:border-black/10 bg-[#080808] light:bg-white overflow-hidden shrink-0"
           >
-            <div className="max-w-2xl mx-auto flex items-center gap-2.5 rounded-[18px] bg-[#111111] border border-white/30 px-3.5 min-h-[44px]">
-              <Search className="w-4 h-4 text-[#BDBDBD] shrink-0" />
+            <div className="max-w-2xl mx-auto flex items-center gap-2.5 rounded-[18px] bg-[#111111] light:bg-[#F1F1F4] border border-white/30 light:border-black/15 px-3.5 min-h-[44px]">
+              <Search className="w-4 h-4 text-[#BDBDBD] light:text-[#555555] shrink-0" />
               <input
                 type="text"
                 autoFocus
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search daily tasks by title or coin reward..."
-                className="w-full bg-transparent text-sm text-white placeholder:text-[#7A7A7A] focus:outline-none"
+                className="w-full bg-transparent text-sm text-white light:text-[#0A0A0A] placeholder:text-[#7A7A7A] focus:outline-none"
               />
               {searchQuery && (
                 <button
                   type="button"
                   onClick={() => setSearchQuery('')}
                   aria-label="Clear task search"
-                  className="p-1 text-white/70 hover:text-white cursor-pointer"
+                  className="p-1 text-white/70 hover:text-white light:text-black/60 light:hover:text-black cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -553,74 +734,55 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
 
       {/* Main Scrollable Content */}
       <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 pb-28">
-        <div className="max-w-2xl mx-auto space-y-6">
-          {/* Hero Balance Card with Animated Coin Circle */}
+        <div className="max-w-2xl mx-auto space-y-5">
+          {/* Hero Balance Card — Monochrome B&W */}
           <section
             aria-label="Real Coin Balance"
-            className="rounded-[26px] bg-[#0B0B0B] border border-white/35 p-5 sm:p-6 shadow-[0_20px_50px_rgba(0,0,0,0.85)]"
+            className="rounded-[26px] bg-[#0B0B0B] light:bg-white border border-white/25 light:border-black/10 p-5 sm:p-6 shadow-[0_20px_50px_rgba(0,0,0,0.65)] light:shadow-[0_12px_32px_rgba(0,0,0,0.06)]"
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5">
               <div className="flex items-center gap-4">
-                {/* Animated Coin Circle (compositor-only transform/opacity) */}
                 <div className="relative w-16 h-16 shrink-0 flex items-center justify-center">
                   <motion.div
                     aria-hidden="true"
-                    animate={
-                      reducedMotion
-                        ? undefined
-                        : { rotate: 360 }
-                    }
+                    animate={reducedMotion ? undefined : { rotate: 360 }}
                     transition={
                       reducedMotion
                         ? undefined
-                        : { repeat: Infinity, duration: 12, ease: 'linear' }
+                        : { repeat: Infinity, duration: 14, ease: 'linear' }
                     }
-                    className="absolute inset-0 rounded-full border-2 border-dashed border-amber-400/70 will-change-transform"
+                    className="absolute inset-0 rounded-full border-2 border-dashed border-white/45 light:border-black/35 will-change-transform"
                   />
-                  <motion.div
-                    aria-hidden="true"
-                    animate={
-                      reducedMotion
-                        ? undefined
-                        : { scale: [1, 1.07, 1], opacity: [0.55, 0.9, 0.55] }
-                    }
-                    transition={
-                      reducedMotion
-                        ? undefined
-                        : { repeat: Infinity, duration: 2.6, ease: 'easeInOut' }
-                    }
-                    className="absolute inset-1.5 rounded-full bg-amber-400/15 border border-amber-300/60 will-change-transform"
-                  />
-                  <div className="relative w-11 h-11 rounded-full bg-[#111111] border border-amber-300 flex items-center justify-center">
-                    <Coins className="w-5 h-5 text-amber-400" />
+                  <div className="relative w-11 h-11 rounded-full bg-white text-black light:bg-[#0A0A0A] light:text-white flex items-center justify-center">
+                    <Coins className="w-5 h-5" />
                   </div>
                 </div>
 
                 <div>
-                  <p className="text-xs uppercase tracking-[0.16em] text-[#BDBDBD] font-semibold">
+                  <p className="text-xs uppercase tracking-[0.16em] text-[#A3A3A3] light:text-[#555555] font-semibold">
                     Current Coin Balance
                   </p>
-                  <p className="font-display text-3xl sm:text-4xl font-bold text-white font-mono-tabular mt-0.5">
+                  <p className="font-display text-3xl sm:text-4xl font-bold font-mono-tabular mt-0.5">
                     {formatCoins(displayedBalance)}
-                    <span className="text-base sm:text-lg text-amber-400 font-semibold ml-1.5">
+                    <span className="text-base sm:text-lg text-[#BDBDBD] light:text-[#555555] font-semibold ms-1.5">
                       Coins
                     </span>
                   </p>
-                  <p className="text-xs text-[#A3A3A3] mt-1 flex items-center gap-1.5">
-                    <Clock className="w-3.5 h-3.5 text-white/70 shrink-0" />
-                    <span>Resets in {countdownLabel} · Asia/Karachi</span>
+                  <p className="text-xs text-[#9E9EA8] light:text-[#666666] mt-1 flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 shrink-0" />
+                    <span>Resets in {countdownLabel}</span>
                   </p>
                 </div>
               </div>
 
               <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0">
-                <div className="text-left sm:text-right">
-                  <p className="text-xs text-[#BDBDBD] font-mono-tabular">
+                <div className="text-start sm:text-end">
+                  <p className="text-xs text-[#BDBDBD] light:text-[#444444] font-mono-tabular">
                     {completedTodayCount}/{centerState?.dailyQuota ?? activeTasks.length} claimed today
                   </p>
-                  <p className="text-[11px] text-[#8F8F8F]">
+                  <p className="text-[11px] text-[#8F8F8F] light:text-[#666666]">
                     {centerState?.isAccountCreationDay
-                      ? 'Welcome Day · 20 Tasks Unlocked'
+                      ? 'Welcome Day · 20 Tasks'
                       : 'Daily Refresh · 10 Tasks'}
                   </p>
                 </div>
@@ -628,41 +790,162 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                   <button
                     type="button"
                     onClick={onOpenShop}
-                    className="min-h-[40px] px-4 rounded-[18px] bg-[#111111] hover:bg-[#1B1B1B] border border-white/35 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale transition-colors"
+                    className="min-h-[40px] px-4 rounded-[18px] bg-[#141414] hover:bg-[#1E1E1E] border border-white/25 text-white light:bg-[#F1F1F4] light:hover:bg-[#E4E4EA] light:border-black/15 light:text-[#0A0A0A] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer press-scale transition-colors"
                   >
-                    <ShoppingBag className="w-3.5 h-3.5 text-white" />
-                    <span>Shop</span>
+                    <ShoppingBag className="w-3.5 h-3.5" />
+                    <span>{t('profile.shop')}</span>
                   </button>
                 )}
               </div>
             </div>
           </section>
 
+          {/* Featured Daily Video Challenge #1 Card — Monochrome B&W */}
+          {featuredChallenge && (
+            <section
+              aria-label="Daily Video Challenge #1"
+              data-testid="daily-video-challenge-card"
+              className="rounded-[26px] bg-[#0B0B0B] light:bg-white border-2 border-white/40 light:border-[#0A0A0A]/25 p-5 sm:p-6 space-y-4 shadow-[0_18px_46px_rgba(0,0,0,0.6)] light:shadow-[0_12px_32px_rgba(0,0,0,0.06)]"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-12 h-12 rounded-[16px] bg-white text-black light:bg-[#0A0A0A] light:text-white flex items-center justify-center shrink-0">
+                    <Video className="w-6 h-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="font-display text-base sm:text-lg font-bold truncate">
+                      {featuredChallenge.title}
+                    </h2>
+                    <p className="text-xs text-[#A3A3A3] light:text-[#555555] font-mono-tabular">
+                      Placement: {UNITY_ADS_DEFAULTS.rewardedPlacementId}
+                    </p>
+                  </div>
+                </div>
+                <span className="text-[11px] font-bold px-3 py-1.5 rounded-[12px] bg-[#161616] border border-white/25 text-white light:bg-[#F1F1F4] light:border-black/15 light:text-[#0A0A0A] shrink-0">
+                  {featuredChallenge.status === 'claimed'
+                    ? 'Claimed Today'
+                    : featuredChallenge.status === 'completed'
+                    ? 'Ready to Claim'
+                    : 'Available Today'}
+                </span>
+              </div>
+
+              <div className="rounded-[18px] bg-[#121212] light:bg-[#F5F5F7] border border-white/15 light:border-black/10 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] uppercase tracking-[0.14em] text-[#9E9EA8] light:text-[#666666] font-semibold">
+                    Verified Reward
+                  </p>
+                  <p className="font-display text-2xl font-bold font-mono-tabular flex items-center gap-2">
+                    <Coins className="w-5 h-5" />
+                    <span>{featuredChallenge.reward_coins || 250} Coins</span>
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-[10px] border ${
+                      sdkPhase === 'ready'
+                        ? 'bg-white text-black border-white light:bg-[#0A0A0A] light:text-white light:border-[#0A0A0A]'
+                        : 'bg-black/40 text-[#BDBDBD] border-white/20 light:bg-white light:text-[#444444] light:border-black/15'
+                    }`}
+                  >
+                    {sdkPhase === 'initializing' && <Loader2 className="w-3 h-3 animate-spin" />}
+                    {sdkPhase === 'ready' && <CheckCircle2 className="w-3 h-3" />}
+                    {sdkPhase === 'error' && <AlertCircle className="w-3 h-3" />}
+                    <span>{sdkStatusLabel}</span>
+                  </span>
+                  {sdkPhase === 'error' && isNativeAndroid() && (
+                    <button
+                      type="button"
+                      onClick={() => void initUnitySdk()}
+                      className="min-h-[30px] px-2.5 rounded-[10px] border border-white/30 text-[11px] font-semibold cursor-pointer"
+                    >
+                      Retry SDK
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {sdkErrorDetail && sdkPhase === 'error' && (
+                <p className="text-xs text-[#D4D4D8] light:text-[#333333] flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{sdkErrorDetail}</span>
+                </p>
+              )}
+
+              <p className="text-xs text-[#A3A3A3] light:text-[#555555] leading-relaxed">
+                Watch the complete rewarded video to receive server-verified completion. Coins are awarded only after Unity Ads confirms completion.
+              </p>
+
+              {featuredChallenge.status === 'claimed' ? (
+                <button
+                  type="button"
+                  disabled
+                  className="w-full min-h-[48px] rounded-[18px] bg-[#161616] light:bg-[#ECECF0] border border-white/20 light:border-black/10 text-sm font-bold text-white/60 light:text-black/50 inline-flex items-center justify-center gap-2 cursor-not-allowed"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Claimed Today</span>
+                </button>
+              ) : featuredChallenge.status === 'completed' ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openClaimScreenForTask(featuredChallenge, featuredChallenge.ad_session_id || '')
+                  }
+                  className="w-full min-h-[48px] rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black light:bg-[#0A0A0A] light:hover:bg-[#222222] light:text-white text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer press-scale transition-colors"
+                >
+                  <Coins className="w-4 h-4" />
+                  <span>Claim Now</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={startingTaskId !== null}
+                  onClick={() => void handlePlayNow(featuredChallenge)}
+                  aria-label="Watch Video — Daily Video Challenge #1"
+                  className="w-full min-h-[48px] rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black light:bg-[#0A0A0A] light:hover:bg-[#222222] light:text-white text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer press-scale transition-colors disabled:opacity-50"
+                >
+                  {startingTaskId === featuredChallenge.id ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Loading Video…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-4 h-4 fill-current" />
+                      <span>Watch Video · Play Now</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </section>
+          )}
+
           {/* Error Banner */}
           {error && (
-            <div className="rounded-[20px] bg-[#111111] border border-white/40 p-4 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 text-xs text-white min-w-0">
-                <AlertCircle className="w-4 h-4 text-white shrink-0" />
+            <div className="rounded-[20px] bg-[#111111] light:bg-white border border-white/35 light:border-black/20 p-4 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-xs min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0" />
                 <span className="truncate">{error}</span>
               </div>
               <button
                 type="button"
                 onClick={() => void loadCenter()}
-                className="min-h-[36px] px-3 rounded-[14px] bg-white text-black text-xs font-bold shrink-0 cursor-pointer"
+                className="min-h-[36px] px-3 rounded-[14px] bg-white text-black light:bg-[#0A0A0A] light:text-white text-xs font-bold shrink-0 cursor-pointer"
               >
-                Retry
+                {t('common.retry')}
               </button>
             </div>
           )}
 
           {/* Daily Tasks Section */}
-          <section aria-label="Daily Tasks" className="space-y-3">
+          <section aria-label={t('coins.dailyTasks')} className="space-y-3">
             <div className="flex items-center justify-between px-1">
               <div>
-                <h2 className="font-display text-base font-bold text-white">
+                <h2 className="font-display text-base font-bold">
                   Today&apos;s Daily Tasks
                 </h2>
-                <p className="text-xs text-[#9E9EA8]">
+                <p className="text-xs text-[#9E9EA8] light:text-[#555555]">
                   Earn 250 Coins per verified Unity rewarded advertisement.
                 </p>
               </div>
@@ -671,7 +954,7 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                 onClick={() => void loadCenter()}
                 disabled={loading}
                 aria-label="Refresh daily tasks"
-                className="min-h-[38px] px-3 rounded-[16px] bg-[#0B0B0B] border border-white/25 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale disabled:opacity-50"
+                className="min-h-[38px] px-3 rounded-[16px] bg-[#0B0B0B] light:bg-white border border-white/25 light:border-black/15 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer press-scale disabled:opacity-50"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
                 <span>Refresh</span>
@@ -683,17 +966,17 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                 {[0, 1, 2, 3].map((i) => (
                   <div
                     key={i}
-                    className="h-[88px] rounded-[22px] bg-[#0B0B0B] border border-white/15 fc-skeleton"
+                    className="h-[88px] rounded-[22px] bg-[#0B0B0B] light:bg-white border border-white/15 light:border-black/10 fc-skeleton"
                   />
                 ))}
               </div>
             ) : activeTasks.length === 0 ? (
-              <div className="rounded-[24px] bg-[#0B0B0B] border border-white/25 p-8 text-center space-y-2">
-                <Sparkles className="w-7 h-7 text-white/60 mx-auto" />
-                <p className="font-display text-base font-bold text-white">
+              <div className="rounded-[24px] bg-[#0B0B0B] light:bg-white border border-white/25 light:border-black/10 p-8 text-center space-y-2">
+                <Sparkles className="w-7 h-7 opacity-60 mx-auto" />
+                <p className="font-display text-base font-bold">
                   {searchQuery ? 'No matching tasks' : 'No active daily tasks yet'}
                 </p>
-                <p className="text-xs text-[#A3A3A3]">
+                <p className="text-xs text-[#A3A3A3] light:text-[#555555]">
                   {searchQuery
                     ? `No daily tasks match "${searchQuery}".`
                     : 'Tap Refresh to generate today’s tasks.'}
@@ -710,34 +993,34 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                       key={task.id}
                       className={`rounded-[22px] p-4 sm:p-5 border flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 transition-colors ${
                         isClaimed
-                          ? 'bg-[#080808] border-white/15 opacity-75'
+                          ? 'bg-[#080808] light:bg-[#F1F1F4] border-white/15 light:border-black/10 opacity-75'
                           : isCompleted
-                          ? 'bg-[#0B0B0B] border-sky-400/60'
-                          : 'bg-[#0B0B0B] border-white/28 hover:border-white/55'
+                          ? 'bg-[#0B0B0B] light:bg-white border-white/60 light:border-[#0A0A0A]/45'
+                          : 'bg-[#0B0B0B] light:bg-white border-white/25 light:border-black/10 hover:border-white/55 light:hover:border-black/30'
                       }`}
                     >
                       <div className="space-y-1 min-w-0">
                         <div className="flex items-center gap-2 min-w-0">
-                          <h3 className="font-display text-sm sm:text-base font-bold text-white truncate">
+                          <h3 className="font-display text-sm sm:text-base font-bold truncate">
                             {task.title}
                           </h3>
                           {isClaimed && (
                             <CheckCircle2
                               aria-label="Claimed"
-                              className="w-4 h-4 text-emerald-400 shrink-0"
+                              className="w-4 h-4 shrink-0"
                             />
                           )}
                         </div>
-                        <p className="text-xs text-[#BDBDBD] leading-relaxed">
+                        <p className="text-xs text-[#BDBDBD] light:text-[#555555] leading-relaxed">
                           {task.description}
                         </p>
-                        <p className="text-xs font-mono-tabular text-amber-400 font-semibold">
+                        <p className="text-xs font-mono-tabular font-semibold text-white/90 light:text-[#1A1A1A]">
                           +{task.reward_coins} Coins · Unity Rewarded ·{' '}
                           {isClaimed
                             ? 'Claimed'
                             : isCompleted
                             ? 'Ready to Claim'
-                            : 'Pending'}
+                            : 'Available'}
                         </p>
                       </div>
 
@@ -746,9 +1029,9 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                           <button
                             type="button"
                             disabled
-                            className="w-full sm:w-auto min-h-[44px] px-5 rounded-[18px] bg-[#141414] border border-white/20 text-xs font-bold text-white/60 inline-flex items-center justify-center gap-1.5 cursor-not-allowed"
+                            className="w-full sm:w-auto min-h-[44px] px-5 rounded-[18px] bg-[#141414] light:bg-[#E7E7EC] border border-white/20 light:border-black/10 text-xs font-bold text-white/60 light:text-black/50 inline-flex items-center justify-center gap-1.5 cursor-not-allowed"
                           >
-                            <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                            <CheckCircle2 className="w-4 h-4" />
                             <span>Claimed</span>
                           </button>
                         ) : isCompleted ? (
@@ -757,7 +1040,7 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                             onClick={() =>
                               openClaimScreenForTask(task, task.ad_session_id || '')
                             }
-                            className="w-full sm:w-auto min-h-[44px] px-5 rounded-[18px] bg-sky-500 hover:bg-sky-400 text-[#031321] text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer press-scale transition-colors"
+                            className="w-full sm:w-auto min-h-[44px] px-5 rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black light:bg-[#0A0A0A] light:hover:bg-[#222222] light:text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer press-scale transition-colors"
                           >
                             <Coins className="w-4 h-4" />
                             <span>Claim Now</span>
@@ -767,10 +1050,10 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                             type="button"
                             disabled={isBusy || startingTaskId !== null}
                             onClick={() => void handlePlayNow(task)}
-                            className="w-full sm:w-auto min-h-[44px] px-5 rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer press-scale transition-colors disabled:opacity-50"
+                            className="w-full sm:w-auto min-h-[44px] px-5 rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black light:bg-[#0A0A0A] light:hover:bg-[#222222] light:text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer press-scale transition-colors disabled:opacity-50"
                           >
                             <Play className="w-3.5 h-3.5 fill-current" />
-                            <span>{isBusy ? 'Loading Ad...' : 'Play Now'}</span>
+                            <span>{isBusy ? 'Loading Ad…' : 'Play Now'}</span>
                           </button>
                         )}
                       </div>
@@ -783,43 +1066,46 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
 
           {/* Preserved Claim History (Collapsible) */}
           {(centerState?.claimedHistory?.length ?? 0) > 0 && (
-            <section aria-label="Task Completion History" className="rounded-[22px] bg-[#0B0B0B] border border-white/20 overflow-hidden">
+            <section
+              aria-label="Task Completion History"
+              className="rounded-[22px] bg-[#0B0B0B] light:bg-white border border-white/20 light:border-black/10 overflow-hidden"
+            >
               <button
                 type="button"
                 onClick={() => setHistoryOpen((v) => !v)}
-                className="w-full px-5 py-4 flex items-center justify-between text-left cursor-pointer hover:bg-[#111111] transition-colors"
+                className="w-full px-5 py-4 flex items-center justify-between text-start cursor-pointer hover:bg-[#111111] light:hover:bg-[#F5F5F7] transition-colors"
               >
                 <div>
-                  <p className="font-display text-sm font-bold text-white">
+                  <p className="font-display text-sm font-bold">
                     Claimed History ({centerState?.claimedHistory.length})
                   </p>
-                  <p className="text-xs text-[#9E9EA8]">
+                  <p className="text-xs text-[#9E9EA8] light:text-[#555555]">
                     Verified task rewards credited to your balance
                   </p>
                 </div>
                 {historyOpen ? (
-                  <ChevronUp className="w-4 h-4 text-white" />
+                  <ChevronUp className="w-4 h-4" />
                 ) : (
-                  <ChevronDown className="w-4 h-4 text-white" />
+                  <ChevronDown className="w-4 h-4" />
                 )}
               </button>
 
               {historyOpen && (
-                <div className="px-5 pb-4 space-y-2 border-t border-white/15 pt-3">
+                <div className="px-5 pb-4 space-y-2 border-t border-white/15 light:border-black/10 pt-3">
                   {dedupeById(centerState?.claimedHistory ?? []).map((item) => (
                     <div
                       key={item.id}
-                      className="rounded-[16px] bg-[#111111] border border-white/15 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
+                      className="rounded-[16px] bg-[#111111] light:bg-[#F5F5F7] border border-white/15 light:border-black/10 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
                     >
                       <div className="min-w-0">
-                        <p className="font-semibold text-white">
+                        <p className="font-semibold">
                           Daily Task · {item.task_date}
                         </p>
-                        <p className="text-[11px] text-[#9E9EA8] font-mono-tabular truncate">
-                          {new Date(item.claimed_at).toLocaleString()}
+                        <p className="text-[11px] text-[#9E9EA8] light:text-[#666666] font-mono-tabular truncate">
+                          {formatDate(item.claimed_at)}
                         </p>
                       </div>
-                      <span className="font-mono-tabular font-bold text-amber-400 shrink-0">
+                      <span className="font-mono-tabular font-bold shrink-0">
                         +{item.reward_coins} Coins
                       </span>
                     </div>
@@ -831,7 +1117,7 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
         </div>
       </main>
 
-      {/* REWARDED AD / CLAIM SCREEN / OUTCOME MODALS */}
+      {/* REWARDED AD / CLAIM SCREEN / OUTCOME MODALS (Strictly NO pause/resume controls) */}
       <AnimatePresence>
         {adModal && (
           <motion.div
@@ -847,14 +1133,14 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                 role="dialog"
                 aria-modal="true"
                 aria-label="Rewarded Advertisement"
-                className="w-full max-w-md rounded-[26px] bg-[#0B0B0B] border-2 border-white/70 p-6 space-y-5 shadow-[0_24px_70px_rgba(0,0,0,0.95)] relative"
+                className="w-full max-w-md rounded-[26px] bg-[#0B0B0B] light:bg-white border-2 border-white/70 light:border-black/25 p-6 space-y-5 shadow-[0_24px_70px_rgba(0,0,0,0.95)] relative text-white light:text-[#0A0A0A]"
               >
                 <div className="flex items-center justify-between gap-3">
                   <div>
-                    <p className="text-[11px] uppercase tracking-[0.16em] text-[#BDBDBD] font-semibold">
+                    <p className="text-[11px] uppercase tracking-[0.16em] text-[#BDBDBD] light:text-[#555555] font-semibold">
                       Unity Rewarded Video {adModal.testMode ? '· Test Mode' : ''}
                     </p>
-                    <h2 className="font-display text-lg font-bold text-white mt-0.5">
+                    <h2 className="font-display text-lg font-bold mt-0.5">
                       {adModal.task.title}
                     </h2>
                   </div>
@@ -868,37 +1154,41 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                       )
                     }
                     aria-label="Close advertisement"
-                    className="min-h-[40px] min-w-[40px] rounded-full bg-[#151515] border border-white/40 text-white flex items-center justify-center cursor-pointer press-scale"
+                    className="min-h-[40px] min-w-[40px] rounded-full bg-[#151515] light:bg-[#F1F1F4] border border-white/40 light:border-black/20 flex items-center justify-center cursor-pointer press-scale"
                   >
                     <X className="w-4 h-4" />
                   </button>
                 </div>
 
-                <div className="rounded-[20px] bg-[#111111] border border-white/20 p-5 text-center space-y-3">
-                  <div className="w-12 h-12 rounded-full bg-white/10 border border-white/30 flex items-center justify-center mx-auto">
-                    <Play className="w-5 h-5 text-white animate-pulse" />
+                <div className="rounded-[20px] bg-[#111111] light:bg-[#F5F5F7] border border-white/20 light:border-black/10 p-5 text-center space-y-3">
+                  <div className="w-12 h-12 rounded-full bg-white/10 light:bg-black/10 border border-white/30 light:border-black/20 flex items-center justify-center mx-auto">
+                    {adModal.phase === 'showing' ? (
+                      <Video className="w-5 h-5" />
+                    ) : (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    )}
                   </div>
-                  <p className="text-sm font-semibold text-white">
+                  <p className="text-sm font-semibold">
                     {adModal.phase === 'initializing'
                       ? 'Initializing Unity Ads SDK...'
                       : adModal.phase === 'loading'
                       ? 'Loading rewarded video...'
-                      : 'Watching rewarded video...'}
+                      : 'Playing rewarded video...'}
                   </p>
-                  <p className="text-xs font-mono-tabular text-[#BDBDBD]">
-                    Elapsed: {adModal.elapsedSeconds}s · Placement BP_Rewarded_Android
+                  <p className="text-xs font-mono-tabular text-[#BDBDBD] light:text-[#555555]">
+                    Elapsed: {adModal.elapsedSeconds}s · {UNITY_ADS_DEFAULTS.rewardedPlacementId}
                   </p>
-                  <p className="text-[11px] text-[#9E9EA8]">
-                    Pausing is not supported by Unity Rewarded Ads. Finish the full ad callback to unlock {adModal.task.reward_coins} Coins.
+                  <p className="text-[11px] text-[#9E9EA8] light:text-[#666666]">
+                    Watch the full video to verify completion and earn {adModal.task.reward_coins} Coins.
                   </p>
                 </div>
 
                 {adModal.confirmLeaveOpen && (
-                  <div className="rounded-[20px] bg-[#151515] border border-white/60 p-4 space-y-3">
-                    <p className="font-display text-sm font-bold text-white">
+                  <div className="rounded-[20px] bg-[#151515] light:bg-[#F1F1F4] border border-white/60 light:border-black/25 p-4 space-y-3">
+                    <p className="font-display text-sm font-bold">
                       Cancel Rewarded Ad?
                     </p>
-                    <p className="text-xs text-[#DADADA]">
+                    <p className="text-xs text-[#DADADA] light:text-[#444444]">
                       If you leave before completion, no coins will be rewarded for this task.
                     </p>
                     <div className="grid grid-cols-2 gap-2.5">
@@ -911,16 +1201,16 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                               : prev
                           )
                         }
-                        className="min-h-[42px] rounded-[16px] bg-white text-black text-xs font-bold cursor-pointer press-scale"
+                        className="min-h-[42px] rounded-[16px] bg-white text-black light:bg-[#0A0A0A] light:text-white text-xs font-bold cursor-pointer press-scale"
                       >
-                        Continue Watching
+                        Keep Watching
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleCancelPlayingAd()}
-                        className="min-h-[42px] rounded-[16px] bg-[#0B0B0B] border border-white/40 text-white text-xs font-bold cursor-pointer press-scale"
+                        className="min-h-[42px] rounded-[16px] bg-[#0B0B0B] light:bg-white border border-white/40 light:border-black/20 text-xs font-bold cursor-pointer press-scale"
                       >
-                        Cancel
+                        {t('common.cancel')}
                       </button>
                     </div>
                   </div>
@@ -934,114 +1224,92 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                 role="dialog"
                 aria-modal="true"
                 aria-label={adModal.title}
-                className="w-full max-w-md rounded-[26px] bg-[#0B0B0B] border-2 border-white/75 p-6 space-y-4 shadow-[0_24px_70px_rgba(0,0,0,0.95)]"
+                className="w-full max-w-md rounded-[26px] bg-[#0B0B0B] light:bg-white border-2 border-white/75 light:border-black/25 p-6 space-y-4 shadow-[0_24px_70px_rgba(0,0,0,0.95)] text-white light:text-[#0A0A0A]"
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-2.5">
-                    <AlertCircle className="w-5 h-5 text-white shrink-0" />
-                    <h2 className="font-display text-lg font-bold text-white">
+                    <AlertCircle className="w-5 h-5 shrink-0" />
+                    <h2 className="font-display text-lg font-bold">
                       {adModal.title}
                     </h2>
                   </div>
                   <button
                     type="button"
                     onClick={() => setAdModal(null)}
-                    aria-label="Close dialog"
-                    className="min-h-[36px] min-w-[36px] rounded-full bg-[#151515] border border-white/30 text-white flex items-center justify-center cursor-pointer"
+                    aria-label={t('common.close')}
+                    className="min-h-[36px] min-w-[36px] rounded-full bg-[#151515] light:bg-[#F1F1F4] border border-white/30 light:border-black/15 flex items-center justify-center cursor-pointer"
                   >
                     <X className="w-4 h-4" />
                   </button>
                 </div>
 
-                <p className="text-sm text-[#DADADA] leading-relaxed">
+                <p className="text-sm text-[#DADADA] light:text-[#444444] leading-relaxed">
                   {adModal.message}
                 </p>
 
                 <button
                   type="button"
                   onClick={() => setAdModal(null)}
-                  className="w-full min-h-[46px] rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black text-sm font-bold cursor-pointer press-scale"
+                  className="w-full min-h-[46px] rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black light:bg-[#0A0A0A] light:hover:bg-[#222222] light:text-white text-sm font-bold cursor-pointer press-scale"
                 >
                   Got It
                 </button>
               </div>
             )}
 
-            {/* 3. MODULE 3 CLAIM SCREEN — ANIMATED BLUE COIN CIRCLES + 250 COINS + CLAIM NOW */}
+            {/* 3. CLAIM SCREEN — Monochrome B&W */}
             {adModal.step === 'claim_ready' && (
               <div
                 role="dialog"
                 aria-modal="true"
                 aria-label="Claim Task Reward"
-                className="w-full max-w-md rounded-[26px] bg-[#0B0B0B] border-2 border-white/80 p-6 sm:p-7 text-center space-y-6 shadow-[0_24px_70px_rgba(0,0,0,0.95)] relative"
+                className="w-full max-w-md rounded-[26px] bg-[#0B0B0B] light:bg-white border-2 border-white/80 light:border-black/25 p-6 sm:p-7 text-center space-y-6 shadow-[0_24px_70px_rgba(0,0,0,0.95)] relative text-white light:text-[#0A0A0A]"
               >
                 <button
                   type="button"
                   onClick={() => !adModal.submitting && setAdModal(null)}
-                  aria-label="Close claim dialog"
-                  className="absolute top-4 right-4 min-h-[38px] min-w-[38px] rounded-full bg-[#151515] border border-white/30 text-white flex items-center justify-center cursor-pointer"
+                  aria-label={t('common.close')}
+                  className="absolute top-4 end-4 min-h-[38px] min-w-[38px] rounded-full bg-[#151515] light:bg-[#F1F1F4] border border-white/30 light:border-black/15 flex items-center justify-center cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
 
-                {/* Animated Blue Coin Circles */}
-                <div className="relative w-32 h-32 mx-auto flex items-center justify-center">
+                <div className="relative w-28 h-28 mx-auto flex items-center justify-center">
                   <motion.div
                     aria-hidden="true"
                     animate={
                       reducedMotion
                         ? undefined
-                        : { scale: [1, 1.14, 1], opacity: [0.35, 0.75, 0.35] }
+                        : { scale: [1, 1.12, 1], opacity: [0.3, 0.7, 0.3] }
                     }
                     transition={
                       reducedMotion
                         ? undefined
                         : { repeat: Infinity, duration: 2.2, ease: 'easeInOut' }
                     }
-                    className="absolute inset-0 rounded-full bg-blue-500/20 border-2 border-blue-400/70 will-change-transform"
+                    className="absolute inset-0 rounded-full bg-white/10 light:bg-black/10 border-2 border-white/40 light:border-black/30 will-change-transform"
                   />
-                  <motion.div
-                    aria-hidden="true"
-                    animate={reducedMotion ? undefined : { rotate: -360 }}
-                    transition={
-                      reducedMotion
-                        ? undefined
-                        : { repeat: Infinity, duration: 10, ease: 'linear' }
-                    }
-                    className="absolute inset-3 rounded-full border-2 border-dashed border-sky-400 will-change-transform"
-                  />
-                  <motion.div
-                    aria-hidden="true"
-                    animate={
-                      reducedMotion
-                        ? undefined
-                        : { scale: [0.96, 1.04, 0.96] }
-                    }
-                    transition={
-                      reducedMotion
-                        ? undefined
-                        : { repeat: Infinity, duration: 1.8, ease: 'easeInOut' }
-                    }
-                    className="relative w-20 h-20 rounded-full bg-gradient-to-br from-sky-400 to-blue-600 border-2 border-white flex items-center justify-center shadow-[0_0_32px_rgba(56,189,248,0.65)] will-change-transform"
-                  >
-                    <Coins className="w-9 h-9 text-white" />
-                  </motion.div>
+                  <div className="relative w-20 h-20 rounded-full bg-white text-black light:bg-[#0A0A0A] light:text-white border-2 border-white/80 light:border-black flex items-center justify-center">
+                    <Coins className="w-9 h-9" />
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">
-                  <p className="text-xs uppercase tracking-[0.18em] text-sky-400 font-bold">
+                  <p className="text-xs uppercase tracking-[0.18em] text-[#BDBDBD] light:text-[#555555] font-bold">
                     Task Completed
                   </p>
-                  <h2 className="font-display text-3xl font-bold text-white font-mono-tabular">
+                  <h2 className="font-display text-3xl font-bold font-mono-tabular">
                     {adModal.rewardCoins} Coins
                   </h2>
-                  <p className="text-xs text-[#DADADA]">
+                  <p className="text-xs text-[#DADADA] light:text-[#444444]">
                     {adModal.task.title} verified · Ready to claim into your real balance.
                   </p>
                 </div>
 
                 {adModal.claimError && (
-                  <p className="text-xs text-red-400 font-medium">{adModal.claimError}</p>
+                  <p className="text-xs font-medium rounded-[12px] border border-white/30 light:border-black/20 px-3 py-2">
+                    {adModal.claimError}
+                  </p>
                 )}
 
                 {!adModal.confirmPopupOpen ? (
@@ -1055,19 +1323,19 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                           : prev
                       )
                     }
-                    className="w-full min-h-[48px] rounded-[20px] bg-sky-500 hover:bg-sky-400 text-[#031321] text-sm font-bold cursor-pointer press-scale transition-colors"
+                    className="w-full min-h-[48px] rounded-[20px] bg-white hover:bg-[#E5E5E5] text-black light:bg-[#0A0A0A] light:hover:bg-[#222222] light:text-white text-sm font-bold cursor-pointer press-scale transition-colors"
                   >
                     Claim Now
                   </button>
                 ) : (
-                  <div className="rounded-[20px] bg-[#111111] border border-white/50 p-4 space-y-3 text-left">
+                  <div className="rounded-[20px] bg-[#111111] light:bg-[#F5F5F7] border border-white/50 light:border-black/20 p-4 space-y-3 text-start">
                     <div className="flex items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 text-sky-400 shrink-0" />
-                      <p className="font-display text-sm font-bold text-white">
+                      <ShieldCheck className="w-4 h-4 shrink-0" />
+                      <p className="font-display text-sm font-bold">
                         Confirm Coin Claim
                       </p>
                     </div>
-                    <p className="text-xs text-[#DADADA]">
+                    <p className="text-xs text-[#DADADA] light:text-[#444444]">
                       Credit +{adModal.rewardCoins} Coins to your FLICK CHAT balance now?
                     </p>
                     <div className="grid grid-cols-2 gap-2.5">
@@ -1081,15 +1349,15 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                               : prev
                           )
                         }
-                        className="min-h-[42px] rounded-[16px] bg-[#0B0B0B] border border-white/40 text-white text-xs font-bold cursor-pointer press-scale disabled:opacity-50"
+                        className="min-h-[42px] rounded-[16px] bg-[#0B0B0B] light:bg-white border border-white/40 light:border-black/20 text-xs font-bold cursor-pointer press-scale disabled:opacity-50"
                       >
-                        Cancel
+                        {t('common.cancel')}
                       </button>
                       <button
                         type="button"
                         disabled={adModal.submitting}
                         onClick={() => void handleConfirmClaim()}
-                        className="min-h-[42px] rounded-[16px] bg-white text-black text-xs font-bold cursor-pointer press-scale disabled:opacity-50"
+                        className="min-h-[42px] rounded-[16px] bg-white text-black light:bg-[#0A0A0A] light:text-white text-xs font-bold cursor-pointer press-scale disabled:opacity-50"
                       >
                         {adModal.submitting ? 'Claiming...' : 'Confirm Claim'}
                       </button>
@@ -1105,23 +1373,23 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                 role="dialog"
                 aria-modal="true"
                 aria-label="Coins Credited"
-                className="w-full max-w-md rounded-[26px] bg-[#0B0B0B] border-2 border-white/80 p-6 text-center space-y-5 shadow-[0_24px_70px_rgba(0,0,0,0.95)]"
+                className="w-full max-w-md rounded-[26px] bg-[#0B0B0B] light:bg-white border-2 border-white/80 light:border-black/25 p-6 text-center space-y-5 shadow-[0_24px_70px_rgba(0,0,0,0.95)] text-white light:text-[#0A0A0A]"
               >
-                <div className="w-16 h-16 rounded-full bg-sky-500/20 border-2 border-sky-400 flex items-center justify-center mx-auto">
-                  <CheckCircle2 className="w-8 h-8 text-sky-400" />
+                <div className="w-16 h-16 rounded-full bg-white text-black light:bg-[#0A0A0A] light:text-white flex items-center justify-center mx-auto">
+                  <CheckCircle2 className="w-8 h-8" />
                 </div>
                 <div className="space-y-1">
-                  <h2 className="font-display text-2xl font-bold text-white font-mono-tabular">
+                  <h2 className="font-display text-2xl font-bold font-mono-tabular">
                     +{adModal.awarded} Coins Claimed
                   </h2>
-                  <p className="text-xs text-[#DADADA]">
+                  <p className="text-xs text-[#DADADA] light:text-[#444444]">
                     Updated Balance: {formatCoins(adModal.newBalance)} Coins
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => setAdModal(null)}
-                  className="w-full min-h-[46px] rounded-[18px] bg-white text-black text-sm font-bold cursor-pointer press-scale"
+                  className="w-full min-h-[46px] rounded-[18px] bg-white text-black light:bg-[#0A0A0A] light:text-white text-sm font-bold cursor-pointer press-scale"
                 >
                   Done
                 </button>

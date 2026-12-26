@@ -57,6 +57,8 @@ export const Avatar: React.FC<AvatarProps> = (props) => {
   return <BaseAvatar {...props} />;
 };
 
+const loadedAvatarUrlCache = new Set<string>();
+
 const BaseAvatar: React.FC<AvatarProps> = ({
   src,
   name,
@@ -68,19 +70,22 @@ const BaseAvatar: React.FC<AvatarProps> = ({
   className = '',
 }) => {
   const [failed, setFailed] = useState(false);
-  const [loaded, setLoaded] = useState(false);
+  const [loaded, setLoaded] = useState(() =>
+    Boolean(src && isSafeMediaUrl(src) && loadedAvatarUrlCache.has(src))
+  );
   const imgRef = useRef<HTMLImageElement | null>(null);
 
   const safeSrc = !failed && isSafeMediaUrl(src) ? src! : null;
 
   useEffect(() => {
     setFailed(false);
-    setLoaded(false);
+    setLoaded(Boolean(src && isSafeMediaUrl(src) && loadedAvatarUrlCache.has(src)));
   }, [src]);
 
   useEffect(() => {
     const img = imgRef.current;
-    if (img && img.complete && img.naturalWidth > 0) {
+    if (safeSrc && img && img.complete && img.naturalWidth > 0) {
+      loadedAvatarUrlCache.add(safeSrc);
       setLoaded(true);
     }
   }, [safeSrc]);
@@ -97,10 +102,10 @@ const BaseAvatar: React.FC<AvatarProps> = ({
   return (
     <div className={`relative inline-flex shrink-0 ${className}`}>
       <div
-        className={`relative ${SIZE_MAP[size]} ${radiusClass} overflow-hidden flex items-center justify-center font-display font-bold text-white bg-[#111111] ${
+        className={`relative ${SIZE_MAP[size]} ${radiusClass} overflow-hidden flex items-center justify-center font-display font-bold text-white light:text-[#0A0A0B] bg-[#111111] light:bg-[#EDEDF0] ${
           ring
-            ? 'border-2 border-white'
-            : 'border border-[#292929]'
+            ? 'border-2 border-white light:border-[#0A0A0B]'
+            : 'border border-[#292929] light:border-black/15'
         }`}
       >
         <span
@@ -126,8 +131,12 @@ const BaseAvatar: React.FC<AvatarProps> = ({
             alt={name}
             decoding="async"
             referrerPolicy="no-referrer"
-            onLoad={() => setLoaded(true)}
+            onLoad={() => {
+              if (safeSrc) loadedAvatarUrlCache.add(safeSrc);
+              setLoaded(true);
+            }}
             onError={() => {
+              if (safeSrc) loadedAvatarUrlCache.delete(safeSrc);
               setFailed(true);
               setLoaded(false);
             }}
@@ -144,7 +153,7 @@ const BaseAvatar: React.FC<AvatarProps> = ({
           aria-label={`Status ${status}`}
           className={`absolute ${
             shape === 'circle' ? 'bottom-1 right-1' : '-bottom-0.5 -right-0.5'
-          } w-3.5 h-3.5 rounded-full border-2 border-black ${STATUS_COLOR[status]}`}
+          } w-3.5 h-3.5 rounded-full border-2 border-black light:border-white ${STATUS_COLOR[status]}`}
         />
       )}
     </div>

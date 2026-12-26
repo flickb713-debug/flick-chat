@@ -1,18 +1,23 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { Check, ImagePlus, Loader2, RotateCcw } from 'lucide-react';
+import { Check, ImagePlus, Loader2, RotateCcw, Search, X } from 'lucide-react';
 import {
+  APP_EVENTS,
   SUPPORTED_LANGUAGES,
   getAppLogo,
   getChatBackground,
   getLanguage,
+  getLanguageMeta,
+  getTheme,
   isAllowedBackgroundFile,
   setAppLogo,
   setChatBackground,
-  setLanguage,
+  setTheme,
   type AppLogoId,
+  type ThemeMode,
 } from '../../lib/appPreferences';
 import { isNativeAndroid, pickNativeImageAsFile } from '../../lib/capacitorBridge';
+import { useI18n } from '../../lib/i18n';
 import type { MotionPreferences } from '../../types/flick';
 import { BrandLogo } from '../BrandLogo';
 import {
@@ -20,8 +25,12 @@ import {
   SettingsBanner,
   SettingsCard,
   SettingsPageFrame,
+  SettingsSectionLabel,
   SettingsToggleRow,
 } from './SettingsShell';
+
+const DARK_PREVIEW_IMAGE = '/src/assets/images/appearance_dark_preview_1798211757618.jpg';
+const LIGHT_PREVIEW_IMAGE = '/src/assets/images/appearance_light_preview_1798211757687.jpg';
 
 const LOGO_CHOICES: Array<{ id: AppLogoId; label: string; description: string }> = [
   { id: 'default', label: 'Default FLICK CHAT Logo', description: 'Classic shark emblem' },
@@ -34,6 +43,7 @@ export const AppLogoPage: React.FC<{
   reducedMotion?: boolean;
   onBack: () => void;
 }> = ({ reducedMotion = false, onBack }) => {
+  const { t } = useI18n();
   const [appliedLogo, setAppliedLogo] = useState<AppLogoId>(() => getAppLogo());
   const [previewLogo, setPreviewLogo] = useState<AppLogoId>(() => getAppLogo());
   const [notice, setNotice] = useState<string | null>(null);
@@ -41,20 +51,20 @@ export const AppLogoPage: React.FC<{
   const handleApply = () => {
     setAppLogo(previewLogo);
     setAppliedLogo(previewLogo);
-    setNotice('App logo updated across FLICK CHAT.');
+    setNotice(t('logo.updated'));
   };
 
   const handleRestore = () => {
     setAppLogo('default');
     setAppliedLogo('default');
     setPreviewLogo('default');
-    setNotice('Default FLICK CHAT logo restored.');
+    setNotice(t('logo.restored'));
   };
 
   return (
     <SettingsPageFrame
-      title="App Logo"
-      subtitle="Choose your FLICK CHAT emblem"
+      title={t('settings.appLogo.title')}
+      subtitle={t('logo.subtitle')}
       onBack={onBack}
       reducedMotion={reducedMotion}
     >
@@ -62,8 +72,8 @@ export const AppLogoPage: React.FC<{
 
       {/* Live Preview */}
       <SettingsCard className="flex flex-col items-center text-center py-8 space-y-3">
-        <p className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#DADADA]">
-          Live Preview
+        <p className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#DADADA] light:text-[#52525B]">
+          {t('logo.livePreview')}
         </p>
         <motion.div
           key={previewLogo}
@@ -90,23 +100,25 @@ export const AppLogoPage: React.FC<{
                 setPreviewLogo(choice.id);
                 setNotice(null);
               }}
-              className={`rounded-[24px] p-4 text-left flex items-center gap-3.5 transition-colors cursor-pointer ${
+              className={`rounded-[24px] p-4 text-start flex items-center gap-3.5 transition-colors cursor-pointer ${
                 isSelected
-                  ? 'border border-white/75 bg-[#141416]'
-                  : 'border border-white/20 bg-[#0B0B0B] hover:bg-[#111111] hover:border-white/35'
+                  ? 'border border-white/75 light:border-[#0A0A0B] bg-[#141416] light:bg-white'
+                  : 'border border-white/20 light:border-black/10 bg-[#0B0B0B] light:bg-white hover:bg-[#111111] light:hover:bg-[#F1F1F4] hover:border-white/35 light:hover:border-black/25'
               }`}
             >
               <div className="shrink-0">
                 <BrandLogo size="sm" showWordmark={false} variantOverride={choice.id} />
               </div>
               <div className="min-w-0 flex-1">
-                <p className="text-sm font-semibold text-white truncate">{choice.label}</p>
-                <p className="text-xs text-[#DADADA] truncate mt-0.5">
-                  {isApplied ? `${choice.description} · Active` : choice.description}
+                <p className="text-sm font-semibold text-white light:text-[#0A0A0B] truncate">
+                  {choice.label}
+                </p>
+                <p className="text-xs text-[#DADADA] light:text-[#52525B] truncate mt-0.5">
+                  {isApplied ? `${choice.description} · ${t('common.active')}` : choice.description}
                 </p>
               </div>
               {isSelected && (
-                <span className="w-6 h-6 rounded-full bg-white text-black flex items-center justify-center shrink-0">
+                <span className="w-6 h-6 rounded-full bg-white light:bg-[#0A0A0B] text-black light:text-white flex items-center justify-center shrink-0">
                   <Check className="w-3.5 h-3.5" />
                 </span>
               )}
@@ -121,19 +133,19 @@ export const AppLogoPage: React.FC<{
           whileTap={{ scale: 0.97 }}
           transition={SETTINGS_TAP_TRANSITION}
           onClick={handleApply}
-          className="min-h-[48px] rounded-[22px] border border-white/80 bg-white text-black text-sm font-semibold hover:bg-white/90 transition-colors cursor-pointer"
+          className="min-h-[48px] rounded-[22px] border border-white/80 light:border-[#0A0A0B] bg-white light:bg-[#0A0A0B] text-black light:text-white text-sm font-semibold hover:opacity-90 transition-opacity cursor-pointer"
         >
-          Apply Logo
+          {t('logo.apply')}
         </motion.button>
         <motion.button
           type="button"
           whileTap={{ scale: 0.97 }}
           transition={SETTINGS_TAP_TRANSITION}
           onClick={handleRestore}
-          className="min-h-[48px] rounded-[22px] border border-white/20 bg-[#111111] text-white text-sm font-semibold hover:bg-white/[0.10] hover:border-white/35 transition-colors flex items-center justify-center gap-2 cursor-pointer"
+          className="min-h-[48px] rounded-[22px] border border-white/20 light:border-black/15 bg-[#111111] light:bg-white text-white light:text-[#0A0A0B] text-sm font-semibold hover:bg-white/[0.10] light:hover:bg-[#EDEDF0] transition-colors flex items-center justify-center gap-2 cursor-pointer"
         >
-          <RotateCcw className="w-4 h-4 text-white" />
-          <span>Restore Default</span>
+          <RotateCcw className="w-4 h-4" />
+          <span>{t('common.restoreDefault')}</span>
         </motion.button>
       </div>
     </SettingsPageFrame>
@@ -144,6 +156,7 @@ export const ChatBackgroundPage: React.FC<{
   reducedMotion?: boolean;
   onBack: () => void;
 }> = ({ reducedMotion = false, onBack }) => {
+  const { t } = useI18n();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const initial = getChatBackground();
   const [savedPref, setSavedPref] = useState(initial);
@@ -215,7 +228,7 @@ export const ChatBackgroundPage: React.FC<{
           : { mode: 'default' as const, url: null };
       setChatBackground(next);
       setSavedPref(next);
-      setNotice('Chat background saved. Applies strictly to chat conversations.');
+      setNotice(t('chatBg.saved'));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save chat background.');
     }
@@ -234,13 +247,13 @@ export const ChatBackgroundPage: React.FC<{
     setDraftUrl(null);
     setChatBackground({ mode: 'default', url: null });
     setSavedPref({ mode: 'default', url: null });
-    setNotice('Default black chat background restored.');
+    setNotice(t('chatBg.restored'));
   };
 
   return (
     <SettingsPageFrame
-      title="Customize Chat Background"
-      subtitle="Applies only to chat conversations"
+      title={t('chatBg.title')}
+      subtitle={t('chatBg.subtitle')}
       onBack={onBack}
       reducedMotion={reducedMotion}
     >
@@ -278,20 +291,22 @@ export const ChatBackgroundPage: React.FC<{
           setDraftMode('default');
           setError(null);
         }}
-        className={`w-full rounded-[24px] p-4 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+        className={`w-full rounded-[24px] p-4 flex items-center justify-between gap-3 text-start transition-colors cursor-pointer ${
           draftMode === 'default'
-            ? 'border border-white/75 bg-[#141416]'
-            : 'border border-white/20 bg-[#0B0B0B] hover:bg-[#111111] hover:border-white/35'
+            ? 'border border-white/75 light:border-[#0A0A0B] bg-[#141416] light:bg-white'
+            : 'border border-white/20 light:border-black/10 bg-[#0B0B0B] light:bg-white hover:bg-[#111111] light:hover:bg-[#F1F1F4]'
         }`}
       >
         <div>
-          <p className="text-sm font-semibold text-white">Default Black</p>
-          <p className="text-xs text-[#DADADA] mt-0.5">
-            Restore original pure black chat background
+          <p className="text-sm font-semibold text-white light:text-[#0A0A0B]">
+            {t('chatBg.defaultBlack')}
+          </p>
+          <p className="text-xs text-[#DADADA] light:text-[#52525B] mt-0.5">
+            {t('chatBg.defaultBlackSub')}
           </p>
         </div>
         {draftMode === 'default' && (
-          <span className="w-6 h-6 rounded-full bg-white text-black flex items-center justify-center shrink-0">
+          <span className="w-6 h-6 rounded-full bg-white light:bg-[#0A0A0B] text-black light:text-white flex items-center justify-center shrink-0">
             <Check className="w-3.5 h-3.5" />
           </span>
         )}
@@ -301,19 +316,21 @@ export const ChatBackgroundPage: React.FC<{
       <div
         className={`rounded-[24px] p-4 space-y-3 transition-colors ${
           draftMode === 'custom'
-            ? 'border border-white/75 bg-[#141416]'
-            : 'border border-white/20 bg-[#0B0B0B]'
+            ? 'border border-white/75 light:border-[#0A0A0B] bg-[#141416] light:bg-white'
+            : 'border border-white/20 light:border-black/10 bg-[#0B0B0B] light:bg-white'
         }`}
       >
         <div className="flex items-center justify-between gap-3">
           <div>
-            <p className="text-sm font-semibold text-white">Custom Background</p>
-            <p className="text-xs text-[#DADADA] mt-0.5">
-              Supports JPG, JPEG, PNG and WEBP images (max 4 MB)
+            <p className="text-sm font-semibold text-white light:text-[#0A0A0B]">
+              {t('chatBg.custom')}
+            </p>
+            <p className="text-xs text-[#DADADA] light:text-[#52525B] mt-0.5">
+              {t('chatBg.customSub')}
             </p>
           </div>
           {draftMode === 'custom' && draftUrl && (
-            <span className="w-6 h-6 rounded-full bg-white text-black flex items-center justify-center shrink-0">
+            <span className="w-6 h-6 rounded-full bg-white light:bg-[#0A0A0B] text-black light:text-white flex items-center justify-center shrink-0">
               <Check className="w-3.5 h-3.5" />
             </span>
           )}
@@ -337,14 +354,10 @@ export const ChatBackgroundPage: React.FC<{
           whileTap={{ scale: 0.97 }}
           transition={SETTINGS_TAP_TRANSITION}
           onClick={() => void handlePickImage()}
-          className="w-full min-h-[48px] rounded-[20px] border border-white/25 bg-[#111111] text-white text-sm font-semibold hover:bg-white/[0.10] hover:border-white/40 transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40"
+          className="w-full min-h-[48px] rounded-[20px] border border-white/25 light:border-black/15 bg-[#111111] light:bg-[#F1F1F4] text-white light:text-[#0A0A0B] text-sm font-semibold hover:bg-white/[0.10] light:hover:bg-black/[0.08] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40"
         >
-          {busy ? (
-            <Loader2 className="w-4 h-4 animate-spin text-white" />
-          ) : (
-            <ImagePlus className="w-4 h-4 text-white" />
-          )}
-          <span>{draftUrl ? 'Choose Different Image' : 'Upload Image'}</span>
+          {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <ImagePlus className="w-4 h-4" />}
+          <span>{draftUrl ? t('chatBg.chooseDifferent') : t('chatBg.upload')}</span>
         </motion.button>
       </div>
 
@@ -354,18 +367,18 @@ export const ChatBackgroundPage: React.FC<{
           whileTap={{ scale: 0.97 }}
           transition={SETTINGS_TAP_TRANSITION}
           onClick={handleCancel}
-          className="min-h-[48px] rounded-[22px] border border-white/20 bg-[#111111] text-white text-sm font-semibold hover:bg-white/[0.10] hover:border-white/35 transition-colors cursor-pointer"
+          className="min-h-[48px] rounded-[22px] border border-white/20 light:border-black/15 bg-[#111111] light:bg-white text-white light:text-[#0A0A0B] text-sm font-semibold hover:bg-white/[0.10] light:hover:bg-[#EDEDF0] transition-colors cursor-pointer"
         >
-          Cancel
+          {t('common.cancel')}
         </motion.button>
         <motion.button
           type="button"
           whileTap={{ scale: 0.97 }}
           transition={SETTINGS_TAP_TRANSITION}
           onClick={handleSave}
-          className="min-h-[48px] rounded-[22px] border border-white/80 bg-white text-black text-sm font-semibold hover:bg-white/90 transition-colors cursor-pointer"
+          className="min-h-[48px] rounded-[22px] border border-white/80 light:border-[#0A0A0B] bg-white light:bg-[#0A0A0B] text-black light:text-white text-sm font-semibold hover:opacity-90 transition-opacity cursor-pointer"
         >
-          Save
+          {t('common.save')}
         </motion.button>
       </div>
 
@@ -374,88 +387,360 @@ export const ChatBackgroundPage: React.FC<{
         whileTap={{ scale: 0.97 }}
         transition={SETTINGS_TAP_TRANSITION}
         onClick={handleRestoreDefault}
-        className="w-full min-h-[46px] rounded-[20px] border border-white/20 bg-[#0B0B0B] text-xs font-semibold text-white hover:bg-white/[0.08] hover:border-white/35 transition-colors flex items-center justify-center gap-2 cursor-pointer"
+        className="w-full min-h-[46px] rounded-[20px] border border-white/20 light:border-black/10 bg-[#0B0B0B] light:bg-white text-xs font-semibold text-white light:text-[#0A0A0B] hover:bg-white/[0.08] light:hover:bg-[#EDEDF0] transition-colors flex items-center justify-center gap-2 cursor-pointer"
       >
-        <RotateCcw className="w-3.5 h-3.5 text-white" />
-        <span>Restore Default Black</span>
+        <RotateCcw className="w-3.5 h-3.5" />
+        <span>{t('chatBg.restoreDefaultBlack')}</span>
       </motion.button>
     </SettingsPageFrame>
   );
 };
 
+interface ThemeOptionCardProps {
+  mode: ThemeMode;
+  title: string;
+  description: string;
+  imageSrc: string;
+  selected: boolean;
+  reducedMotion: boolean;
+  onSelect: (mode: ThemeMode) => void;
+}
+
+const ThemeOptionCard: React.FC<ThemeOptionCardProps> = ({
+  mode,
+  title,
+  description,
+  imageSrc,
+  selected,
+  reducedMotion,
+  onSelect,
+}) => {
+  const { t } = useI18n();
+  const [imgFailed, setImgFailed] = useState(false);
+
+  return (
+    <motion.button
+      type="button"
+      data-testid={`appearance-card-${mode}`}
+      aria-pressed={selected}
+      whileTap={reducedMotion ? undefined : { scale: 0.98 }}
+      transition={SETTINGS_TAP_TRANSITION}
+      onClick={() => onSelect(mode)}
+      className={`group rounded-[26px] p-3 text-start transition-all cursor-pointer flex flex-col overflow-hidden border-2 ${
+        selected
+          ? 'border-white light:border-[#0A0A0B] bg-[#141416] light:bg-white shadow-[0_14px_34px_rgba(0,0,0,0.45)] light:shadow-[0_14px_34px_rgba(10,10,11,0.12)]'
+          : 'border-white/20 light:border-black/10 bg-[#0B0B0B] light:bg-white hover:border-white/45 light:hover:border-black/30'
+      }`}
+    >
+      {/* Visual Preview Image */}
+      <div
+        className={`relative w-full aspect-[4/3] rounded-[18px] overflow-hidden border ${
+          mode === 'dark'
+            ? 'bg-[#09090B] border-white/15'
+            : 'bg-[#F4F4F5] border-black/10'
+        }`}
+      >
+        {!imgFailed ? (
+          <img
+            src={imageSrc}
+            alt={title}
+            decoding="async"
+            loading="eager"
+            referrerPolicy="no-referrer"
+            onError={() => setImgFailed(true)}
+            className="w-full h-full object-cover object-center transition-transform duration-300 group-hover:scale-[1.03]"
+          />
+        ) : (
+          /* Clean CSS interface preview fallback if image fails to load */
+          <div className="w-full h-full p-3 flex flex-col justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  mode === 'dark' ? 'bg-white/30' : 'bg-black/20'
+                }`}
+              />
+              <span
+                className={`h-2 w-16 rounded-full ${
+                  mode === 'dark' ? 'bg-white/25' : 'bg-black/20'
+                }`}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <div
+                className={`h-7 w-4/5 rounded-xl ${
+                  mode === 'dark' ? 'bg-white/10' : 'bg-white border border-black/10'
+                }`}
+              />
+              <div
+                className={`h-7 w-3/5 ms-auto rounded-xl ${
+                  mode === 'dark' ? 'bg-white' : 'bg-[#0A0A0B]'
+                }`}
+              />
+            </div>
+          </div>
+        )}
+
+        {selected && (
+          <span
+            aria-label={t('common.selected')}
+            className="absolute top-2.5 end-2.5 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white text-black light:bg-[#0A0A0B] light:text-white text-[10px] font-bold shadow-md"
+          >
+            <Check className="w-3 h-3" strokeWidth={3} />
+            <span>{t('common.selected')}</span>
+          </span>
+        )}
+      </div>
+
+      {/* Card Label & Description */}
+      <div className="px-1.5 pt-3.5 pb-1 flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="font-display text-base font-bold text-white light:text-[#0A0A0B] leading-snug">
+            {title}
+          </p>
+          <p className="text-xs text-[#DADADA] light:text-[#52525B] mt-0.5 leading-relaxed">
+            {description}
+          </p>
+        </div>
+        <span
+          aria-hidden="true"
+          className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 mt-0.5 border transition-colors ${
+            selected
+              ? 'bg-white border-white text-black light:bg-[#0A0A0B] light:border-[#0A0A0B] light:text-white'
+              : 'border-white/30 light:border-black/25 bg-transparent'
+          }`}
+        >
+          {selected && <Check className="w-3.5 h-3.5" strokeWidth={3} />}
+        </span>
+      </div>
+    </motion.button>
+  );
+};
+
 export const AppearancePage: React.FC<{
+  userId?: string | null;
   motionPrefs: MotionPreferences;
   onUpdateMotionPrefs: (next: MotionPreferences) => void;
+  onThemeChanged?: (mode: ThemeMode) => void;
   onBack: () => void;
-}> = ({ motionPrefs, onUpdateMotionPrefs, onBack }) => (
-  <SettingsPageFrame
-    title="Appearance"
-    subtitle="Display & motion preferences"
-    onBack={onBack}
-    reducedMotion={motionPrefs.reducedMotion}
-  >
-    <SettingsCard className="divide-y divide-white/[0.08]">
-      <SettingsToggleRow
-        title="Reduced Motion"
-        subtitle="Minimize transitions and micro-animations across the app"
-        checked={motionPrefs.reducedMotion}
-        onToggle={(next) => onUpdateMotionPrefs({ ...motionPrefs, reducedMotion: next })}
-      />
-      <SettingsToggleRow
-        title="Sound Effects"
-        subtitle="Play subtle interface chimes for incoming messages and calls"
-        checked={motionPrefs.soundEffects}
-        onToggle={(next) => onUpdateMotionPrefs({ ...motionPrefs, soundEffects: next })}
-      />
-    </SettingsCard>
-  </SettingsPageFrame>
-);
-
-export const LanguagePage: React.FC<{
-  reducedMotion?: boolean;
-  onBack: () => void;
-}> = ({ reducedMotion = false, onBack }) => {
-  const [selected, setSelected] = useState(() => getLanguage());
+}> = ({ userId, motionPrefs, onUpdateMotionPrefs, onThemeChanged, onBack }) => {
+  const { t } = useI18n();
+  const [selectedTheme, setSelectedTheme] = useState<ThemeMode>(() => getTheme(userId));
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const sync = () => setSelectedTheme(getTheme(userId));
+    window.addEventListener(APP_EVENTS.themeChange, sync);
+    return () => window.removeEventListener(APP_EVENTS.themeChange, sync);
+  }, [userId]);
+
+  const handleSelectTheme = (mode: ThemeMode) => {
+    setTheme(mode, userId);
+    setSelectedTheme(mode);
+    onThemeChanged?.(mode);
+    setNotice(
+      t('appearance.savedNotice', {
+        theme: mode === 'dark' ? t('appearance.darkTitle') : t('appearance.lightTitle'),
+      })
+    );
+  };
 
   return (
     <SettingsPageFrame
-      title="Language"
-      subtitle="Select preferred app language"
+      title={t('settings.appearance.title')}
+      subtitle={t('appearance.subtitle')}
+      onBack={onBack}
+      reducedMotion={motionPrefs.reducedMotion}
+    >
+      {notice && <SettingsBanner message={notice} />}
+
+      <div className="space-y-2.5">
+        <SettingsSectionLabel className="px-1 pt-0">
+          {t('appearance.themeSection')}
+        </SettingsSectionLabel>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <ThemeOptionCard
+            mode="dark"
+            title={t('appearance.darkTitle')}
+            description={t('appearance.darkDesc')}
+            imageSrc={DARK_PREVIEW_IMAGE}
+            selected={selectedTheme === 'dark'}
+            reducedMotion={motionPrefs.reducedMotion}
+            onSelect={handleSelectTheme}
+          />
+          <ThemeOptionCard
+            mode="light"
+            title={t('appearance.lightTitle')}
+            description={t('appearance.lightDesc')}
+            imageSrc={LIGHT_PREVIEW_IMAGE}
+            selected={selectedTheme === 'light'}
+            reducedMotion={motionPrefs.reducedMotion}
+            onSelect={handleSelectTheme}
+          />
+        </div>
+      </div>
+
+      <SettingsCard className="divide-y divide-white/[0.08] light:divide-black/[0.08]">
+        <SettingsToggleRow
+          title={t('appearance.reducedMotion')}
+          subtitle={t('appearance.reducedMotionSub')}
+          checked={motionPrefs.reducedMotion}
+          onToggle={(next) => onUpdateMotionPrefs({ ...motionPrefs, reducedMotion: next })}
+        />
+        <SettingsToggleRow
+          title={t('appearance.soundEffects')}
+          subtitle={t('appearance.soundEffectsSub')}
+          checked={motionPrefs.soundEffects}
+          onToggle={(next) => onUpdateMotionPrefs({ ...motionPrefs, soundEffects: next })}
+        />
+      </SettingsCard>
+    </SettingsPageFrame>
+  );
+};
+
+export const LanguagePage: React.FC<{
+  userId?: string | null;
+  reducedMotion?: boolean;
+  onLanguageChanged?: (code: string) => void;
+  onBack: () => void;
+}> = ({ userId, reducedMotion = false, onLanguageChanged, onBack }) => {
+  const { lang, setAppLanguage, t } = useI18n();
+  const [selected, setSelected] = useState(() => getLanguage(userId) || lang);
+  const [query, setQuery] = useState('');
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelected(lang);
+  }, [lang]);
+
+  const currentMeta = useMemo(() => getLanguageMeta(selected), [selected]);
+
+  const filteredLanguages = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return SUPPORTED_LANGUAGES;
+    return SUPPORTED_LANGUAGES.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.nativeLabel.toLowerCase().includes(q) ||
+        item.code.toLowerCase().includes(q)
+    );
+  }, [query]);
+
+  return (
+    <SettingsPageFrame
+      title={t('settings.language.title')}
+      subtitle={t('language.subtitle')}
       onBack={onBack}
       reducedMotion={reducedMotion}
     >
       {notice && <SettingsBanner message={notice} />}
+
+      {/* Currently Selected Language Card */}
+      <SettingsCard className="p-4 flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#DADADA] light:text-[#52525B]">
+            {t('language.currentLabel')}
+          </p>
+          <p className="font-display text-lg font-bold text-white light:text-[#0A0A0B] mt-0.5 truncate">
+            {currentMeta.nativeLabel}
+          </p>
+          <p className="text-xs text-[#DADADA] light:text-[#52525B] mt-0.5">
+            {currentMeta.label} · {currentMeta.dir === 'rtl' ? t('language.rtlBadge') : t('language.ltrBadge')}
+          </p>
+        </div>
+        <span className="w-9 h-9 rounded-full bg-white light:bg-[#0A0A0B] text-black light:text-white flex items-center justify-center shrink-0">
+          <Check className="w-4 h-4" strokeWidth={2.75} />
+        </span>
+      </SettingsCard>
+
+      {/* Search Bar */}
+      <div className="relative flex items-center">
+        <Search className="w-4 h-4 text-[#DADADA] light:text-[#52525B] absolute start-4 pointer-events-none" />
+        <input
+          type="text"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder={t('language.searchPlaceholder')}
+          aria-label={t('language.searchPlaceholder')}
+          className="w-full min-h-[48px] rounded-[20px] bg-[#0B0B0B] light:bg-white border border-white/20 light:border-black/15 focus:border-white/55 light:focus:border-[#0A0A0B] ps-11 pe-10 text-sm text-white light:text-[#0A0A0B] placeholder:text-[#9A9AA3] focus:outline-none transition-colors"
+        />
+        {query && (
+          <button
+            type="button"
+            onClick={() => setQuery('')}
+            aria-label={t('common.close')}
+            className="absolute end-3 p-1 rounded-full text-white/70 light:text-black/60 hover:text-white light:hover:text-black cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      {/* All Languages Section */}
       <SettingsCard className="p-3 space-y-2">
-        {SUPPORTED_LANGUAGES.map((lang) => {
-          const active = selected === lang.code;
-          return (
-            <motion.button
-              key={lang.code}
-              type="button"
-              whileTap={{ scale: 0.975 }}
-              transition={SETTINGS_TAP_TRANSITION}
-              onClick={() => {
-                setSelected(lang.code);
-                setLanguage(lang.code);
-                setNotice(`Language preference saved: ${lang.label}.`);
-              }}
-              className={`w-full min-h-[54px] px-4 rounded-[20px] flex items-center justify-between text-left transition-colors cursor-pointer ${
-                active
-                  ? 'bg-white text-black border border-white/80'
-                  : 'bg-[#111111] text-white border border-white/15 hover:bg-white/[0.10] hover:border-white/30'
-              }`}
-            >
-              <div>
-                <p className="text-sm font-semibold">{lang.label}</p>
-                <p className={`text-xs ${active ? 'text-black/80 font-medium' : 'text-[#DADADA]'}`}>
-                  {lang.nativeLabel}
-                </p>
-              </div>
-              {active && <Check className="w-4 h-4 shrink-0" />}
-            </motion.button>
-          );
-        })}
+        <SettingsSectionLabel className="pt-1 pb-1.5 px-2">
+          {t('language.allLanguages')}
+        </SettingsSectionLabel>
+
+        {filteredLanguages.length === 0 ? (
+          <p className="text-xs text-[#DADADA] light:text-[#52525B] text-center py-6 px-3">
+            {t('language.noResults', { query: query.trim() })}
+          </p>
+        ) : (
+          filteredLanguages.map((item) => {
+            const active = selected === item.code;
+            return (
+              <motion.button
+                key={item.code}
+                type="button"
+                aria-pressed={active}
+                data-testid={`language-option-${item.code}`}
+                whileTap={reducedMotion ? undefined : { scale: 0.98 }}
+                transition={SETTINGS_TAP_TRANSITION}
+                onClick={() => {
+                  setSelected(item.code);
+                  setAppLanguage(item.code, userId);
+                  onLanguageChanged?.(item.code);
+                  setNotice(
+                    t('language.savedNotice', {
+                      language: `${item.label} (${item.nativeLabel})`,
+                    })
+                  );
+                }}
+                className={`w-full min-h-[58px] px-4 rounded-[20px] flex items-center justify-between text-start transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-white light:bg-[#0A0A0B] text-black light:text-white border border-white/80 light:border-[#0A0A0B]'
+                    : 'bg-[#111111] light:bg-[#F5F5F7] text-white light:text-[#0A0A0B] border border-white/15 light:border-black/10 hover:bg-white/[0.10] light:hover:bg-black/[0.06] hover:border-white/30 light:hover:border-black/20'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <p className="text-sm font-semibold truncate">{item.label}</p>
+                    <span
+                      className={`text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md border ${
+                        active
+                          ? 'border-black/25 text-black/80 light:border-white/30 light:text-white/90'
+                          : 'border-white/20 text-[#DADADA] light:border-black/15 light:text-[#52525B]'
+                      }`}
+                    >
+                      {item.dir === 'rtl' ? t('language.rtlBadge') : t('language.ltrBadge')}
+                    </span>
+                  </div>
+                  <p
+                    className={`text-xs truncate mt-0.5 ${
+                      active
+                        ? 'text-black/80 light:text-white/85 font-medium'
+                        : 'text-[#DADADA] light:text-[#52525B]'
+                    }`}
+                  >
+                    {item.nativeLabel}
+                  </p>
+                </div>
+                {active && <Check className="w-4 h-4 shrink-0" strokeWidth={2.75} />}
+              </motion.button>
+            );
+          })
+        )}
       </SettingsCard>
     </SettingsPageFrame>
   );

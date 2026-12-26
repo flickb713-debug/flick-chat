@@ -7,6 +7,7 @@ import {
   type ChatSettingsPrefs,
 } from '../../lib/appPreferences';
 import { registerPushNotifications } from '../../lib/capacitorBridge';
+import { useI18n } from '../../lib/i18n';
 import {
   fetchActiveSessionsInfo,
   revokeAllOtherSessions,
@@ -46,6 +47,7 @@ export const SecurityPrivacyPage: React.FC<{
   onUnblockUser,
   onDeleteAccount,
 }) => {
+  const { t } = useI18n();
   const [privacy, setPrivacy] = useState<PrivacyVisibility>(profile.privacy_profile);
   const [showOnline, setShowOnline] = useState<boolean>(profile.show_online_status);
   const [busy, setBusy] = useState(false);
@@ -72,8 +74,8 @@ export const SecurityPrivacyPage: React.FC<{
 
   return (
     <SettingsPageFrame
-      title="Security & Privacy"
-      subtitle="Visibility, blocked users and account protection"
+      title={t('settings.securityPrivacy.title')}
+      subtitle={t('settings.securityPrivacy.sub')}
       onBack={onBack}
       reducedMotion={reducedMotion}
     >
@@ -81,7 +83,9 @@ export const SecurityPrivacyPage: React.FC<{
       {error && <SettingsBanner tone="error" message={error} />}
 
       <SettingsCard className="space-y-3">
-        <p className="text-sm font-semibold text-white">Profile Visibility</p>
+        <p className="text-sm font-semibold text-white light:text-[#0A0A0B]">
+          {t('security.visibility')}
+        </p>
         <div className="grid grid-cols-3 gap-2.5">
           {(['public', 'friends', 'private'] as PrivacyVisibility[]).map((opt) => (
             <motion.button
@@ -93,18 +97,22 @@ export const SecurityPrivacyPage: React.FC<{
               onClick={() => void handleSave(opt, showOnline)}
               className={`min-h-[44px] rounded-[20px] text-xs font-semibold capitalize transition-colors cursor-pointer disabled:opacity-40 ${
                 privacy === opt
-                  ? 'bg-white text-black border border-white/80'
-                  : 'bg-[#111111] text-white border border-white/20 hover:bg-white/[0.10] hover:border-white/35'
+                  ? 'bg-white light:bg-[#0A0A0B] text-black light:text-white border border-white/80 light:border-[#0A0A0B]'
+                  : 'bg-[#111111] light:bg-[#F1F1F4] text-white light:text-[#0A0A0B] border border-white/20 light:border-black/15 hover:bg-white/[0.10] light:hover:bg-black/[0.08]'
               }`}
             >
-              {opt}
+              {opt === 'public'
+                ? t('security.public')
+                : opt === 'friends'
+                ? t('security.friendsOnly')
+                : t('security.private')}
             </motion.button>
           ))}
         </div>
-        <div className="pt-2 border-t border-white/[0.08]">
+        <div className="pt-2 border-t border-white/[0.08] light:border-black/[0.08]">
           <SettingsToggleRow
-            title="Show Online Status"
-            subtitle="Let friends see when you are active on FLICK CHAT"
+            title={t('security.showOnline')}
+            subtitle={t('security.showOnlineSub')}
             checked={showOnline}
             disabled={busy}
             onToggle={(next) => void handleSave(privacy, next)}
@@ -113,8 +121,10 @@ export const SecurityPrivacyPage: React.FC<{
       </SettingsCard>
 
       <SettingsCard className="space-y-3">
-        <p className="text-sm font-semibold text-white">Password</p>
-        <p className="text-xs text-[#DADADA]">
+        <p className="text-sm font-semibold text-white light:text-[#0A0A0B]">
+          {t('account.password')}
+        </p>
+        <p className="text-xs text-[#DADADA] light:text-[#52525B]">
           Update your Firebase Authentication password regularly to protect your account.
         </p>
         <motion.button
@@ -122,26 +132,28 @@ export const SecurityPrivacyPage: React.FC<{
           whileTap={{ scale: 0.97 }}
           transition={SETTINGS_TAP_TRANSITION}
           onClick={onOpenChangePassword}
-          className="w-full min-h-[46px] rounded-[22px] border border-white/20 bg-[#111111] text-sm font-semibold text-white hover:bg-white/[0.10] hover:border-white/35 transition-colors cursor-pointer"
+          className="w-full min-h-[46px] rounded-[22px] border border-white/20 light:border-black/15 bg-[#111111] light:bg-[#F1F1F4] text-sm font-semibold text-white light:text-[#0A0A0B] hover:bg-white/[0.10] light:hover:bg-black/[0.08] transition-colors cursor-pointer"
         >
-          Change Password
+          {t('security.changePassword')}
         </motion.button>
       </SettingsCard>
 
       <SettingsCard className="space-y-3">
-        <p className="text-sm font-semibold text-white">
-          Blocked Users ({blockedFriendships.length})
+        <p className="text-sm font-semibold text-white light:text-[#0A0A0B]">
+          {t('security.blockedUsers', { count: blockedFriendships.length })}
         </p>
         {blockedFriendships.length === 0 ? (
-          <p className="text-xs text-[#DADADA]">You have no blocked users.</p>
+          <p className="text-xs text-[#DADADA] light:text-[#52525B]">
+            {t('security.noBlockedUsers')}
+          </p>
         ) : (
           <div className="space-y-2">
             {dedupeById(blockedFriendships).map((f) => (
               <div
                 key={f.id}
-                className="rounded-[20px] border border-white/15 bg-[#111111] px-4 py-3 flex items-center justify-between gap-3"
+                className="rounded-[20px] border border-white/15 light:border-black/10 bg-[#111111] light:bg-[#F5F5F7] px-4 py-3 flex items-center justify-between gap-3"
               >
-                <span className="text-sm font-medium text-white truncate">
+                <span className="text-sm font-medium text-white light:text-[#0A0A0B] truncate">
                   {f.peer?.display_name || 'Blocked User'}
                 </span>
                 <motion.button
@@ -149,7 +161,7 @@ export const SecurityPrivacyPage: React.FC<{
                   whileTap={{ scale: 0.94 }}
                   transition={SETTINGS_TAP_TRANSITION}
                   onClick={() => void onUnblockUser(f.id)}
-                  className="min-h-[38px] px-3.5 rounded-[18px] border border-white/20 bg-[#0B0B0B] text-xs font-semibold text-white hover:bg-white/[0.10] hover:border-white/35 transition-colors cursor-pointer shrink-0"
+                  className="min-h-[38px] px-3.5 rounded-[18px] border border-white/20 light:border-black/15 bg-[#0B0B0B] light:bg-white text-xs font-semibold text-white light:text-[#0A0A0B] hover:bg-white/[0.10] light:hover:bg-[#EDEDF0] transition-colors cursor-pointer shrink-0"
                 >
                   Unblock
                 </motion.button>
@@ -160,9 +172,11 @@ export const SecurityPrivacyPage: React.FC<{
       </SettingsCard>
 
       <SettingsCard className="space-y-3">
-        <p className="text-sm font-semibold text-white">Delete Account</p>
-        <p className="text-xs text-[#DADADA] leading-relaxed">
-          Permanently remove your FLICK CHAT profile and account data. This cannot be undone.
+        <p className="text-sm font-semibold text-white light:text-[#0A0A0B]">
+          {t('security.deleteAccountTitle')}
+        </p>
+        <p className="text-xs text-[#DADADA] light:text-[#52525B] leading-relaxed">
+          {t('security.deleteAccountSub')}
         </p>
         {!showDelete ? (
           <motion.button
@@ -170,9 +184,9 @@ export const SecurityPrivacyPage: React.FC<{
             whileTap={{ scale: 0.97 }}
             transition={SETTINGS_TAP_TRANSITION}
             onClick={() => setShowDelete(true)}
-            className="w-full min-h-[46px] rounded-[22px] border border-white/20 bg-[#111111] text-sm font-semibold text-white hover:bg-white/[0.10] hover:border-white/35 transition-colors cursor-pointer"
+            className="w-full min-h-[46px] rounded-[22px] border border-white/20 light:border-black/15 bg-[#111111] light:bg-[#F1F1F4] text-sm font-semibold text-white light:text-[#0A0A0B] hover:bg-white/[0.10] light:hover:bg-black/[0.08] transition-colors cursor-pointer"
           >
-            Delete Account
+            {t('security.deleteAccountTitle')}
           </motion.button>
         ) : (
           <div className="space-y-3">
@@ -409,6 +423,7 @@ export const ChatSettingsPage: React.FC<{
   reducedMotion?: boolean;
   onBack: () => void;
 }> = ({ reducedMotion = false, onBack }) => {
+  const { t } = useI18n();
   const [prefs, setPrefs] = useState<ChatSettingsPrefs>(() => getChatSettings());
   const update = (next: Partial<ChatSettingsPrefs>) => {
     const merged = { ...prefs, ...next };
@@ -418,33 +433,33 @@ export const ChatSettingsPage: React.FC<{
 
   return (
     <SettingsPageFrame
-      title="Chat Settings"
-      subtitle="Messaging behavior and display"
+      title={t('settings.chatSettings.title')}
+      subtitle={t('settings.chatSettings.sub')}
       onBack={onBack}
       reducedMotion={reducedMotion}
     >
-      <SettingsCard className="divide-y divide-white/[0.08]">
+      <SettingsCard className="divide-y divide-white/[0.08] light:divide-black/[0.08]">
         <SettingsToggleRow
-          title="Enter to Send"
-          subtitle="Send messages when pressing Enter on keyboards"
+          title={t('chatSettings.enterToSend')}
+          subtitle={t('chatSettings.enterToSendSub')}
           checked={prefs.enterToSend}
           onToggle={(v) => update({ enterToSend: v })}
         />
         <SettingsToggleRow
-          title="Compact Messages"
-          subtitle="Display tighter vertical spacing between consecutive messages"
+          title={t('chatSettings.compactMessages')}
+          subtitle={t('chatSettings.compactMessagesSub')}
           checked={prefs.compactMessages}
           onToggle={(v) => update({ compactMessages: v })}
         />
         <SettingsToggleRow
-          title="Link Previews"
-          subtitle="Show previews for shared links inside conversations"
+          title={t('chatSettings.linkPreviews')}
+          subtitle={t('chatSettings.linkPreviewsSub')}
           checked={prefs.linkPreviews}
           onToggle={(v) => update({ linkPreviews: v })}
         />
         <SettingsToggleRow
-          title="Auto-Play Media"
-          subtitle="Automatically play GIFs and stickers in chat threads"
+          title={t('chatSettings.autoPlayMedia')}
+          subtitle={t('chatSettings.autoPlayMediaSub')}
           checked={prefs.autoPlayMedia}
           onToggle={(v) => update({ autoPlayMedia: v })}
         />

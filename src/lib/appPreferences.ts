@@ -28,23 +28,43 @@ export interface CallHistoryEntry {
   ended_at: string | null;
 }
 
+export type ThemeMode = 'dark' | 'light';
+
 export interface AppLanguageOption {
   code: string;
   label: string;
   nativeLabel: string;
+  dir: 'ltr' | 'rtl';
 }
 
 export const SUPPORTED_LANGUAGES: AppLanguageOption[] = [
-  { code: 'en', label: 'English', nativeLabel: 'English' },
-  { code: 'ur', label: 'Urdu', nativeLabel: 'اردو' },
-  { code: 'hi', label: 'Hindi', nativeLabel: 'हिन्दी' },
-  { code: 'ar', label: 'Arabic', nativeLabel: 'العربية' },
-  { code: 'es', label: 'Spanish', nativeLabel: 'Español' },
-  { code: 'fr', label: 'French', nativeLabel: 'Français' },
-  { code: 'de', label: 'German', nativeLabel: 'Deutsch' },
-  { code: 'pt', label: 'Portuguese', nativeLabel: 'Português' },
-  { code: 'tr', label: 'Turkish', nativeLabel: 'Türkçe' },
+  { code: 'en', label: 'English', nativeLabel: 'English', dir: 'ltr' },
+  { code: 'ur', label: 'Urdu', nativeLabel: 'اردو', dir: 'rtl' },
+  { code: 'ar', label: 'Arabic', nativeLabel: 'العربية', dir: 'rtl' },
+  { code: 'hi', label: 'Hindi', nativeLabel: 'हिन्दी', dir: 'ltr' },
+  { code: 'es', label: 'Spanish', nativeLabel: 'Español', dir: 'ltr' },
+  { code: 'fr', label: 'French', nativeLabel: 'Français', dir: 'ltr' },
+  { code: 'de', label: 'German', nativeLabel: 'Deutsch', dir: 'ltr' },
+  { code: 'pt', label: 'Portuguese', nativeLabel: 'Português', dir: 'ltr' },
+  { code: 'tr', label: 'Turkish', nativeLabel: 'Türkçe', dir: 'ltr' },
+  { code: 'id', label: 'Indonesian', nativeLabel: 'Bahasa Indonesia', dir: 'ltr' },
+  { code: 'zh', label: 'Chinese', nativeLabel: '中文', dir: 'ltr' },
+  { code: 'ja', label: 'Japanese', nativeLabel: '日本語', dir: 'ltr' },
 ];
+
+export function getLanguageMeta(code: string | null | undefined): AppLanguageOption {
+  if (!code) return SUPPORTED_LANGUAGES[0];
+  const normalized = code.trim().toLowerCase();
+  return (
+    SUPPORTED_LANGUAGES.find((l) => l.code === normalized) ??
+    SUPPORTED_LANGUAGES.find((l) => normalized.startsWith(`${l.code}-`)) ??
+    SUPPORTED_LANGUAGES[0]
+  );
+}
+
+export function isRtlLanguage(code: string | null | undefined): boolean {
+  return getLanguageMeta(code).dir === 'rtl';
+}
 
 export interface QualityOptionMeta {
   id: QualityTierId;
@@ -146,6 +166,7 @@ export const STORAGE_KEYS = {
   videoQuality: 'flick:video-call-quality',
   streamQuality: 'flick:streaming-quality',
   language: 'flick:language',
+  theme: 'flick:theme',
   chatSettings: 'flick:chat-settings',
   callHistory: 'flick:call-history',
 } as const;
@@ -156,6 +177,7 @@ export const APP_EVENTS = {
   videoQualityChange: 'flick:video-quality-change',
   streamQualityChange: 'flick:stream-quality-change',
   languageChange: 'flick:language-change',
+  themeChange: 'flick:theme-change',
   chatSettingsChange: 'flick:chat-settings-change',
   callHistoryChange: 'flick:call-history-change',
 } as const;
@@ -167,9 +189,9 @@ function canUseStorage(): boolean {
   return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
 }
 
-function emitEvent(name: string) {
+function emitEvent<T = undefined>(name: string, detail?: T) {
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(name));
+    window.dispatchEvent(new CustomEvent(name, detail !== undefined ? { detail } : undefined));
   }
 }
 
@@ -290,9 +312,20 @@ export function getEffectiveVideoConstraints(
   };
 }
 
-export function getLanguage(): string {
+export function applyDocumentLanguage(code: string | null | undefined): void {
+  if (typeof document === 'undefined' || !document.documentElement) return;
+  const meta = getLanguageMeta(code);
+  document.documentElement.lang = meta.code;
+  document.documentElement.dir = meta.dir;
+}
+
+export function getLanguage(userId?: string | null): string {
   if (!canUseStorage()) return 'en';
   try {
+    if (userId) {
+      const userRaw = window.localStorage.getItem(`${STORAGE_KEYS.language}:${userId}`);
+      if (userRaw && SUPPORTED_LANGUAGES.some((l) => l.code === userRaw)) return userRaw;
+    }
     const raw = window.localStorage.getItem(STORAGE_KEYS.language);
     if (raw && SUPPORTED_LANGUAGES.some((l) => l.code === raw)) return raw;
   } catch {
@@ -301,17 +334,61 @@ export function getLanguage(): string {
   return 'en';
 }
 
-export function setLanguage(code: string): void {
-  if (!canUseStorage()) return;
+export function setLanguage(code: string, userId?: string | null): void {
+  const safeCode = SUPPORTED_LANGUAGES.some((l) => l.code === code) ? code : 'en';
+  if (canUseStorage()) {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.language, safeCode);
+      if (userId) {
+        window.localStorage.setItem(`${STORAGE_KEYS.language}:${userId}`, safeCode);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  applyDocumentLanguage(safeCode);
+  emitEvent(APP_EVENTS.languageChange, safeCode);
+}
+
+export function applyDocumentTheme(mode: ThemeMode): void {
+  if (typeof document === 'undefined' || !document.documentElement) return;
+  const safe: ThemeMode = mode === 'light' ? 'light' : 'dark';
+  const root = document.documentElement;
+  root.classList.remove('dark', 'light');
+  root.classList.add(safe);
+  root.setAttribute('data-theme', safe);
+  root.style.colorScheme = safe;
+}
+
+export function getTheme(userId?: string | null): ThemeMode {
+  if (!canUseStorage()) return 'dark';
   try {
-    window.localStorage.setItem(
-      STORAGE_KEYS.language,
-      SUPPORTED_LANGUAGES.some((l) => l.code === code) ? code : 'en'
-    );
+    if (userId) {
+      const userRaw = window.localStorage.getItem(`${STORAGE_KEYS.theme}:${userId}`);
+      if (userRaw === 'light' || userRaw === 'dark') return userRaw;
+    }
+    const raw = window.localStorage.getItem(STORAGE_KEYS.theme);
+    if (raw === 'light' || raw === 'dark') return raw;
   } catch {
     // Ignore storage errors
   }
-  emitEvent(APP_EVENTS.languageChange);
+  return 'dark';
+}
+
+export function setTheme(mode: ThemeMode, userId?: string | null): void {
+  const safe: ThemeMode = mode === 'light' ? 'light' : 'dark';
+  if (canUseStorage()) {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.theme, safe);
+      if (userId) {
+        window.localStorage.setItem(`${STORAGE_KEYS.theme}:${userId}`, safe);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  applyDocumentTheme(safe);
+  emitEvent(APP_EVENTS.themeChange, safe);
 }
 
 export const DEFAULT_CHAT_SETTINGS: ChatSettingsPrefs = {

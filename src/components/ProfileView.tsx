@@ -1214,41 +1214,40 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   return (
-    <div className="h-full smooth-scroll-y bg-[#060607] pb-28 lg:pb-10 relative">
-      <AnimatePresence mode="wait">
+    <div className="h-full smooth-scroll-y bg-[#060607] light:bg-[#F5F5F7] text-white light:text-[#0A0A0A] pb-28 lg:pb-10 relative transition-colors duration-200">
+      <AnimatePresence initial={false}>
         {/* ================================================================
             VIEW 1: REBUILT DISCORD-INSPIRED PROFILE OVERVIEW
             ================================================================ */}
         {view === 'overview' && (
           <motion.div
             key="profile-overview"
-            initial={reduced ? false : { opacity: 0, y: 10 }}
+            initial={reduced ? false : { opacity: 0.94, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={reduced ? undefined : { opacity: 0, y: -10 }}
-            transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+            transition={{ duration: reduced ? 0 : 0.14, ease: [0.16, 1, 0.3, 1] }}
             className="w-full"
           >
             <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6 pb-8 space-y-5">
               {/* Profile Header: Wide Banner + Overlapping Circular Avatar + Centered FLICK CHAT Logo + Name + Smaller Username */}
               <section
                 aria-label="Profile header"
-                className="relative rounded-3xl bg-[#111113] border border-[#242429] overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.65)]"
+                className="relative rounded-3xl bg-[#111113] light:bg-white border border-[#242429] light:border-black/10 overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.65)] light:shadow-[0_12px_32px_rgba(0,0,0,0.06)]"
               >
                 <ProfileEffectOverlay
                   effectId={activeProfileEffectId}
                   animated={!reduced}
                   className="z-20"
                 />
-                <div className="relative w-full h-44 sm:h-56 lg:h-64 bg-[#0A0A0C] overflow-hidden">
+                <div className="relative w-full h-44 sm:h-56 lg:h-64 bg-[#0A0A0C] light:bg-[#E7E7EC] overflow-hidden">
                   {renderBannerBackground()}
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#111113] via-black/30 to-transparent" />
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#111113] light:from-white via-black/30 light:via-white/10 to-transparent" />
 
                   <button
                     type="button"
                     onClick={() => openEditProfile('overview')}
                     aria-label="Edit banner and avatar"
                     title="Edit profile"
-                    className="absolute top-3.5 right-3.5 z-30 min-h-[42px] px-3.5 rounded-xl bg-black/80 backdrop-blur-md border border-white/25 hover:border-white text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale shadow-[0_8px_24px_rgba(0,0,0,0.65)]"
+                    className="absolute top-3.5 end-3.5 z-30 min-h-[42px] px-3.5 rounded-xl bg-black/80 light:bg-white/90 backdrop-blur-md border border-white/25 light:border-black/15 hover:border-white light:hover:border-black text-xs font-semibold text-white light:text-[#0A0A0A] inline-flex items-center gap-1.5 cursor-pointer press-scale shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
                   >
                     <Pencil className="w-3.5 h-3.5" />
                     <span>Edit</span>
@@ -1258,7 +1257,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <div className="px-5 sm:px-8 pb-6 flex flex-col items-center text-center">
                   {/* Circular Avatar Overlapping Bottom of Banner */}
                   <div className="-mt-14 sm:-mt-16 relative z-10 inline-flex">
-                    <div className="rounded-full p-1.5 bg-[#111113] shadow-2xl">
+                    <div className="rounded-full p-1.5 bg-[#111113] light:bg-white shadow-2xl">
                       <Avatar
                         src={profile.avatar_url}
                         name={profile.display_name}

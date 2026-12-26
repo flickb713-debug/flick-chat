@@ -2,7 +2,10 @@ package com.flickchat.app;
 
 import android.app.Activity;
 import android.content.Context;
+import android.graphics.Color;
 import androidx.annotation.NonNull;
+import androidx.browser.customtabs.CustomTabColorSchemeParams;
+import androidx.browser.customtabs.CustomTabsIntent;
 import androidx.core.content.ContextCompat;
 import androidx.credentials.ClearCredentialStateRequest;
 import androidx.credentials.Credential;
@@ -318,21 +321,42 @@ public class FlickGoogleAuthPlugin extends Plugin {
                 call.reject("Untrusted authentication host.", "INVALID_HOST");
                 return;
             }
-            android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW, uri);
-            intent.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
-            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
             Activity activity = getActivity();
             Context ctx = activity != null ? activity : getContext();
             if (ctx == null) {
                 call.reject("Android context unavailable.", "UNAVAILABLE");
                 return;
             }
-            ctx.startActivity(intent);
+            try {
+                // Launch inside the FLICK CHAT task using a dark-themed Chrome Custom Tab
+                // so Google Sign-In/Sign-Up feels in-app while still sharing Chrome accounts.
+                int darkBg = Color.parseColor("#050505");
+                CustomTabColorSchemeParams darkParams = new CustomTabColorSchemeParams.Builder()
+                        .setToolbarColor(darkBg)
+                        .setNavigationBarColor(darkBg)
+                        .setSecondaryToolbarColor(darkBg)
+                        .build();
+                CustomTabsIntent customTabsIntent = new CustomTabsIntent.Builder()
+                        .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
+                        .setDefaultColorSchemeParams(darkParams)
+                        .setShowTitle(false)
+                        .setUrlBarHidingEnabled(true)
+                        .build();
+                if (activity == null) {
+                    customTabsIntent.intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
+                customTabsIntent.launchUrl(ctx, uri);
+            } catch (Exception ignored) {
+                android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW, uri);
+                intent.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
+                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+            }
             JSObject ret = new JSObject();
             ret.put("opened", true);
             call.resolve(ret);
         } catch (Exception e) {
-            call.reject("Unable to open system browser: " + e.getMessage(), "OPEN_FAILED");
+            call.reject("Unable to open in-app sign-in browser: " + e.getMessage(), "OPEN_FAILED");
         }
     }
 

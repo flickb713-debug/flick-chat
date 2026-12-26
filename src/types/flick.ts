@@ -127,6 +127,8 @@ export interface Profile {
   equipped_profile_effect_id?: string | null;
   last_coin_claim_at?: string | null;
   shards_tier?: ShardsTier;
+  preferred_language?: string | null;
+  theme_mode?: 'dark' | 'light' | null;
   last_seen_at: string;
   created_at: string;
 }

@@ -17,6 +17,7 @@ import com.unity3d.ads.UnityAds;
 import com.unity3d.ads.UnityAdsLoadOptions;
 import com.unity3d.ads.UnityAdsShowOptions;
 import com.unity3d.ads.metadata.PlayerMetaData;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @CapacitorPlugin(name = "UnityAds")
 public class UnityAdsPlugin extends Plugin {
@@ -44,6 +45,20 @@ public class UnityAdsPlugin extends Plugin {
         return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
     }
 
+    private String resolveGameId(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return ANDROID_GAME_ID;
+        }
+        return raw.trim();
+    }
+
+    private String resolvePlacementId(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return REWARDED_PLACEMENT_ID;
+        }
+        return raw.trim();
+    }
+
     @PluginMethod
     public void getStatus(PluginCall call) {
         JSObject ret = new JSObject();
@@ -64,7 +79,7 @@ public class UnityAdsPlugin extends Plugin {
 
     @PluginMethod
     public void initialize(PluginCall call) {
-        String gameId = call.getString("gameId", ANDROID_GAME_ID);
+        String gameId = resolveGameId(call.getString("gameId", ANDROID_GAME_ID));
         boolean testMode = Boolean.TRUE.equals(call.getBoolean("testMode", true));
         activeTestMode = testMode;
 
@@ -92,38 +107,59 @@ public class UnityAdsPlugin extends Plugin {
             return;
         }
 
-        isInitializing = true;
         Context ctx = getContext();
+        Activity activity = getActivity();
         if (ctx == null) {
-            isInitializing = false;
             call.reject("Android context unavailable.", "CONTEXT_UNAVAILABLE");
             return;
         }
 
-        UnityAds.initialize(ctx, gameId, testMode, new IUnityAdsInitializationListener() {
-            @Override
-            public void onInitializationComplete() {
-                isInitializing = false;
-                JSObject evt = new JSObject();
-                evt.put("initialized", true);
-                evt.put("gameId", gameId);
-                evt.put("testMode", testMode);
-                notifyListeners("onInitialized", evt);
-                call.resolve(evt);
-            }
+        isInitializing = true;
+        final AtomicBoolean settled = new AtomicBoolean(false);
+        Runnable startInit = () -> {
+            try {
+                UnityAds.initialize(ctx.getApplicationContext(), gameId, testMode, new IUnityAdsInitializationListener() {
+                    @Override
+                    public void onInitializationComplete() {
+                        isInitializing = false;
+                        if (!settled.compareAndSet(false, true)) return;
+                        JSObject evt = new JSObject();
+                        evt.put("initialized", true);
+                        evt.put("gameId", gameId);
+                        evt.put("testMode", testMode);
+                        notifyListeners("onInitialized", evt);
+                        call.resolve(evt);
+                    }
 
-            @Override
-            public void onInitializationFailed(UnityAds.UnityAdsInitializationError error, String message) {
+                    @Override
+                    public void onInitializationFailed(UnityAds.UnityAdsInitializationError error, String message) {
+                        isInitializing = false;
+                        if (!settled.compareAndSet(false, true)) return;
+                        String code = error != null ? error.name() : "INIT_FAILED";
+                        JSObject evt = new JSObject();
+                        evt.put("code", code);
+                        evt.put("message", message != null ? message : "Unity Ads initialization failed.");
+                        notifyListeners("onInitializationFailed", evt);
+                        call.reject(message != null ? message : "Unity Ads initialization failed.", code);
+                    }
+                });
+            } catch (Throwable err) {
                 isInitializing = false;
-                String code = error != null ? error.name() : "INIT_FAILED";
-                call.reject(message != null ? message : "Unity Ads initialization failed.", code);
+                if (!settled.compareAndSet(false, true)) return;
+                call.reject(err.getMessage() != null ? err.getMessage() : "Unity Ads initialization failed.", "INIT_EXCEPTION");
             }
-        });
+        };
+
+        if (activity != null) {
+            activity.runOnUiThread(startInit);
+        } else {
+            startInit.run();
+        }
     }
 
     @PluginMethod
     public void loadRewarded(PluginCall call) {
-        String placementId = call.getString("placementId", REWARDED_PLACEMENT_ID);
+        String placementId = resolvePlacementId(call.getString("placementId", REWARDED_PLACEMENT_ID));
 
         if (!UnityAds.isInitialized()) {
             call.reject("Unity Ads SDK must be initialized before loading ads.", "NOT_INITIALIZED");
@@ -147,37 +183,56 @@ public class UnityAdsPlugin extends Plugin {
 
         isLoadingRewarded = true;
         isRewardedLoaded = false;
+        final AtomicBoolean settled = new AtomicBoolean(false);
+        Activity activity = getActivity();
 
-        UnityAds.load(placementId, new UnityAdsLoadOptions(), new IUnityAdsLoadListener() {
-            @Override
-            public void onUnityAdsAdLoaded(String loadedPlacementId) {
-                isLoadingRewarded = false;
-                isRewardedLoaded = true;
-                JSObject ret = new JSObject();
-                ret.put("loaded", true);
-                ret.put("placementId", loadedPlacementId);
-                notifyListeners("onAdLoaded", ret);
-                call.resolve(ret);
-            }
+        Runnable startLoad = () -> {
+            try {
+                UnityAds.load(placementId, new UnityAdsLoadOptions(), new IUnityAdsLoadListener() {
+                    @Override
+                    public void onUnityAdsAdLoaded(String loadedPlacementId) {
+                        isLoadingRewarded = false;
+                        isRewardedLoaded = true;
+                        if (!settled.compareAndSet(false, true)) return;
+                        JSObject ret = new JSObject();
+                        ret.put("loaded", true);
+                        ret.put("placementId", resolvePlacementId(loadedPlacementId));
+                        notifyListeners("onAdLoaded", ret);
+                        call.resolve(ret);
+                    }
 
-            @Override
-            public void onUnityAdsFailedToLoad(String failedPlacementId, UnityAds.UnityAdsLoadError error, String message) {
+                    @Override
+                    public void onUnityAdsFailedToLoad(String failedPlacementId, UnityAds.UnityAdsLoadError error, String message) {
+                        isLoadingRewarded = false;
+                        isRewardedLoaded = false;
+                        if (!settled.compareAndSet(false, true)) return;
+                        String code = error != null ? error.name() : "LOAD_FAILED";
+                        JSObject evt = new JSObject();
+                        evt.put("placementId", resolvePlacementId(failedPlacementId));
+                        evt.put("code", code);
+                        evt.put("message", message);
+                        notifyListeners("onAdLoadFailed", evt);
+                        call.reject(message != null ? message : "No rewarded video available right now.", code);
+                    }
+                });
+            } catch (Throwable err) {
                 isLoadingRewarded = false;
                 isRewardedLoaded = false;
-                String code = error != null ? error.name() : "LOAD_FAILED";
-                JSObject evt = new JSObject();
-                evt.put("placementId", failedPlacementId);
-                evt.put("code", code);
-                evt.put("message", message);
-                notifyListeners("onAdLoadFailed", evt);
-                call.reject(message != null ? message : "No rewarded video available right now.", code);
+                if (!settled.compareAndSet(false, true)) return;
+                call.reject(err.getMessage() != null ? err.getMessage() : "Unable to load rewarded video.", "LOAD_EXCEPTION");
             }
-        });
+        };
+
+        if (activity != null) {
+            activity.runOnUiThread(startLoad);
+        } else {
+            startLoad.run();
+        }
     }
 
     @PluginMethod
     public void showRewarded(PluginCall call) {
-        String placementId = call.getString("placementId", REWARDED_PLACEMENT_ID);
+        String placementId = resolvePlacementId(call.getString("placementId", REWARDED_PLACEMENT_ID));
         String sessionId = call.getString("sessionId", "");
 
         Activity activity = getActivity();
@@ -208,6 +263,7 @@ public class UnityAdsPlugin extends Plugin {
 
         isShowingRewarded = true;
         isRewardedLoaded = false;
+        final AtomicBoolean settled = new AtomicBoolean(false);
 
         activity.runOnUiThread(() -> {
             try {
@@ -222,9 +278,10 @@ public class UnityAdsPlugin extends Plugin {
                     @Override
                     public void onUnityAdsShowFailure(String failedPlacementId, UnityAds.UnityAdsShowError error, String message) {
                         isShowingRewarded = false;
+                        if (!settled.compareAndSet(false, true)) return;
                         String code = error != null ? error.name() : "SHOW_FAILED";
                         JSObject evt = new JSObject();
-                        evt.put("placementId", failedPlacementId);
+                        evt.put("placementId", resolvePlacementId(failedPlacementId));
                         evt.put("code", code);
                         evt.put("message", message);
                         notifyListeners("onAdShowFailed", evt);
@@ -234,7 +291,7 @@ public class UnityAdsPlugin extends Plugin {
                     @Override
                     public void onUnityAdsShowStart(String startedPlacementId) {
                         JSObject evt = new JSObject();
-                        evt.put("placementId", startedPlacementId);
+                        evt.put("placementId", resolvePlacementId(startedPlacementId));
                         evt.put("supportsPause", false);
                         notifyListeners("onAdStarted", evt);
                     }
@@ -242,18 +299,19 @@ public class UnityAdsPlugin extends Plugin {
                     @Override
                     public void onUnityAdsShowClick(String clickedPlacementId) {
                         JSObject evt = new JSObject();
-                        evt.put("placementId", clickedPlacementId);
+                        evt.put("placementId", resolvePlacementId(clickedPlacementId));
                         notifyListeners("onAdClicked", evt);
                     }
 
                     @Override
                     public void onUnityAdsShowComplete(String completedPlacementId, UnityAds.UnityAdsShowCompletionState state) {
                         isShowingRewarded = false;
+                        if (!settled.compareAndSet(false, true)) return;
                         boolean completed = state == UnityAds.UnityAdsShowCompletionState.COMPLETED;
                         String stateStr = state != null ? state.name() : "UNKNOWN";
 
                         JSObject ret = new JSObject();
-                        ret.put("placementId", completedPlacementId);
+                        ret.put("placementId", resolvePlacementId(completedPlacementId));
                         ret.put("completionState", stateStr);
                         ret.put("completed", completed);
                         ret.put("rewardEligible", completed);
@@ -263,6 +321,7 @@ public class UnityAdsPlugin extends Plugin {
                 });
             } catch (Throwable err) {
                 isShowingRewarded = false;
+                if (!settled.compareAndSet(false, true)) return;
                 call.reject(err.getMessage() != null ? err.getMessage() : "Unexpected Unity Ads error.", "SHOW_EXCEPTION");
             }
         });

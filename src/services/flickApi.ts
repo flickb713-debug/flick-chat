@@ -32,7 +32,14 @@ import {
   openNativeExternalAuthUrl,
 } from '../lib/capacitorBridge';
 import { dedupeById, dedupeByKey } from '../lib/dedupe';
+import { createRequestDeduper } from '../lib/perfUtils';
 import { firebaseAuth, googleAuthProvider } from '../lib/firebase';
+
+const workspaceRequestDeduper = createRequestDeduper();
+
+export function invalidateWorkspaceCaches(): void {
+  workspaceRequestDeduper.clear();
+}
 import {
   clearSupabaseBridgeToken,
   getFreshFirebaseIdToken,
@@ -422,6 +429,67 @@ export function formatWorkspaceAuthError(
     : baseMsg;
 }
 
+export const CACHED_PROFILE_KEY = 'flick_cached_profile_v1';
+
+interface CachedProfileEntry {
+  firebaseUid: string;
+  profile: Profile;
+  cachedAt: number;
+}
+
+/**
+ * Persists a non-secret display profile snapshot keyed strictly by the verified
+ * Firebase Auth UID so cold-boot reopen does not flash the login screen while
+ * the backend session refreshes.
+ */
+export function saveCachedProfile(firebaseUid: string, profile: Profile): void {
+  if (typeof window === 'undefined' || !firebaseUid || !profile?.id) return;
+  if (profile.firebase_uid && profile.firebase_uid !== firebaseUid) return;
+  try {
+    const entry: CachedProfileEntry = {
+      firebaseUid,
+      profile: normalizeClientProfile(profile),
+      cachedAt: Date.now(),
+    };
+    window.localStorage.setItem(CACHED_PROFILE_KEY, JSON.stringify(entry));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+export function readCachedProfile(firebaseUid: string): Profile | null {
+  if (typeof window === 'undefined' || !firebaseUid) return null;
+  try {
+    const raw = window.localStorage.getItem(CACHED_PROFILE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedProfileEntry> | null;
+    if (
+      !parsed ||
+      parsed.firebaseUid !== firebaseUid ||
+      !parsed.profile ||
+      typeof parsed.profile.id !== 'string' ||
+      !parsed.profile.id.trim()
+    ) {
+      return null;
+    }
+    if (parsed.profile.firebase_uid && parsed.profile.firebase_uid !== firebaseUid) {
+      return null;
+    }
+    return normalizeClientProfile(parsed.profile);
+  } catch {
+    return null;
+  }
+}
+
+export function clearCachedProfile(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(CACHED_PROFILE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export async function syncFirebaseSessionWithBackend(
   fbUser: FirebaseUser,
   options?: {
@@ -521,6 +589,8 @@ export async function syncFirebaseSessionWithBackend(
   if (activeToken && finalDiag.hasAuthenticatedRoleClaim) {
     setSupabaseBridgeToken(activeToken, data.expiresAt ?? Date.now() + 50 * 60_000);
   }
+
+  saveCachedProfile(fbUser.uid, data.profile);
 
   return {
     profile: data.profile,
@@ -1209,6 +1279,7 @@ export async function signOutAccount(): Promise<void> {
     }
   } finally {
     clearSupabaseBridgeToken();
+    clearCachedProfile();
     await nativeGoogleSignOut();
     await signOut(auth);
   }
@@ -1259,6 +1330,7 @@ export async function deleteMyAccount(): Promise<void> {
     // If Firebase Admin already deleted the user server-side, client deleteUser may fail safely
   }
   clearSupabaseBridgeToken();
+  clearCachedProfile();
   await nativeGoogleSignOut();
   await signOut(auth).catch(() => {});
 }
@@ -1316,17 +1388,45 @@ function normalizeClientProfile(row: Profile): Profile {
 }
 
 export async function fetchMyProfile(userId: string): Promise<Profile | null> {
-  const client = requireSupabaseClient();
-  const { data, error } = await client
-    .from('profiles')
-    .select('*')
-    .eq('id', userId)
-    .single();
-  if (error) {
-    if (error.code === 'PGRST116') return null;
-    throw error;
+  return workspaceRequestDeduper.run(`profile:${userId}`, async () => {
+    const client = requireSupabaseClient();
+    const { data, error } = await client
+      .from('profiles')
+      .select('*')
+      .eq('id', userId)
+      .single();
+    if (error) {
+      if (error.code === 'PGRST116') return null;
+      throw error;
+    }
+    return normalizeClientProfile(data as Profile);
+  });
+}
+
+export async function updateUserPreferences(
+  userId: string,
+  prefs: { preferred_language?: string; theme_mode?: 'dark' | 'light' }
+): Promise<boolean> {
+  if (!userId) return false;
+  const patch: Record<string, string> = {};
+  if (prefs.preferred_language) patch.preferred_language = prefs.preferred_language;
+  if (prefs.theme_mode === 'dark' || prefs.theme_mode === 'light') {
+    patch.theme_mode = prefs.theme_mode;
   }
-  return normalizeClientProfile(data as Profile);
+  if (Object.keys(patch).length === 0) return true;
+  try {
+    const client = requireSupabaseClient();
+    const { error } = await client.from('profiles').update(patch).eq('id', userId);
+    if (error) {
+      // Gracefully no-op if migration 036 hasn't been applied yet
+      const code = (error as { code?: string }).code ?? '';
+      if (code === '42703' || code === 'PGRST204') return false;
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function fetchUserProfile(userId: string): Promise<Profile | null> {
@@ -1675,9 +1775,10 @@ export async function searchUsersByUsername(query: string): Promise<Profile[]> {
 }
 
 export async function fetchRecommendedPlayers(currentUserId: string): Promise<Profile[]> {
-  const client = requireSupabaseClient();
-  let rows: Profile[] = [];
-  let directSucceeded = false;
+  return workspaceRequestDeduper.run(`recommended:${currentUserId}`, async () => {
+    const client = requireSupabaseClient();
+    let rows: Profile[] = [];
+    let directSucceeded = false;
 
   const withUsername = await client
     .from('profiles_public')
@@ -1710,11 +1811,12 @@ export async function fetchRecommendedPlayers(currentUserId: string): Promise<Pr
     rows = ((data ?? []) as Profile[]).map((r) => normalizeClientProfile(r));
   }
 
-  return rows.sort((a, b) => {
-    const aOnline = a.status === 'online';
-    const bOnline = b.status === 'online';
-    if (aOnline !== bOnline) return aOnline ? -1 : 1;
-    return b.last_seen_at.localeCompare(a.last_seen_at);
+    return rows.sort((a, b) => {
+      const aOnline = a.status === 'online';
+      const bOnline = b.status === 'online';
+      if (aOnline !== bOnline) return aOnline ? -1 : 1;
+      return b.last_seen_at.localeCompare(a.last_seen_at);
+    });
   });
 }
 
@@ -3263,21 +3365,23 @@ export async function removeGroupMember(conversationId: string, targetUserId: st
 }
 
 export async function fetchNotifications(userId: string): Promise<AppNotification[]> {
-  const client = requireSupabaseClient();
-  const { data, error } = await client
-    .from('notifications')
-    .select('*')
-    .eq('user_id', userId)
-    .order('created_at', { ascending: false })
-    .limit(60);
-  if (error) throw error;
+  return workspaceRequestDeduper.run(`notifications:${userId}`, async () => {
+    const client = requireSupabaseClient();
+    const { data, error } = await client
+      .from('notifications')
+      .select('*')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(60);
+    if (error) throw error;
 
-  const rows = (data ?? []) as AppNotification[];
-  const actorIds = Array.from(new Set(rows.map((r) => r.actor_id).filter(Boolean))) as string[];
-  if (actorIds.length === 0) return rows;
+    const rows = (data ?? []) as AppNotification[];
+    const actorIds = Array.from(new Set(rows.map((r) => r.actor_id).filter(Boolean))) as string[];
+    if (actorIds.length === 0) return rows;
 
-  const map = await fetchPublicProfilesMap(client, actorIds).catch(() => new Map<string, Profile>());
-  return rows.map((r) => ({ ...r, actor: r.actor_id ? map.get(r.actor_id) : undefined }));
+    const map = await fetchPublicProfilesMap(client, actorIds).catch(() => new Map<string, Profile>());
+    return rows.map((r) => ({ ...r, actor: r.actor_id ? map.get(r.actor_id) : undefined }));
+  });
 }
 
 export async function markNotificationRead(notificationId: string) {
@@ -3316,20 +3420,22 @@ export async function fetchDiscoverFeed(currentUserId: string): Promise<{
   recruitments: TeamRecruitment[];
   announcements: CommunityAnnouncement[];
 }> {
-  const client = requireSupabaseClient();
-  const [recommendedPlayers, eventsRes, recRes, annRes] = await Promise.all([
-    fetchRecommendedPlayers(currentUserId),
-    client.from('gaming_events').select('*').order('starts_at', { ascending: true }).limit(12),
-    client.from('team_recruitments').select('*').order('created_at', { ascending: false }).limit(12),
-    client.from('community_announcements').select('*').order('created_at', { ascending: false }).limit(10),
-  ]);
+  return workspaceRequestDeduper.run(`discover:${currentUserId}`, async () => {
+    const client = requireSupabaseClient();
+    const [recommendedPlayers, eventsRes, recRes, annRes] = await Promise.all([
+      fetchRecommendedPlayers(currentUserId),
+      client.from('gaming_events').select('*').order('starts_at', { ascending: true }).limit(12),
+      client.from('team_recruitments').select('*').order('created_at', { ascending: false }).limit(12),
+      client.from('community_announcements').select('*').order('created_at', { ascending: false }).limit(10),
+    ]);
 
-  return {
-    recommendedPlayers,
-    events: (eventsRes.data ?? []) as GamingEvent[],
-    recruitments: (recRes.data ?? []) as TeamRecruitment[],
-    announcements: (annRes.data ?? []) as CommunityAnnouncement[],
-  };
+    return {
+      recommendedPlayers,
+      events: (eventsRes.data ?? []) as GamingEvent[],
+      recruitments: (recRes.data ?? []) as TeamRecruitment[],
+      announcements: (annRes.data ?? []) as CommunityAnnouncement[],
+    };
+  });
 }
 
 export async function createGamingEvent(params: {

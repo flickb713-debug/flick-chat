@@ -813,7 +813,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   // Post-Authentication Cinematic Success Screen (strictly after verified backend confirmation)
   if (successKind) {
     return (
-      <div className="min-h-screen bg-[#050507] text-white flex items-center justify-center p-6 relative overflow-hidden">
+      <div className="min-h-dvh pt-safe pb-safe bg-[#050507] text-white flex items-center justify-center p-6 relative overflow-hidden">
         <div
           aria-hidden="true"
           className="absolute w-[26rem] h-[26rem] rounded-full pointer-events-none"
@@ -914,7 +914,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   }
 
   return (
-    <div className="min-h-screen bg-[#050507] text-white flex flex-col items-center justify-center px-4 py-8 sm:px-6 lg:px-10 relative overflow-y-auto">
+    <div className="min-h-dvh pt-safe pb-safe bg-[#050507] text-white flex flex-col items-center justify-center px-4 py-8 sm:px-6 lg:px-10 relative overflow-y-auto">
       <div
         aria-hidden="true"
         className="pointer-events-none fixed inset-x-0 top-0 h-[360px] opacity-35"

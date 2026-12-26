@@ -19,6 +19,7 @@ import { Avatar } from './Avatar';
 import { BrandLogo } from './BrandLogo';
 import { dedupeById } from '../lib/dedupe';
 import { formatRelativeTime } from '../lib/validation';
+import { useI18n } from '../lib/i18n';
 import type { AppNotification } from '../types/flick';
 
 type NotifCategory =
@@ -41,13 +42,13 @@ interface NotificationsViewProps {
   onDeclineFriendFromNotif: (friendshipId: string, notifId: string) => Promise<void>;
 }
 
-const CATEGORIES: Array<{ id: NotifCategory; label: string }> = [
-  { id: 'all', label: 'All' },
-  { id: 'messages', label: 'Messages' },
-  { id: 'friend_requests', label: 'Friend requests' },
-  { id: 'group_invitations', label: 'Group invitations' },
-  { id: 'mentions', label: 'Mentions' },
-  { id: 'system', label: 'System' },
+const CATEGORIES: Array<{ id: NotifCategory; labelKey: string }> = [
+  { id: 'all', labelKey: 'notif.all' },
+  { id: 'messages', labelKey: 'notif.messages' },
+  { id: 'friend_requests', labelKey: 'notif.friendRequests' },
+  { id: 'group_invitations', labelKey: 'notif.groupInvitations' },
+  { id: 'mentions', labelKey: 'notif.mentions' },
+  { id: 'system', labelKey: 'notif.system' },
 ];
 
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
@@ -61,6 +62,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   onAcceptFriendFromNotif,
   onDeclineFriendFromNotif,
 }) => {
+  const { t } = useI18n();
   const [category, setCategory] = useState<NotifCategory>('all');
 
   const filtered = useMemo(() => {
@@ -87,38 +89,38 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   const getIcon = (type: AppNotification['type']) => {
     switch (type) {
       case 'gift_received':
-        return <Gift className="w-4 h-4 text-white" />;
+        return <Gift className="w-4 h-4 text-white light:text-[#0A0A0A]" />;
       case 'friend_request':
-        return <UserPlus className="w-4 h-4 text-white" />;
+        return <UserPlus className="w-4 h-4 text-white light:text-[#0A0A0A]" />;
       case 'friend_accepted':
-        return <UserCheck className="w-4 h-4 text-white" />;
+        return <UserCheck className="w-4 h-4 text-white light:text-[#0A0A0A]" />;
       case 'group_invite':
-        return <Users className="w-4 h-4 text-white" />;
+        return <Users className="w-4 h-4 text-white light:text-[#0A0A0A]" />;
       case 'mention':
-        return <AtSign className="w-4 h-4 text-white" />;
+        return <AtSign className="w-4 h-4 text-white light:text-[#0A0A0A]" />;
       case 'voice_started':
-        return <Radio className="w-4 h-4 text-white" />;
+        return <Radio className="w-4 h-4 text-white light:text-[#0A0A0A]" />;
       case 'group_role':
-        return <Shield className="w-4 h-4 text-[#B3B3B3]" />;
+        return <Shield className="w-4 h-4 text-[#B3B3B3] light:text-[#555555]" />;
       case 'system':
-        return <Info className="w-4 h-4 text-[#B3B3B3]" />;
+        return <Info className="w-4 h-4 text-[#B3B3B3] light:text-[#555555]" />;
       default:
-        return <MessageSquare className="w-4 h-4 text-white" />;
+        return <MessageSquare className="w-4 h-4 text-white light:text-[#0A0A0A]" />;
     }
   };
 
   return (
-    <div className="h-full smooth-scroll-y px-4 sm:px-8 py-6 pb-28 lg:pb-8 bg-black">
+    <div className="h-full smooth-scroll-y px-4 sm:px-8 py-6 pb-28 lg:pb-8 bg-black light:bg-[#F5F5F7] text-white light:text-[#0A0A0A] transition-colors duration-200">
       <div className="max-w-3xl mx-auto space-y-5">
-        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-[#292929] pb-4">
+        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-[#292929] light:border-black/10 pb-4">
           <div className="flex items-center gap-3">
             <BrandLogo size="sm" showWordmark={false} />
             <div>
-              <h1 className="font-display text-2xl font-bold text-white tracking-wide">
-                NOTIFICATION
+              <h1 className="font-display text-2xl font-bold tracking-wide">
+                {t('notif.title')}
               </h1>
-              <p className="text-xs text-[#B3B3B3] mt-0.5">
-                Real-time alerts across messages, friend requests, groups, and mentions
+              <p className="text-xs text-[#B3B3B3] light:text-[#555555] mt-0.5">
+                {t('notif.subtitle')}
               </p>
             </div>
           </div>
@@ -128,10 +130,10 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
               <button
                 type="button"
                 onClick={() => void onMarkAllRead()}
-                className="min-h-[38px] px-3 rounded-xl bg-[#111111] border border-[#292929] hover:border-white/40 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer press-scale"
+                className="min-h-[38px] px-3 rounded-xl bg-[#111111] light:bg-white border border-[#292929] light:border-black/15 hover:border-white/40 light:hover:border-black/35 text-xs font-medium flex items-center gap-1.5 cursor-pointer press-scale"
               >
-                <CheckCheck className="w-4 h-4 text-white" />
-                Mark all read
+                <CheckCheck className="w-4 h-4" />
+                {t('notif.markAllRead')}
               </button>
             )}
 
@@ -139,21 +141,21 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
               <button
                 type="button"
                 onClick={() => void onClearAll()}
-                className="min-h-[38px] px-3 rounded-xl bg-[#111111] border border-[#292929] hover:border-[#FF3333]/60 text-xs font-medium text-[#B3B3B3] hover:text-[#FF3333] flex items-center gap-1.5 cursor-pointer press-scale"
+                className="min-h-[38px] px-3 rounded-xl bg-[#111111] light:bg-white border border-[#292929] light:border-black/15 hover:border-white/45 light:hover:border-black/35 text-xs font-medium text-[#B3B3B3] light:text-[#555555] hover:text-white light:hover:text-[#0A0A0A] flex items-center gap-1.5 cursor-pointer press-scale"
               >
                 <Trash2 className="w-4 h-4" />
-                Clear
+                {t('notif.clear')}
               </button>
             )}
 
             <button
               type="button"
               onClick={onOpenPreferences}
-              aria-label="Notification preferences"
-              className="min-h-[38px] px-3 rounded-xl bg-[#111111] border border-[#292929] hover:border-white/40 text-xs font-medium text-[#B3B3B3] hover:text-white flex items-center gap-1.5 cursor-pointer press-scale"
+              aria-label={t('notif.preferences')}
+              className="min-h-[38px] px-3 rounded-xl bg-[#111111] light:bg-white border border-[#292929] light:border-black/15 hover:border-white/40 light:hover:border-black/35 text-xs font-medium text-[#B3B3B3] light:text-[#555555] hover:text-white light:hover:text-[#0A0A0A] flex items-center gap-1.5 cursor-pointer press-scale"
             >
               <Settings className="w-4 h-4" />
-              Preferences
+              {t('notif.preferences')}
             </button>
           </div>
         </header>
@@ -169,22 +171,22 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                 onClick={() => setCategory(c.id)}
                 className={`min-h-[36px] px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
                   active
-                    ? 'bg-white border-white text-black'
-                    : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white'
+                    ? 'bg-white border-white text-black light:bg-[#0A0A0A] light:border-[#0A0A0A] light:text-white'
+                    : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white light:bg-white light:border-black/12 light:text-[#555555] light:hover:text-[#0A0A0A]'
                 }`}
               >
-                {c.label}
+                {t(c.labelKey)}
               </button>
             );
           })}
         </div>
 
         {filtered.length === 0 ? (
-          <div className="py-16 text-center fc-card space-y-2">
+          <div className="py-16 text-center rounded-[24px] bg-[#111111] light:bg-white border border-[#292929] light:border-black/10 space-y-2">
             <Bell className="w-8 h-8 text-[#777777] mx-auto" />
-            <p className="font-display text-base font-semibold text-white">You&apos;re all caught up</p>
-            <p className="text-xs text-[#B3B3B3]">
-              Live alerts for this category will appear here automatically.
+            <p className="font-display text-base font-semibold">{t('notif.caughtUp')}</p>
+            <p className="text-xs text-[#B3B3B3] light:text-[#555555]">
+              {t('notif.caughtUpBody')}
             </p>
           </div>
         ) : (
@@ -200,8 +202,8 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                 }}
                 className={`p-4 rounded-[20px] border transition-colors ${
                   notif.is_read
-                    ? 'bg-[#111111] border-[#292929]'
-                    : 'bg-[#181818] border-white/40'
+                    ? 'bg-[#111111] border-[#292929] light:bg-white light:border-black/10'
+                    : 'bg-[#181818] border-white/40 light:bg-white light:border-[#0A0A0A]/40'
                 }`}
               >
                 <div className="flex items-start gap-3.5">
@@ -213,16 +215,16 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                       decorationId={notif.actor.equipped_decoration_id}
                     />
                   ) : (
-                    <div className="w-11 h-11 rounded-xl bg-black border border-[#292929] flex items-center justify-center shrink-0">
+                    <div className="w-11 h-11 rounded-xl bg-black light:bg-[#F1F1F4] border border-[#292929] light:border-black/12 flex items-center justify-center shrink-0">
                       {getIcon(notif.type)}
                     </div>
                   )}
 
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
-                      <h2 className="text-sm font-semibold text-white truncate flex items-center gap-2">
+                      <h2 className="text-sm font-semibold truncate flex items-center gap-2">
                         {!notif.is_read && (
-                          <span className="w-2 h-2 rounded-full bg-white shrink-0" />
+                          <span className="w-2 h-2 rounded-full bg-white light:bg-[#0A0A0A] shrink-0" />
                         )}
                         <span className="truncate">
                           {notif.type === 'friend_accepted' && notif.actor?.display_name
@@ -230,13 +232,13 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                             : notif.title}
                         </span>
                       </h2>
-                      <span className="text-[11px] font-mono-tabular text-[#777777] shrink-0">
+                      <span className="text-[11px] font-mono-tabular text-[#777777] light:text-[#666666] shrink-0">
                         {formatRelativeTime(notif.created_at)}
                       </span>
                     </div>
-                    <p className="text-xs text-[#B3B3B3] mt-1 leading-relaxed">
+                    <p className="text-xs text-[#B3B3B3] light:text-[#555555] mt-1 leading-relaxed">
                       {notif.type === 'friend_accepted'
-                        ? 'Your friend request was accepted!'
+                        ? t('notif.friendRequestAccepted')
                         : notif.body}
                     </p>
 
@@ -248,14 +250,14 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                             onClick={() => void onAcceptFriendFromNotif(notif.entity_id!, notif.id)}
                             className="min-h-[34px] px-3 rounded-lg fc-btn-primary text-xs font-bold cursor-pointer"
                           >
-                            Accept
+                            {t('notif.accept')}
                           </button>
                           <button
                             type="button"
                             onClick={() => void onDeclineFriendFromNotif(notif.entity_id!, notif.id)}
-                            className="min-h-[34px] px-3 rounded-lg bg-black border border-[#292929] text-[#B3B3B3] hover:text-white text-xs cursor-pointer"
+                            className="min-h-[34px] px-3 rounded-lg bg-black light:bg-[#F1F1F4] border border-[#292929] light:border-black/15 text-[#B3B3B3] light:text-[#555555] hover:text-white light:hover:text-[#0A0A0A] text-xs cursor-pointer"
                           >
-                            Reject
+                            {t('notif.reject')}
                           </button>
                         </>
                       )}
@@ -267,10 +269,10 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                             void onMarkRead(notif.id);
                             onOpenEntity(notif);
                           }}
-                          className="min-h-[34px] px-3.5 rounded-lg bg-[#18181D] hover:bg-[#222229] border border-white/25 hover:border-white/50 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer press-scale transition-colors"
+                          className="min-h-[34px] px-3.5 rounded-lg bg-[#18181D] light:bg-[#F1F1F4] hover:bg-[#222229] light:hover:bg-[#E4E4EA] border border-white/25 light:border-black/15 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer press-scale transition-colors"
                         >
                           <MessageSquare className="w-3.5 h-3.5" />
-                          <span>Message</span>
+                          <span>{t('home.message')}</span>
                         </button>
                       )}
 
@@ -283,10 +285,10 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                             void onMarkRead(notif.id);
                             onOpenEntity(notif);
                           }}
-                          className="min-h-[34px] px-3.5 rounded-lg bg-white hover:bg-[#E5E5E5] text-black text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer press-scale transition-colors"
+                          className="min-h-[34px] px-3.5 rounded-lg bg-white text-black light:bg-[#0A0A0A] light:text-white hover:opacity-90 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer press-scale transition-opacity"
                         >
                           <Gift className="w-3.5 h-3.5" />
-                          <span>Open Gift</span>
+                          <span>{t('notif.openGift')}</span>
                         </button>
                       )}
 
@@ -302,9 +304,9 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                               void onMarkRead(notif.id);
                               onOpenEntity(notif);
                             }}
-                            className="min-h-[34px] px-3 rounded-lg bg-black border border-[#292929] hover:border-white/45 text-xs font-medium text-white cursor-pointer press-scale"
+                            className="min-h-[34px] px-3 rounded-lg bg-black light:bg-[#F1F1F4] border border-[#292929] light:border-black/15 hover:border-white/45 light:hover:border-black/35 text-xs font-medium cursor-pointer press-scale"
                           >
-                            Open
+                            {t('common.open')}
                           </button>
                         )}
 
@@ -312,9 +314,9 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                         <button
                           type="button"
                           onClick={() => void onMarkRead(notif.id)}
-                          className="min-h-[34px] px-2.5 text-xs text-[#B3B3B3] hover:text-white cursor-pointer"
+                          className="min-h-[34px] px-2.5 text-xs text-[#B3B3B3] light:text-[#555555] hover:text-white light:hover:text-[#0A0A0A] cursor-pointer"
                         >
-                          Mark as read
+                          {t('notif.markAsRead')}
                         </button>
                       )}
                     </div>
