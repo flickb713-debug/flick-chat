@@ -14,12 +14,20 @@ function generateGoogleServices() {
 
   const projectId = firebaseConfig.projectId || process.env.VITE_FIREBASE_PROJECT_ID || 'flick-chat-ec260';
   const messagingSenderId = firebaseConfig.messagingSenderId || process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '41555563991';
-  const appId = firebaseConfig.appId || process.env.VITE_FIREBASE_APP_ID || '1:41555563991:web:347ea6536e7f6b20936792';
+  const webAppId = firebaseConfig.appId || process.env.VITE_FIREBASE_APP_ID || '1:41555563991:web:347ea6536e7f6b20936792';
+  const appId = process.env.VITE_FIREBASE_ANDROID_APP_ID || firebaseConfig.androidAppId || webAppId;
   const storageBucket = firebaseConfig.storageBucket || process.env.VITE_FIREBASE_STORAGE_BUCKET || `${projectId}.firebasestorage.app`;
   const apiKey = firebaseConfig.apiKey || process.env.VITE_FIREBASE_API_KEY || 'AIzaSyCSIiF9x5KuqmWYti-v_Ayh8JvLbf70nuU';
   
   const projectNumber = messagingSenderId;
   const webClientId = process.env.VITE_GOOGLE_WEB_CLIENT_ID || firebaseConfig.webClientId || '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com';
+
+  if (appId.includes(':web:')) {
+    console.warn(
+      'WARNING: android/app/google-services.json is using a Firebase Web App ID (:web:) as mobilesdk_app_id. ' +
+      'For full Android FCM and Google Sign-In verification, set GOOGLE_SERVICES_JSON_BASE64 or VITE_FIREBASE_ANDROID_APP_ID from Firebase Console.'
+    );
+  }
 
 
   const googleServicesJson = {

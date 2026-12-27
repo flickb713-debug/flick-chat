@@ -3,10 +3,12 @@ build/
 dist/
 coverage/
 release-apk/
+release-bundle/
 debug-apk/
 android/app/build/
 android/.gradle/
 *.apk
+*.aab
 *.jks
 *.keystore
 android/keystore.properties

@@ -5,6 +5,15 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Optional semantic versionName (e.g. 1.0.3)'
+        required: false
+        type: string
+      version_code:
+        description: 'Optional positive integer versionCode (defaults to github.run_number)'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -67,10 +76,10 @@ jobs:
             echo "::notice::Using official FLICK CHAT backend: https://flick-chat.ethiodeploy.app"
             echo "VITE_API_BASE_URL=https://flick-chat.ethiodeploy.app" >> "$GITHUB_ENV"
             VITE_API_BASE_URL="https://flick-chat.ethiodeploy.app"
-          elif [[ ! "${VITE_API_BASE_URL}" =~ ^https?:// ]]; then
-            echo "::error::Invalid VITE_API_BASE_URL format (must start with http:// or https://)."
+          elif [[ ! "${VITE_API_BASE_URL}" =~ ^https:// ]]; then
+            echo "::error::Invalid VITE_API_BASE_URL format for release builds (must use https:// because cleartext HTTP is disabled on Android)."
             exit 1
-          elif [[ "${VITE_API_BASE_URL}" =~ ^https?://ais-(dev|pre)-.*\.run\.app ]]; then
+          elif [[ "${VITE_API_BASE_URL}" =~ ^https://ais-(dev|pre)-.*\.run\.app ]]; then
             echo "::error::VITE_API_BASE_URL points to an AI Studio preview URL, which redirects to Google login and cannot work in an Android APK. Use your production EthioDeploy URL instead."
             exit 1
           fi
@@ -82,16 +91,30 @@ jobs:
 
           echo "Public Vite build configuration verified (Supabase + Firebase present; server-only secrets excluded)."
 
-      - name: Generate google-services.json for Android
+      - name: Configure google-services.json for Android
+        shell: bash
         env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
           VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY || vars.VITE_FIREBASE_API_KEY }}
           VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN || vars.VITE_FIREBASE_AUTH_DOMAIN }}
           VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID || vars.VITE_FIREBASE_PROJECT_ID }}
           VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET || vars.VITE_FIREBASE_STORAGE_BUCKET }}
           VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID || vars.VITE_FIREBASE_MESSAGING_SENDER_ID }}
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID || vars.VITE_FIREBASE_APP_ID }}
+          VITE_FIREBASE_ANDROID_APP_ID: ${{ secrets.VITE_FIREBASE_ANDROID_APP_ID || vars.VITE_FIREBASE_ANDROID_APP_ID }}
           VITE_GOOGLE_WEB_CLIENT_ID: ${{ env.VITE_GOOGLE_WEB_CLIENT_ID || secrets.VITE_GOOGLE_WEB_CLIENT_ID || vars.VITE_GOOGLE_WEB_CLIENT_ID || '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com' }}
-        run: node scripts/generate-google-services.cjs
+        run: |
+          set -euo pipefail
+          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > android/app/google-services.json
+            node -e "const fs=require('fs'); const cfg=JSON.parse(fs.readFileSync('android/app/google-services.json','utf8')); const ok=Array.isArray(cfg.client)&&cfg.client.some(c=>c?.client_info?.android_client_info?.package_name==='com.flickchat.app'); if(!ok){console.error('google-services.json does not contain package com.flickchat.app'); process.exit(1);}"
+            echo "Loaded verified android/app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret."
+          else
+            node scripts/generate-google-services.cjs
+          fi
+
+      - name: Run Unit & Security Tests
+        run: npm test
 
       - name: Build Web Application
         env:
@@ -193,29 +216,36 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
           chmod 600 "$KEYSTORE_PATH"
           test -s "$KEYSTORE_PATH"
+          # Verify keystore integrity, store password, and alias before Gradle runs
+          keytool -list -keystore "$KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
 
-      - name: Clean Stale APK Outputs
+      - name: Clean Stale APK & Bundle Outputs
         run: |
-          rm -rf android/app/build/outputs/apk/ debug-apk/ release-apk/
-          find . -type f -name "*.apk" -not -path "./node_modules/*" -delete
+          rm -rf android/app/build/outputs/apk/ android/app/build/outputs/bundle/ debug-apk/ release-apk/ release-bundle/
+          find . -type f \( -name "*.apk" -o -name "*.aab" \) -not -path "./node_modules/*" -delete
 
-      - name: Build Signed Release Android APK
+      - name: Build Signed Release Android APK & Play Console AAB
         env:
-          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_CODE: ${{ inputs.version_code || github.run_number }}
+          ANDROID_VERSION_NAME: ${{ inputs.version_name || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '1.0.2' }}
           ANDROID_KEYSTORE_PATH: ${{ env.ANDROID_KEYSTORE_PATH }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          # Strip optional leading 'v' from tag-derived version names
+          CLEAN_VERSION_NAME="${ANDROID_VERSION_NAME#v}"
+          export ANDROID_VERSION_NAME="$CLEAN_VERSION_NAME"
           chmod +x android/gradlew
-          ./android/gradlew -p android clean assembleRelease --no-daemon --stacktrace
+          ./android/gradlew -p android clean assembleRelease bundleRelease --no-daemon --stacktrace
 
-      - name: Package & Independently Verify Signed Flick-chat.apk
+      - name: Package & Independently Verify Signed Flick-chat.apk & Flick-chat.aab
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p release-apk
+          mkdir -p release-apk release-bundle
           APK_COUNT=$(find android/app/build/outputs/apk/release -type f -name "*.apk" | wc -l)
           if [ "$APK_COUNT" -ne 1 ]; then
             echo "ERROR: Expected exactly 1 release APK, found $APK_COUNT"
@@ -225,19 +255,39 @@ jobs:
           APK_SRC=$(find android/app/build/outputs/apk/release -type f -name "*.apk")
           cp "$APK_SRC" release-apk/Flick-chat.apk
           rm -rf android/app/build/outputs/apk/
-          test -f release-apk/Flick-chat.apk
           test -s release-apk/Flick-chat.apk
           unzip -tq release-apk/Flick-chat.apk
+
+          AAB_SRC=$(find android/app/build/outputs/bundle/release -type f -name "*.aab" | head -n 1)
+          if [ -z "$AAB_SRC" ]; then
+            echo "::error::Missing signed release Android App Bundle (.aab) for Google Play Console!"
+            exit 1
+          fi
+          cp "$AAB_SRC" release-bundle/Flick-chat.aab
+          rm -rf android/app/build/outputs/bundle/
+          test -s release-bundle/Flick-chat.aab
 
           BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/37.0.0"
           echo "=== zipalign verification ==="
           "$BUILD_TOOLS/zipalign" -c 4 release-apk/Flick-chat.apk
 
-          echo "=== apksigner signature verification ==="
+          echo "=== apksigner signature verification (V1/V2/V3) ==="
           CERT_OUT=$("$BUILD_TOOLS/apksigner" verify --verbose --print-certs release-apk/Flick-chat.apk)
           echo "$CERT_OUT"
           if echo "$CERT_OUT" | grep -qi "CN=Android Debug"; then
             echo "::error::APK is signed with the Android Debug certificate instead of your release keystore!"
+            exit 1
+          fi
+          if ! echo "$CERT_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"; then
+            echo "::error::Release APK is missing APK Signature Scheme v2!"
+            exit 1
+          fi
+
+          echo "=== AAB jarsigner verification ==="
+          AAB_SIGN_OUT=$(jarsigner -verify -verbose:summary release-bundle/Flick-chat.aab)
+          echo "$AAB_SIGN_OUT" | tail -n 15
+          if ! echo "$AAB_SIGN_OUT" | grep -qi "jar verified"; then
+            echo "::error::Release AAB bundle signature verification failed!"
             exit 1
           fi
 
@@ -264,28 +314,28 @@ jobs:
             echo "ERROR: Expected only release-apk/Flick-chat.apk, found $REMAINING_APKS APKs"
             exit 1
           fi
-          ls -lh release-apk/Flick-chat.apk
-          sha256sum release-apk/Flick-chat.apk
+          ls -lh release-apk/Flick-chat.apk release-bundle/Flick-chat.aab
+          sha256sum release-apk/Flick-chat.apk release-bundle/Flick-chat.aab
 
       - name: Cleanup Temporary Release Keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/flick-release.jks"
 
-      - name: Delete Previous APK Artifacts
+      - name: Delete Obsolete Debug & Previous Release Artifacts
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
           if command -v gh >/dev/null 2>&1; then
-            ARTIFACT_IDS=$(gh api "repos/${{ github.repository }}/actions/artifacts?per_page=100" --jq '.artifacts[] | select(.name | ascii_downcase | contains("apk")) | .id' 2>/dev/null)
+            ARTIFACT_IDS=$(gh api "repos/${{ github.repository }}/actions/artifacts?per_page=100" --jq '.artifacts[] | select((.name | ascii_downcase) | (contains("apk") or contains("debug") or contains("aab") or contains("bundle"))) | .id' 2>/dev/null)
             for AID in $ARTIFACT_IDS; do
-              echo "Deleting previous APK artifact ID $AID..."
+              echo "Deleting previous artifact ID $AID..."
               gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$AID" >/dev/null 2>&1 || true
             done
           fi
 
-      - name: Upload Single Flick-chat.apk Artifact
+      - name: Upload Signed Flick-chat.apk Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Flick-chat.apk
@@ -293,14 +343,25 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload Play Console Flick-chat.aab Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Flick-chat-PlayConsole.aab
+          path: release-bundle/Flick-chat.aab
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Create GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: release-apk/Flick-chat.apk
+          files: |
+            release-apk/Flick-chat.apk
+            release-bundle/Flick-chat.aab
           name: FLICK CHAT ${{ github.ref_name }}
           body: |
             Automated signed release build for FLICK CHAT.
-            - Single installable APK: Flick-chat.apk
+            - Signed Release APK (direct testing): Flick-chat.apk
+            - Signed Android App Bundle (Google Play Console Internal Testing / Production): Flick-chat.aab
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
