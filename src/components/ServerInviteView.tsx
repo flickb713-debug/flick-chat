@@ -213,7 +213,7 @@ export const ServerInviteView: React.FC<ServerInviteViewProps> = ({
           aria-label="Back to server"
           className="w-10 h-10 rounded-[14px] bg-[#151515] light:bg-[#F1F1F4] border border-[#303030] light:border-black/12 flex items-center justify-center text-white light:text-[#0A0A0A] hover:border-white/40 cursor-pointer shrink-0 press-scale"
         >
-          <ArrowLeft className="w-4 h-4" />
+          <ArrowLeft className="w-4 h-4 rtl:rotate-180" />
         </button>
 
         {group.icon_url ? (
@@ -412,14 +412,14 @@ export const ServerInviteView: React.FC<ServerInviteViewProps> = ({
             </div>
 
             <div className="relative">
-              <Search className="w-4 h-4 text-[#777777] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-4 h-4 text-[#777777] absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={friendSearch}
                 onChange={(e) => setFriendSearch(e.target.value)}
                 placeholder="Search friends by name or @username..."
                 aria-label="Search friends to invite"
-                className="w-full min-h-[42px] pl-10 pr-3.5 rounded-xl bg-black light:bg-[#F5F5F7] border border-white/15 light:border-black/15 text-xs sm:text-sm text-white light:text-[#0A0A0A] placeholder:text-[#71717A] focus:outline-none focus:border-white"
+                className="w-full min-h-[42px] ps-10 pe-3.5 rounded-xl bg-black light:bg-[#F5F5F7] border border-white/15 light:border-black/15 text-xs sm:text-sm text-white light:text-[#0A0A0A] placeholder:text-[#71717A] focus:outline-none focus:border-white"
               />
             </div>
 

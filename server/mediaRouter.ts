@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
@@ -1012,6 +1014,167 @@ export function createMediaRouter(deps: {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to delete custom media item.',
       });
+    }
+  });
+
+  /**
+   * GET /api/media/stream?ref=storage://chat-media/<conversationId>/<file>&download=0|1
+   * Authenticated HTTP Range streaming proxy for private Supabase Storage media.
+   * Verifies Firebase auth + conversation membership, forwards Range requests,
+   * returns 206 Partial Content with Accept-Ranges: bytes, and never exposes service keys.
+   */
+  router.get('/stream', async (req: ShardsAuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = deps.resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+
+    const rawRef = typeof req.query.ref === 'string' ? req.query.ref.trim() : '';
+    const refMatch = rawRef.match(/^storage:\/\/(chat-media|voice-messages)\/([A-Za-z0-9._/-]+)$/);
+    if (!refMatch || refMatch[2].includes('..') || refMatch[2].includes('//')) {
+      res.status(400).json({ error: 'Invalid media storage reference.' });
+      return;
+    }
+
+    const bucket = refMatch[1] as 'chat-media' | 'voice-messages';
+    const objectPath = refMatch[2].replace(/^\/+/, '');
+    const segments = objectPath.split('/').filter(Boolean);
+    if (segments.length < 2) {
+      res.status(400).json({ error: 'Invalid media object path.' });
+      return;
+    }
+
+    const firstSegment = segments[0];
+    const wantDownload = String(req.query.download || '') === '1';
+    const requestedName = typeof req.query.name === 'string' ? req.query.name.trim() : '';
+
+    try {
+      const profile = await resolveProfileByFirebaseUid(supabaseAdmin, fbUser.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Player profile not found.' });
+        return;
+      }
+
+      if (firstSegment === 'custom-media') {
+        const ownerId = segments[1] || '';
+        if (ownerId !== profile.id) {
+          const itemCheck = await supabaseAdmin
+            .from('custom_media_items')
+            .select('id, is_public, moderation_status')
+            .eq('url', rawRef)
+            .maybeSingle();
+          const row = itemCheck.data as { is_public?: boolean; moderation_status?: string } | null;
+          if (!row || !row.is_public || row.moderation_status !== 'approved') {
+            res.status(403).json({ error: 'You do not have access to this media item.' });
+            return;
+          }
+        }
+      } else {
+        const memberCheck = await supabaseAdmin
+          .from('conversation_members')
+          .select('user_id')
+          .eq('conversation_id', firstSegment)
+          .eq('user_id', profile.id)
+          .maybeSingle();
+        if (memberCheck.error) throw memberCheck.error;
+        if (!memberCheck.data) {
+          res.status(403).json({ error: 'You do not have access to this conversation media.' });
+          return;
+        }
+      }
+
+      const storageBucket = supabaseAdmin.storage?.from(bucket);
+      if (!storageBucket || typeof storageBucket.createSignedUrl !== 'function') {
+        res.status(503).json({ error: 'Storage service unavailable.' });
+        return;
+      }
+
+      const signedRes = await storageBucket.createSignedUrl(objectPath, 300);
+      const signedUrl = signedRes?.data?.signedUrl;
+      if (!signedUrl) {
+        res.status(404).json({ error: 'Media file not found or unavailable.' });
+        return;
+      }
+
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      req.on('close', onClose);
+
+      const upstreamHeaders: Record<string, string> = {};
+      const incomingRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+      if (incomingRange && /^bytes=\d*-\d*$/i.test(incomingRange)) {
+        upstreamHeaders.Range = incomingRange;
+      }
+
+      const upstream = await fetch(signedUrl, {
+        method: 'GET',
+        headers: upstreamHeaders,
+        signal: abortController.signal,
+      });
+
+      if (!upstream.ok && upstream.status !== 206) {
+        req.off('close', onClose);
+        res.status(upstream.status === 416 ? 416 : 502).json({
+          error:
+            upstream.status === 416
+              ? 'Requested byte range not satisfiable.'
+              : 'Unable to stream media from storage.',
+        });
+        return;
+      }
+
+      res.status(upstream.status);
+      const copyHeader = (name: string) => {
+        const val = upstream.headers.get(name);
+        if (val) res.setHeader(name, val);
+      };
+      copyHeader('content-type');
+      copyHeader('content-length');
+      copyHeader('content-range');
+      copyHeader('etag');
+      copyHeader('last-modified');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      if (wantDownload) {
+        const fallbackName = segments[segments.length - 1] || 'flick-video.mp4';
+        const safeName = (requestedName || fallbackName)
+          .replace(/[^A-Za-z0-9._-]+/g, '_')
+          .slice(0, 80) || 'flick-video.mp4';
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      }
+
+      if (!upstream.body) {
+        req.off('close', onClose);
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.writableEnded) res.destroy();
+      });
+      nodeStream.on('end', () => {
+        req.off('close', onClose);
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        return;
+      }
+      console.warn('[MediaRouter] GET /stream error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to stream media.',
+        });
+      }
     }
   });
 

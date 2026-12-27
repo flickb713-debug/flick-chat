@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
+  Archive,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
@@ -16,7 +17,6 @@ import {
   Copy,
   Crown,
   Edit3,
-  Flame,
   GripVertical,
   Hash,
   History,
@@ -46,9 +46,20 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { AssignMembersModal } from './AssignMembersModal';
 import { Avatar } from './Avatar';
 import { CompactHexColorPicker } from './CompactHexColorPicker';
-import { PermissionsEditor } from './PermissionsEditor';
+import { EditRolePanel } from './groupSettings/EditRolePanel';
+import { ExpressionsPanel } from './groupSettings/ExpressionsPanel';
+import {
+  AutoModPanel,
+  ModerationQueuePanel,
+  SecurityPanel,
+} from './groupSettings/SecurityModerationPanel';
+import {
+  NotificationsAndVoicePrefsPanel,
+  WelcomeScreenPanel,
+} from './groupSettings/WelcomeAndPrefsPanel';
 import { RoleCreationWizard } from './RoleCreationWizard';
 import {
   computeRealRoleMemberCounts,
@@ -61,14 +72,15 @@ import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { isSafeMediaUrl } from '../lib/validation';
 import * as api from '../services/flickApi';
 import type {
+  AutoModConfig,
   Conversation,
   Friendship,
   GroupChannelType,
-  GroupPermissionKey,
   GroupPermissions,
   GroupRole,
   GroupRoleDef,
   GroupWorkspacePayload,
+  SpeechAlertsConfig,
 } from '../types/flick';
 
 export type GroupSettingsSectionId =
@@ -127,38 +139,6 @@ const ACCENT_SWATCHES = [
 ];
 
 const ICON_EMOJIS = ['🎮', '🔥', '⚡', '👑', '🛡️', '🎯', '🏆', '🎬'];
-
-const PERMISSION_LABELS: Array<{
-  key: GroupPermissionKey;
-  label: string;
-  desc: string;
-}> = [
-  { key: 'manage_messages', label: 'Manage Messages', desc: 'Moderate threads and resolve reports' },
-  { key: 'delete_messages', label: 'Delete Messages', desc: 'Remove messages from any member' },
-  { key: 'pin_messages', label: 'Pin Messages', desc: 'Pin or unpin messages in channels' },
-  { key: 'manage_members', label: 'Manage Members', desc: 'Approve or reject join requests' },
-  { key: 'invite_members', label: 'Invite Members', desc: 'Generate and share group invite links' },
-  { key: 'mute_members', label: 'Mute Members', desc: 'Temporarily mute disruptive members' },
-  { key: 'kick_members', label: 'Kick Members', desc: 'Remove members from the group' },
-  { key: 'ban_members', label: 'Ban Members', desc: 'Ban and unban users permanently' },
-  { key: 'manage_channels', label: 'Manage Channels', desc: 'Edit, reorder, and lock channels' },
-  { key: 'create_channels', label: 'Create Channels', desc: 'Create new text, media, or voice channels' },
-  { key: 'delete_channels', label: 'Delete Channels', desc: 'Remove non-default channels' },
-  { key: 'manage_categories', label: 'Manage Categories', desc: 'Create, rename, delete, and reorder categories' },
-  { key: 'manage_roles', label: 'Manage Roles', desc: 'Create custom roles and edit permissions' },
-  { key: 'edit_group_info', label: 'Edit Group Info', desc: 'Change name, description, and metadata' },
-  { key: 'manage_community', label: 'Manage Community', desc: 'Manage template, rules, and discovery' },
-  { key: 'manage_banner', label: 'Manage Banner', desc: 'Upload or replace community banner' },
-  { key: 'manage_logo', label: 'Manage Logo', desc: 'Upload or replace community logo' },
-  { key: 'manage_invites', label: 'Manage Invites', desc: 'Create and revoke invite links' },
-  { key: 'manage_events', label: 'Manage Events', desc: 'Create, edit, and cancel community events' },
-  { key: 'manage_voice_rooms', label: 'Manage Voice Rooms', desc: 'Configure community voice channels' },
-  { key: 'manage_automod', label: 'Manage AutoMod', desc: 'Configure blocked words and spam filters' },
-  { key: 'manage_security', label: 'Manage Security', desc: 'Configure verification and join protection' },
-  { key: 'manage_group_settings', label: 'Manage Group Settings', desc: 'Change privacy, slowmode, and discovery' },
-  { key: 'manage_announcements', label: 'Manage Announcements', desc: 'Post in read-only announcement channels' },
-  { key: 'view_audit_log', label: 'View Audit Log', desc: 'Inspect moderation and admin activity' },
-];
 
 export interface GroupSettingsModalProps {
   open: boolean;
@@ -242,7 +222,21 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   const [serverTemplate, setServerTemplate] = useState(group?.server_template || 'gaming');
   const [themePreset, setThemePreset] = useState(group?.theme_preset || 'monochrome');
   const [welcomeMessage, setWelcomeMessage] = useState(group?.welcome_message || '');
+  const [welcomeTemplates, setWelcomeTemplates] = useState<string[]>(
+    group?.welcome_templates ?? []
+  );
+  const [welcomeRandomEnabled, setWelcomeRandomEnabled] = useState<boolean>(
+    group?.welcome_random_enabled ?? true
+  );
   const [memberRules, setMemberRules] = useState(group?.member_rules || '');
+
+  // Privacy DM settings
+  const [allowDirectMessages, setAllowDirectMessages] = useState<boolean>(
+    group?.allow_direct_messages ?? true
+  );
+  const [allowMessageRequests, setAllowMessageRequests] = useState<boolean>(
+    group?.allow_message_requests ?? true
+  );
 
   // AutoMod & Security fields
   const [automodEnabled, setAutomodEnabled] = useState(Boolean(group?.automod_enabled));
@@ -250,20 +244,26 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   const [automodBlockedWordsInput, setAutomodBlockedWordsInput] = useState(
     (group?.automod_blocked_words ?? []).join(', ')
   );
-  const [securityVerification, setSecurityVerification] = useState<'none' | 'low' | 'medium' | 'high'>(
-    group?.security_verification_level ?? 'low'
+  const [automodConfig, setAutomodConfig] = useState<AutoModConfig>(
+    group?.automod_config ?? { block_links: false, max_mentions: 6 }
   );
+  const [securityVerification, setSecurityVerification] = useState<
+    'none' | 'low' | 'medium' | 'high' | 'highest'
+  >(group?.security_verification_level ?? 'low');
   const [securityJoinProtection, setSecurityJoinProtection] = useState(
     Boolean(group?.security_join_protection)
   );
   const [securitySuspiciousAlerts, setSecuritySuspiciousAlerts] = useState(
     group?.security_suspicious_alerts ?? true
   );
-
-  // Customization Expressions
-  const [newExprKind, setNewExprKind] = useState<'emoji' | 'sticker' | 'icon'>('emoji');
-  const [newExprName, setNewExprName] = useState('');
-  const [newExprUrl, setNewExprUrl] = useState('');
+  const [speechAlertsConfig, setSpeechAlertsConfig] = useState<SpeechAlertsConfig>(
+    group?.speech_alerts_config ?? {
+      enabled: true,
+      threshold_seconds: 8,
+      notify_in_app: true,
+      notify_sound: false,
+    }
+  );
 
   // Invites & Join Requests
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
@@ -275,6 +275,12 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   const [inactiveChannelId, setInactiveChannelId] = useState<string>(group?.inactive_channel_id || '');
   const [inactiveTimeoutSeconds, setInactiveTimeoutSeconds] = useState<number>(
     group?.inactive_timeout_seconds ?? 300
+  );
+  const [inactiveWarningSeconds, setInactiveWarningSeconds] = useState<number>(
+    group?.inactive_warning_seconds ?? 0
+  );
+  const [inactiveAutoArchive, setInactiveAutoArchive] = useState<boolean>(
+    Boolean(group?.inactive_auto_archive)
   );
   const [systemChannelId, setSystemChannelId] = useState<string>(group?.system_channel_id || '');
   const [systemWelcomeMessages, setSystemWelcomeMessages] = useState<boolean>(
@@ -293,17 +299,14 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
     group?.show_boost_progress_bar ?? true
   );
 
-  // Roles
+  // Roles & Assign Members
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
+  const [assignMembersRole, setAssignMembersRole] = useState<GroupRoleDef | null>(null);
+  const [assignMembersDismissLabel, setAssignMembersDismissLabel] = useState<string>('Cancel');
   const [newRoleName, setNewRoleName] = useState('');
   const [newRoleIcon, setNewRoleIcon] = useState('');
   const [newRoleColor, setNewRoleColor] = useState('#FFFFFF');
   const [newRoleColorPickerOpen, setNewRoleColorPickerOpen] = useState(false);
-  const [editRoleName, setEditRoleName] = useState('');
-  const [editRoleColor, setEditRoleColor] = useState('#FFFFFF');
-  const [editRolePerms, setEditRolePerms] = useState<Partial<GroupPermissions>>({});
-  const [editRoleDirty, setEditRoleDirty] = useState(false);
-  const [editRoleColorPickerOpen, setEditRoleColorPickerOpen] = useState(false);
   const [reorderingRoles, setReorderingRoles] = useState(false);
   const [roleWizardOpen, setRoleWizardOpen] = useState(false);
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
@@ -374,15 +377,30 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
     setServerTemplate(g.server_template || 'gaming');
     setThemePreset(g.theme_preset || 'monochrome');
     setWelcomeMessage(g.welcome_message || '');
+    setWelcomeTemplates(Array.isArray(g.welcome_templates) ? g.welcome_templates : []);
+    setWelcomeRandomEnabled(g.welcome_random_enabled ?? true);
     setMemberRules(g.member_rules || '');
+    setAllowDirectMessages(g.allow_direct_messages ?? true);
+    setAllowMessageRequests(g.allow_message_requests ?? true);
     setAutomodEnabled(Boolean(g.automod_enabled));
     setAutomodAntiSpam(g.automod_anti_spam ?? true);
     setAutomodBlockedWordsInput((g.automod_blocked_words ?? []).join(', '));
+    setAutomodConfig(g.automod_config ?? { block_links: false, max_mentions: 6 });
     setSecurityVerification(g.security_verification_level ?? 'low');
     setSecurityJoinProtection(Boolean(g.security_join_protection));
     setSecuritySuspiciousAlerts(g.security_suspicious_alerts ?? true);
+    setSpeechAlertsConfig(
+      g.speech_alerts_config ?? {
+        enabled: true,
+        threshold_seconds: 8,
+        notify_in_app: true,
+        notify_sound: false,
+      }
+    );
     setInactiveChannelId(g.inactive_channel_id || '');
     setInactiveTimeoutSeconds(g.inactive_timeout_seconds ?? 300);
+    setInactiveWarningSeconds(g.inactive_warning_seconds ?? 0);
+    setInactiveAutoArchive(Boolean(g.inactive_auto_archive));
     setSystemChannelId(g.system_channel_id || '');
     setSystemWelcomeMessages(g.system_welcome_messages ?? true);
     setSystemWelcomeStickers(g.system_welcome_stickers ?? true);
@@ -502,14 +520,8 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   );
   const selectedRole: GroupRoleDef | null =
     rolesList.find((r) => r.id === selectedRoleId) ?? rolesList[0] ?? null;
-
-  useEffect(() => {
-    if (!selectedRole) return;
-    setEditRoleName(formatRoleDisplayName(selectedRole));
-    setEditRoleColor(normalizeHexColor(selectedRole.color || '#FFFFFF', '#FFFFFF'));
-    setEditRolePerms({ ...(selectedRole.permissions ?? {}) });
-    setEditRoleDirty(false);
-  }, [selectedRole?.id, selectedRole?.name, selectedRole?.color, selectedRole?.updated_at]);
+  const everyoneRole: GroupRoleDef | null =
+    rolesList.find((r) => isEveryoneRole(r)) ?? null;
 
   const categoriesList = dedupeById(workspace?.categories ?? effectiveGroup?.categories ?? []);
   const channelsList = dedupeById(workspace?.channels ?? effectiveGroup?.channels ?? []);
@@ -519,6 +531,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   const joinRequests = dedupeById(workspace?.joinRequests ?? []);
   const pendingJoinRequests = joinRequests.filter((jr) => jr.status === 'pending');
   const reportsList = dedupeById(workspace?.reports ?? []);
+  const securityAlertsList = dedupeById(workspace?.securityAlerts ?? []);
   const auditLogs = dedupeById(workspace?.auditLogs ?? []);
 
   const memberIds = new Set(members.map((m) => m.user_id));
@@ -932,15 +945,17 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   );
 
   return (
-    <AnimatePresence>
-      {open && effectiveGroup && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: reducedMotion ? 0 : 0.16 }}
-          className="fixed inset-0 z-50 bg-[#000000] flex flex-col overflow-hidden"
-        >
+    <>
+      <AnimatePresence>
+        {open && effectiveGroup && (
+          <motion.div
+            key="group-settings-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: reducedMotion ? 0 : 0.16 }}
+            className="fixed inset-0 z-50 bg-[#000000] flex flex-col overflow-hidden"
+          >
           <motion.div
             initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 18 }}
             animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
@@ -1185,6 +1200,57 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                               <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0 pointer-events-none" />
                             </span>
                           </label>
+                          <label className="px-4 py-3.5 flex items-center justify-between gap-3">
+                            <span className="text-sm font-medium text-white shrink-0">
+                              Inactive Channel Warning
+                            </span>
+                            <span className="flex items-center gap-1">
+                              <select
+                                aria-label="Inactive Channel Warning"
+                                value={inactiveWarningSeconds}
+                                disabled={!perms.manage_group_settings && !perms.edit_group_info}
+                                onChange={(e) => setInactiveWarningSeconds(Number(e.target.value))}
+                                className="appearance-none bg-transparent text-xs font-medium text-[#A0A0A0] text-right focus:outline-none cursor-pointer disabled:opacity-60"
+                              >
+                                <option value={0} className="bg-[#151515] text-white">Off</option>
+                                <option value={86400} className="bg-[#151515] text-white">24 hours</option>
+                                <option value={259200} className="bg-[#151515] text-white">3 days</option>
+                                <option value={604800} className="bg-[#151515] text-white">7 days</option>
+                                <option value={2592000} className="bg-[#151515] text-white">30 days</option>
+                              </select>
+                              <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0 pointer-events-none" />
+                            </span>
+                          </label>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={inactiveAutoArchive}
+                            disabled={!perms.manage_group_settings && !perms.edit_group_info}
+                            onClick={() => setInactiveAutoArchive((v) => !v)}
+                            className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-start hover:bg-[#1E1E1E] transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-sm font-medium text-white">
+                                Auto-Archive Inactive Text Channels
+                              </div>
+                              <div className="text-[11px] text-[#A0A0A0] mt-0.5">
+                                Mark quiet channels as archived after the warning threshold
+                              </div>
+                            </div>
+                            <span
+                              className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition ${
+                                inactiveAutoArchive
+                                  ? 'bg-white justify-end'
+                                  : 'bg-[#1E1E1E] border border-[#303030] justify-start'
+                              }`}
+                            >
+                              <span
+                                className={`w-5 h-5 rounded-full ${
+                                  inactiveAutoArchive ? 'bg-black' : 'bg-[#A0A0A0]'
+                                }`}
+                              />
+                            </span>
+                          </button>
                         </div>
                       </div>
 
@@ -1476,6 +1542,8 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                 default_notifications: defaultNotifications,
                                 inactive_channel_id: inactiveChannelId || null,
                                 inactive_timeout_seconds: inactiveTimeoutSeconds,
+                                inactive_warning_seconds: inactiveWarningSeconds,
+                                inactive_auto_archive: inactiveAutoArchive,
                                 system_channel_id: systemChannelId || null,
                                 system_welcome_messages: systemWelcomeMessages,
                                 system_welcome_stickers: systemWelcomeStickers,
@@ -1707,7 +1775,9 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                               setNewRoleIcon('');
                               setNewRoleColor('#FFFFFF');
                               setSelectedRoleId(created.id);
-                              await notifySaved(`Created role "${created.name}".`);
+                              setAssignMembersDismissLabel('Skip for Now');
+                              setAssignMembersRole(created);
+                              await notifySaved(`Created role "${created.name}". Assign members now.`);
                             } catch (err) {
                               setBannerError(api.extractApiErrorMessage(err));
                             } finally {
@@ -1881,169 +1951,30 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         )}
                       </div>
 
-                      {/* Edit Role & Full 28-Permission Editor */}
+                      {/* Redesigned Edit Role & Permissions Panel */}
                       <div className="lg:col-span-7 space-y-3">
                         {selectedRole ? (
-                          (() => {
-                            const locked =
-                              selectedRole.slug === 'owner' ||
-                              (selectedRole.slug === 'admin' && !isOwner) ||
-                              !perms.manage_roles;
-                            const roleCount =
-                              typeof selectedRole.member_count === 'number'
-                                ? selectedRole.member_count
-                                : (roleMemberCounts[selectedRole.id] ?? 0);
-
-                            return (
-                              <>
-                                <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-4 space-y-3.5">
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div className="flex items-center gap-2.5 min-w-0">
-                                      <span
-                                        className="w-3.5 h-3.5 rounded-full shrink-0 border border-white/20"
-                                        style={{ backgroundColor: editRoleColor }}
-                                      />
-                                      <div className="min-w-0">
-                                        <div className="font-display text-sm font-bold text-white truncate">
-                                          Edit Role · {formatRoleDisplayName(selectedRole)}
-                                        </div>
-                                        <div className="text-[11px] text-[#A0A0A0] tabular-nums">
-                                          {roleCount} {roleCount === 1 ? 'member' : 'members'}
-                                          {selectedRole.slug === 'owner' ? ' · Full immutable control' : ''}
-                                        </div>
-                                      </div>
-                                    </div>
-                                    {!selectedRole.is_system && perms.manage_roles && (
-                                      <button
-                                        type="button"
-                                        disabled={saving}
-                                        onClick={async () => {
-                                          setSaving(true);
-                                          setBannerError(null);
-                                          try {
-                                            await api.deleteGroupRoleDef(effectiveGroup.id, selectedRole.id);
-                                            setSelectedRoleId(null);
-                                            await notifySaved('Custom role deleted.');
-                                          } catch (err) {
-                                            setBannerError(api.extractApiErrorMessage(err));
-                                          } finally {
-                                            setSaving(false);
-                                          }
-                                        }}
-                                        className="h-9 px-3 rounded-[12px] bg-[#1E1E1E] border border-[#303030] hover:border-white/40 text-white text-xs font-medium cursor-pointer disabled:opacity-45 shrink-0"
-                                      >
-                                        Delete Role
-                                      </button>
-                                    )}
-                                  </div>
-
-                                  {!locked && (
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                                      <div>
-                                        <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#A0A0A0] mb-1">
-                                          Role Name
-                                        </label>
-                                        <input
-                                          type="text"
-                                          value={editRoleName}
-                                          disabled={selectedRole.is_system}
-                                          onChange={(e) => {
-                                            setEditRoleName(e.target.value);
-                                            setEditRoleDirty(true);
-                                          }}
-                                          maxLength={32}
-                                          className="w-full h-10 rounded-[12px] bg-black border border-[#303030] px-3 text-sm text-white disabled:opacity-60 focus:outline-none focus:border-white"
-                                        />
-                                      </div>
-                                      <div>
-                                        <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#A0A0A0] mb-1">
-                                          HEX Color Code
-                                        </label>
-                                        <div className="flex items-center gap-2">
-                                          <input
-                                            type="text"
-                                            value={editRoleColor}
-                                            onChange={(e) => {
-                                              const raw = e.target.value.startsWith('#')
-                                                ? e.target.value
-                                                : `#${e.target.value}`;
-                                              setEditRoleColor(raw.slice(0, 7).toUpperCase());
-                                              setEditRoleDirty(true);
-                                            }}
-                                            placeholder="#FF2829"
-                                            maxLength={7}
-                                            className="flex-1 min-w-0 h-10 rounded-[12px] bg-black border border-[#303030] px-3 font-mono text-xs text-white focus:outline-none focus:border-white"
-                                          />
-                                          <button
-                                            type="button"
-                                            onClick={() => setEditRoleColorPickerOpen(true)}
-                                            className="h-10 px-3 rounded-[12px] bg-black border border-[#303030] hover:border-white/50 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer shrink-0"
-                                          >
-                                            <span
-                                              className="w-3.5 h-3.5 rounded-full border border-white/25"
-                                              style={{ backgroundColor: isValidHexColor(editRoleColor) ? editRoleColor : '#FFFFFF' }}
-                                            />
-                                            Picker
-                                          </button>
-                                        </div>
-                                      </div>
-                                    </div>
-                                  )}
-
-                                  {!locked && editRoleDirty && (
-                                    <div className="flex items-center justify-end gap-2 pt-1">
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setEditRoleName(formatRoleDisplayName(selectedRole));
-                                          setEditRoleColor(normalizeHexColor(selectedRole.color || '#FFFFFF', '#FFFFFF'));
-                                          setEditRolePerms({ ...(selectedRole.permissions ?? {}) });
-                                          setEditRoleDirty(false);
-                                        }}
-                                        className="h-9 px-4 rounded-[12px] bg-[#1E1E1E] border border-[#303030] text-xs font-semibold text-white cursor-pointer"
-                                      >
-                                        Cancel
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={saving}
-                                        onClick={async () => {
-                                          setSaving(true);
-                                          setBannerError(null);
-                                          try {
-                                            await api.updateGroupRoleDef(effectiveGroup.id, selectedRole.id, {
-                                              ...(!selectedRole.is_system ? { name: editRoleName.trim() } : {}),
-                                              color: normalizeHexColor(editRoleColor, '#FFFFFF'),
-                                              permissions: editRolePerms,
-                                            });
-                                            setEditRoleDirty(false);
-                                            await notifySaved(`Saved ${formatRoleDisplayName(selectedRole)}.`);
-                                          } catch (err) {
-                                            setBannerError(api.extractApiErrorMessage(err));
-                                          } finally {
-                                            setSaving(false);
-                                          }
-                                        }}
-                                        className="h-9 px-5 rounded-[12px] bg-white text-black text-xs font-bold cursor-pointer disabled:opacity-45"
-                                      >
-                                        {saving ? 'Saving...' : 'Save'}
-                                      </button>
-                                    </div>
-                                  )}
-                                </div>
-
-                                <PermissionsEditor
-                                  permissions={editRolePerms}
-                                  disabled={locked}
-                                  compact
-                                  onChange={(next) => {
-                                    setEditRolePerms(next);
-                                    setEditRoleDirty(true);
-                                  }}
-                                />
-                              </>
-                            );
-                          })()
+                          <EditRolePanel
+                            groupId={effectiveGroup.id}
+                            currentUserId={currentUserId}
+                            role={selectedRole}
+                            everyoneRole={everyoneRole}
+                            members={members}
+                            callerPermissions={perms}
+                            isOwner={isOwner}
+                            onOpenAssignMembers={(targetRole) => {
+                              setAssignMembersDismissLabel('Cancel');
+                              setAssignMembersRole(targetRole);
+                            }}
+                            onSaved={async (msg) => {
+                              await notifySaved(msg);
+                            }}
+                            onDeleted={async () => {
+                              setSelectedRoleId(null);
+                              await notifySaved('Custom role deleted.');
+                            }}
+                            onError={(msg) => setBannerError(msg)}
+                          />
                         ) : (
                           <div className="rounded-[20px] bg-[#151515] border border-[#303030] px-4 py-8 text-xs text-[#A0A0A0] text-center">
                             Select a role on the left or create a new role to edit its permissions.
@@ -3561,11 +3492,13 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                   <div className="min-w-0">
                                     <p className="text-xs font-semibold text-white truncate">
                                       {ch.channel_type === 'voice' ? ch.name : `#${ch.name}`}
+                                      {ch.is_archived ? ' (Archived)' : ''}
                                     </p>
                                     <p className="text-[11px] text-[#777777] truncate">
                                       {ch.channel_type}
                                       {ch.is_private ? ' · Private' : ''}
                                       {ch.is_readonly ? ' · Read-only' : ''}
+                                      {ch.is_archived ? ' · Archived' : ''}
                                       {ch.description ? ` · ${ch.description}` : ''}
                                     </p>
                                   </div>
@@ -3610,6 +3543,39 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                                           <Shield className="w-3.5 h-3.5" />
                                         </button>
                                       )}
+                                      <button
+                                        type="button"
+                                        disabled={saving}
+                                        aria-label={`${ch.is_archived ? 'Unarchive' : 'Archive'} ${ch.name}`}
+                                        title={ch.is_archived ? 'Unarchive channel' : 'Archive channel'}
+                                        onClick={async () => {
+                                          setSaving(true);
+                                          setBannerError(null);
+                                          try {
+                                            await api.archiveGroupChannel(
+                                              effectiveGroup.id,
+                                              ch.id,
+                                              !ch.is_archived
+                                            );
+                                            await notifySaved(
+                                              ch.is_archived
+                                                ? `Unarchived #${ch.name}.`
+                                                : `Archived #${ch.name}.`
+                                            );
+                                          } catch (err) {
+                                            setBannerError(api.extractApiErrorMessage(err));
+                                          } finally {
+                                            setSaving(false);
+                                          }
+                                        }}
+                                        className={`p-1.5 rounded-lg border cursor-pointer disabled:opacity-45 ${
+                                          ch.is_archived
+                                            ? 'bg-white text-black border-white'
+                                            : 'bg-black border-[#303030] text-neutral-300 hover:text-white'
+                                        }`}
+                                      >
+                                        <Archive className="w-3.5 h-3.5" />
+                                      </button>
                                       <button
                                         type="button"
                                         disabled={saving}
@@ -3796,193 +3762,40 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       )}
                     </div>
 
-                    <div className="space-y-2">
-                      <p className="px-1 text-xs font-semibold text-white">
-                        Expressions ({expressionsList.length})
-                      </p>
-                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                        {(perms.manage_community || perms.edit_group_info) && (
-                          <>
-                            <div className="px-4 py-3.5 flex items-center justify-between gap-3">
-                              <span className="text-sm font-medium text-white shrink-0">Type</span>
-                              <select
-                                value={newExprKind}
-                                onChange={(e) => setNewExprKind(e.target.value as 'emoji' | 'sticker' | 'icon')}
-                                className="bg-transparent text-sm text-[#A0A0A0] text-right focus:outline-none cursor-pointer"
-                              >
-                                <option value="emoji" className="bg-[#151515] text-white">Emoji</option>
-                                <option value="sticker" className="bg-[#151515] text-white">Sticker</option>
-                                <option value="icon" className="bg-[#151515] text-white">Custom Icon</option>
-                              </select>
-                            </div>
-                            <div className="px-4 py-3.5 flex items-center justify-between gap-3">
-                              <span className="text-sm font-medium text-white shrink-0">Name</span>
-                              <input
-                                type="text"
-                                value={newExprName}
-                                onChange={(e) => setNewExprName(e.target.value)}
-                                placeholder="Short name"
-                                className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
-                              />
-                            </div>
-                            <div className="px-4 py-3.5 flex items-center justify-between gap-3">
-                              <span className="text-sm font-medium text-white shrink-0">Image URL</span>
-                              <input
-                                type="url"
-                                value={newExprUrl}
-                                onChange={(e) => setNewExprUrl(e.target.value)}
-                                placeholder="https://..."
-                                className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
-                              />
-                            </div>
-                            <div className="p-3.5">
-                              <button
-                                type="button"
-                                disabled={saving || !newExprName.trim() || !newExprUrl.trim()}
-                                onClick={async () => {
-                                  setSaving(true);
-                                  try {
-                                    await api.createCommunityExpression(effectiveGroup.id, {
-                                      kind: newExprKind,
-                                      name: newExprName.trim(),
-                                      media_url: newExprUrl.trim(),
-                                    });
-                                    setNewExprName('');
-                                    setNewExprUrl('');
-                                    await notifySaved('Expression added.');
-                                  } catch (err) {
-                                    setBannerError(api.extractApiErrorMessage(err));
-                                  } finally {
-                                    setSaving(false);
-                                  }
-                                }}
-                                className="w-full min-h-[44px] px-4 rounded-[16px] bg-white text-black text-sm font-bold cursor-pointer disabled:opacity-45"
-                              >
-                                + Add Expression
-                              </button>
-                            </div>
-                          </>
-                        )}
-                        <div className="p-4">
-                          {expressionsList.length === 0 ? (
-                            <p className="text-xs text-[#A0A0A0] text-center py-2">No custom expressions added yet.</p>
-                          ) : (
-                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                              {expressionsList.map((expr) => (
-                                <div
-                                  key={expr.id}
-                                  className="p-2.5 rounded-[14px] bg-[#1E1E1E] border border-[#303030] flex items-center gap-2"
-                                >
-                                  <img
-                                    src={expr.media_url}
-                                    alt={expr.name}
-                                    referrerPolicy="no-referrer"
-                                    className="w-8 h-8 rounded-lg object-cover shrink-0"
-                                  />
-                                  <div className="min-w-0 flex-1">
-                                    <p className="text-xs font-semibold text-white truncate">{expr.name}</p>
-                                    <p className="text-[10px] text-[#A0A0A0] uppercase">{expr.kind}</p>
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </div>
+                    <ExpressionsPanel
+                      groupId={effectiveGroup.id}
+                      mode="all"
+                      expressions={expressionsList}
+                      canManage={Boolean(perms.manage_community || perms.edit_group_info)}
+                      onChanged={async (notice) => {
+                        await notifySaved(notice);
+                      }}
+                      onError={(err) => setBannerError(err)}
+                    />
                   </div>
                 )}
 
                 {/* SECURITY */}
                 {section === 'security' && (
-                  <div className="space-y-5">
-                    <div className="px-1">
-                      <h3 className="font-display text-base font-bold text-white">
-                        Security & Join Protection
-                      </h3>
-                      <p className="text-xs text-[#A0A0A0] mt-0.5 leading-relaxed">
-                        Protect your community from raids, spam accounts, and suspicious joins.
-                      </p>
-                    </div>
-                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                      <label className="px-4 py-3.5 flex items-center justify-between gap-3">
-                        <span className="text-sm font-medium text-white shrink-0">Verification Level</span>
-                        <span className="flex items-center gap-1 min-w-0">
-                          <select
-                            aria-label="Verification Level"
-                            value={securityVerification}
-                            disabled={!perms.manage_security && !perms.manage_group_settings}
-                            onChange={(e) =>
-                              setSecurityVerification(e.target.value as 'none' | 'low' | 'medium' | 'high')
-                            }
-                            className="appearance-none bg-transparent text-xs font-medium text-[#A0A0A0] text-right focus:outline-none cursor-pointer disabled:opacity-60 max-w-[190px] truncate"
-                          >
-                            <option value="none" className="bg-[#151515] text-white">None — Open instantly</option>
-                            <option value="low" className="bg-[#151515] text-white">Low — Verified email</option>
-                            <option value="medium" className="bg-[#151515] text-white">Medium — 5 min account</option>
-                            <option value="high" className="bg-[#151515] text-white">High — Manual approval</option>
-                          </select>
-                          <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0 pointer-events-none" />
-                        </span>
-                      </label>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={securityJoinProtection}
-                        disabled={!perms.manage_security && !perms.manage_group_settings}
-                        onClick={() => setSecurityJoinProtection((v) => !v)}
-                        className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[#1E1E1E] transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        <div>
-                          <p className="text-sm font-medium text-white">Join Protection Mode</p>
-                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">Rate-limit sudden join spikes</p>
-                        </div>
-                        <span
-                          className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition-colors ${
-                            securityJoinProtection ? 'bg-white justify-end' : 'bg-[#1E1E1E] border border-[#303030] justify-start'
-                          }`}
-                        >
-                          <span className={`w-5 h-5 rounded-full ${securityJoinProtection ? 'bg-black' : 'bg-[#A0A0A0]'}`} />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={securitySuspiciousAlerts}
-                        disabled={!perms.manage_security && !perms.manage_group_settings}
-                        onClick={() => setSecuritySuspiciousAlerts((v) => !v)}
-                        className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[#1E1E1E] transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        <div>
-                          <p className="text-sm font-medium text-white">Suspicious Activity Alerts</p>
-                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">Flag repeat spam or unusual moderation events</p>
-                        </div>
-                        <span
-                          className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition-colors ${
-                            securitySuspiciousAlerts ? 'bg-white justify-end' : 'bg-[#1E1E1E] border border-[#303030] justify-start'
-                          }`}
-                        >
-                          <span className={`w-5 h-5 rounded-full ${securitySuspiciousAlerts ? 'bg-black' : 'bg-[#A0A0A0]'}`} />
-                        </span>
-                      </button>
-                    </div>
-                    {(perms.manage_security || perms.manage_group_settings) && (
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() =>
-                          void handlePatchSettings({
-                            security_verification_level: securityVerification,
-                            security_join_protection: securityJoinProtection,
-                            security_suspicious_alerts: securitySuspiciousAlerts,
-                          })
-                        }
-                        className="w-full min-h-[46px] px-4 rounded-[18px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer disabled:opacity-50"
-                      >
-                        Save Security Settings
-                      </button>
-                    )}
-                  </div>
+                  <SecurityPanel
+                    groupId={effectiveGroup.id}
+                    verificationLevel={securityVerification}
+                    setVerificationLevel={setSecurityVerification}
+                    joinProtection={securityJoinProtection}
+                    setJoinProtection={setSecurityJoinProtection}
+                    suspiciousAlerts={securitySuspiciousAlerts}
+                    setSuspiciousAlerts={setSecuritySuspiciousAlerts}
+                    canManage={Boolean(isOwner || perms.manage_security || perms.manage_group_settings)}
+                    saving={saving}
+                    alerts={securityAlertsList}
+                    onSaveSettings={async (payload, msg) => {
+                      await handlePatchSettings(payload, msg);
+                    }}
+                    onAlertUpdated={async (notice) => {
+                      await notifySaved(notice);
+                    }}
+                    onError={(msg) => setBannerError(msg)}
+                  />
                 )}
 
                 {/* COMMUNITY */}
@@ -4073,356 +3886,70 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                 {/* 7. MODERATION & AUTOMOD */}
                 {section === 'moderation' && (
                   <div className="space-y-5">
-                    <div className="px-1">
-                      <h3 className="font-display text-base font-bold text-white">
-                        Moderation & AutoMod
-                      </h3>
-                      <p className="text-xs text-[#A0A0A0] mt-0.5 leading-relaxed">
-                        Configure AutoMod filters, banned accounts, mutes, and reported messages.
-                      </p>
-                    </div>
+                    <AutoModPanel
+                      enabled={automodEnabled}
+                      setEnabled={setAutomodEnabled}
+                      antiSpam={automodAntiSpam}
+                      setAntiSpam={setAutomodAntiSpam}
+                      blockedWordsInput={automodBlockedWordsInput}
+                      setBlockedWordsInput={setAutomodBlockedWordsInput}
+                      config={automodConfig}
+                      setConfig={setAutomodConfig}
+                      canManage={Boolean(canManageAutoMod)}
+                      saving={saving}
+                      onSave={async () => {
+                        await handlePatchSettings(
+                          {
+                            automod_enabled: automodEnabled,
+                            automod_anti_spam: automodAntiSpam,
+                            automod_blocked_words: automodBlockedWordsInput
+                              .split(',')
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                            automod_config: automodConfig,
+                          },
+                          'AutoMod rules saved.'
+                        );
+                      }}
+                    />
 
-                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={automodEnabled}
-                        disabled={!perms.manage_automod && !perms.manage_group_settings}
-                        onClick={() => setAutomodEnabled((v) => !v)}
-                        className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[#1E1E1E] transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        <div>
-                          <p className="text-sm font-medium text-white">Enable AutoMod</p>
-                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">Automatically screen blocked words</p>
-                        </div>
-                        <span
-                          className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition-colors ${
-                            automodEnabled ? 'bg-white justify-end' : 'bg-[#1E1E1E] border border-[#303030] justify-start'
-                          }`}
-                        >
-                          <span className={`w-5 h-5 rounded-full ${automodEnabled ? 'bg-black' : 'bg-[#A0A0A0]'}`} />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={automodAntiSpam}
-                        disabled={!perms.manage_automod && !perms.manage_group_settings}
-                        onClick={() => setAutomodAntiSpam((v) => !v)}
-                        className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[#1E1E1E] transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        <div>
-                          <p className="text-sm font-medium text-white">Anti-Spam Protection</p>
-                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">Throttle repeated rapid messages</p>
-                        </div>
-                        <span
-                          className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition-colors ${
-                            automodAntiSpam ? 'bg-white justify-end' : 'bg-[#1E1E1E] border border-[#303030] justify-start'
-                          }`}
-                        >
-                          <span className={`w-5 h-5 rounded-full ${automodAntiSpam ? 'bg-black' : 'bg-[#A0A0A0]'}`} />
-                        </span>
-                      </button>
-                      <div className="p-4 space-y-3">
-                        <div>
-                          <label className="block text-xs font-semibold text-[#A0A0A0] mb-1.5">
-                            Blocked Words (comma separated)
-                          </label>
-                          <input
-                            type="text"
-                            value={automodBlockedWordsInput}
-                            disabled={!perms.manage_automod && !perms.manage_group_settings}
-                            onChange={(e) => setAutomodBlockedWordsInput(e.target.value)}
-                            placeholder="spam, scam, phishing"
-                            className="w-full min-h-[44px] px-3.5 rounded-[14px] bg-black border border-[#303030] text-sm text-white placeholder:text-[#A0A0A0]/60 focus:outline-none focus:border-white/40"
-                          />
-                        </div>
-                        {(perms.manage_automod || perms.manage_group_settings) && (
-                          <button
-                            type="button"
-                            disabled={saving}
-                            onClick={() =>
-                              void handlePatchSettings({
-                                automod_enabled: automodEnabled,
-                                automod_anti_spam: automodAntiSpam,
-                                automod_blocked_words: automodBlockedWordsInput
-                                  .split(',')
-                                  .map((s) => s.trim())
-                                  .filter(Boolean),
-                              })
-                            }
-                            className="w-full min-h-[44px] px-4 rounded-[16px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer disabled:opacity-50"
-                          >
-                            Save AutoMod
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="space-y-2">
-                      <p className="text-xs font-semibold text-white px-1">
-                        Banned Users ({bansList.length})
-                      </p>
-                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                        {bansList.length === 0 ? (
-                          <p className="px-4 py-5 text-xs text-[#A0A0A0] text-center">
-                            No banned users in this group.
-                          </p>
-                        ) : (
-                          bansList.map((ban) => (
-                            <div
-                              key={ban.id}
-                              className="px-4 py-3.5 flex items-center justify-between gap-3"
-                            >
-                              <div className="min-w-0">
-                                <p className="text-sm font-medium text-white truncate">
-                                  {ban.profile?.display_name || ban.user_id}
-                                </p>
-                                <p className="text-[11px] text-[#A0A0A0] truncate mt-0.5">
-                                  {ban.reason || 'No reason provided'}
-                                </p>
-                              </div>
-                              {perms.ban_members && (
-                                <button
-                                  type="button"
-                                  disabled={saving}
-                                  onClick={async () => {
-                                    setSaving(true);
-                                    setBannerError(null);
-                                    try {
-                                      await api.unbanGroupMember(effectiveGroup.id, ban.user_id);
-                                      await notifySaved('User unbanned.');
-                                    } catch (err) {
-                                      setBannerError(api.extractApiErrorMessage(err));
-                                    } finally {
-                                      setSaving(false);
-                                    }
-                                  }}
-                                  className="h-9 px-3.5 rounded-full bg-[#1E1E1E] hover:bg-white border border-[#303030] text-xs font-semibold text-white hover:text-black cursor-pointer disabled:opacity-45 transition-colors"
-                                >
-                                  Unban
-                                </button>
-                              )}
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="space-y-2">
-                      <p className="text-xs font-semibold text-white px-1">
-                        Active Mutes ({mutedMembers.length})
-                      </p>
-                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                        {mutedMembers.length === 0 ? (
-                          <p className="px-4 py-5 text-xs text-[#A0A0A0] text-center">
-                            No members currently muted.
-                          </p>
-                        ) : (
-                          mutedMembers.map((m) => (
-                            <div
-                              key={m.user_id}
-                              className="px-4 py-3.5 flex items-center justify-between gap-3"
-                            >
-                              <div className="min-w-0">
-                                <p className="text-sm font-medium text-white truncate">
-                                  {m.profile?.display_name || 'Player'}
-                                </p>
-                                <p className="text-[11px] text-[#A0A0A0] truncate mt-0.5">
-                                  Until {new Date(m.muted_until!).toLocaleString()}
-                                </p>
-                              </div>
-                              {perms.mute_members && (
-                                <button
-                                  type="button"
-                                  disabled={saving}
-                                  onClick={async () => {
-                                    setSaving(true);
-                                    setBannerError(null);
-                                    try {
-                                      await api.muteGroupMember(effectiveGroup.id, m.user_id, 0);
-                                      await notifySaved('Mute lifted.');
-                                    } catch (err) {
-                                      setBannerError(api.extractApiErrorMessage(err));
-                                    } finally {
-                                      setSaving(false);
-                                    }
-                                  }}
-                                  className="h-9 px-3.5 rounded-full bg-[#1E1E1E] hover:bg-white border border-[#303030] text-xs font-semibold text-white hover:text-black cursor-pointer disabled:opacity-45 transition-colors"
-                                >
-                                  Unmute
-                                </button>
-                              )}
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="space-y-2">
-                      <p className="text-xs font-semibold text-white px-1">
-                        Reported Messages & Users ({reportsList.length})
-                      </p>
-                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                        {reportsList.length === 0 ? (
-                          <p className="px-4 py-5 text-xs text-[#A0A0A0] text-center">
-                            No reports queued for this group.
-                          </p>
-                        ) : (
-                          reportsList.map((rep) => (
-                            <div
-                              key={rep.id}
-                              className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
-                            >
-                              <div className="min-w-0">
-                                <p className="text-sm font-medium text-white truncate">
-                                  {rep.reason}
-                                </p>
-                                <p className="text-[11px] text-[#A0A0A0] truncate mt-0.5">
-                                  Status: {rep.status} · By {rep.reporter?.display_name || 'Member'}
-                                </p>
-                              </div>
-                              {rep.status !== 'resolved' && perms.manage_messages && (
-                                <button
-                                  type="button"
-                                  disabled={saving}
-                                  onClick={async () => {
-                                    setSaving(true);
-                                    setBannerError(null);
-                                    try {
-                                      await api.resolveGroupReport(
-                                        effectiveGroup.id,
-                                        rep.id,
-                                        'resolved',
-                                        'Resolved by group moderation'
-                                      );
-                                      await notifySaved('Report marked resolved.');
-                                    } catch (err) {
-                                      setBannerError(api.extractApiErrorMessage(err));
-                                    } finally {
-                                      setSaving(false);
-                                    }
-                                  }}
-                                  className="h-9 px-3.5 rounded-full bg-white hover:bg-neutral-200 text-black text-xs font-bold cursor-pointer disabled:opacity-45"
-                                >
-                                  Resolve
-                                </button>
-                              )}
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    </div>
+                    <ModerationQueuePanel
+                      groupId={effectiveGroup.id}
+                      reports={reportsList}
+                      bans={bansList}
+                      mutedMembers={mutedMembers}
+                      canManageMessages={Boolean(isOwner || perms.manage_messages)}
+                      canBan={Boolean(isOwner || perms.ban_members)}
+                      canMute={Boolean(isOwner || perms.mute_members)}
+                      saving={saving}
+                      onActionDone={async (notice) => {
+                        await notifySaved(notice);
+                      }}
+                      onError={(err) => setBannerError(err)}
+                    />
                   </div>
                 )}
 
-                {/* 8. NOTIFICATIONS */}
+                {/* 8. NOTIFICATIONS & VOICE ALERTS */}
                 {section === 'notifications' && (
-                  <div className="space-y-5">
-                    <div className="px-1">
-                      <h3 className="text-xs font-semibold text-white">
-                        My Notification Level
-                      </h3>
-                      <p className="text-[11px] text-[#A0A0A0] mt-0.5">
-                        Configure your personal alert preference for this server.
-                      </p>
-                    </div>
-
-                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                      {(
-                        [
-                          { id: 'all', label: 'All Messages' },
-                          { id: 'mentions', label: 'Mentions Only' },
-                          { id: 'mute', label: 'Muted' },
-                        ] as const
-                      ).map((opt) => {
-                        const selected = (myMember?.notify_level || 'all') === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            disabled={saving}
-                            onClick={async () => {
-                              setSaving(true);
-                              setBannerError(null);
-                              try {
-                                await api.patchGroupMember(effectiveGroup.id, currentUserId, {
-                                  notify_level: opt.id,
-                                });
-                                await notifySaved(`Your notification preference set to ${opt.label}.`);
-                              } catch (err) {
-                                setBannerError(api.extractApiErrorMessage(err));
-                              } finally {
-                                setSaving(false);
-                              }
-                            }}
-                            className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#1E1E1E]/60 cursor-pointer disabled:opacity-45"
-                          >
-                            <span className="text-sm font-medium text-white">{opt.label}</span>
-                            <span
-                              className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 ${
-                                selected ? 'border-white' : 'border-[#505050]'
-                              }`}
-                            >
-                              {selected && <span className="w-2.5 h-2.5 rounded-full bg-white" />}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {perms.manage_group_settings && (
-                      <div className="space-y-2">
-                        <p className="px-1 text-xs font-semibold text-white">
-                          Community Default Notifications
-                        </p>
-                        <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
-                            <span className="text-sm font-medium text-white shrink-0">Default Alerts</span>
-                            <select
-                              value={defaultNotifications}
-                              onChange={(e) =>
-                                setDefaultNotifications(e.target.value as 'all' | 'mentions' | 'none')
-                              }
-                              className="bg-transparent text-sm text-[#A0A0A0] text-right focus:outline-none cursor-pointer"
-                            >
-                              <option value="all" className="bg-[#151515] text-white">All Messages</option>
-                              <option value="mentions" className="bg-[#151515] text-white">Mentions Only</option>
-                              <option value="none" className="bg-[#151515] text-white">Muted by Default</option>
-                            </select>
-                          </div>
-                          <label className="px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer">
-                            <span className="text-sm font-medium text-white">Enable Group Voice Room</span>
-                            <span className="relative inline-flex items-center shrink-0">
-                              <input
-                                type="checkbox"
-                                checked={voiceEnabled}
-                                onChange={(e) => setVoiceEnabled(e.target.checked)}
-                                className="sr-only peer"
-                              />
-                              <span className="w-11 h-6 rounded-full bg-[#303030] peer-checked:bg-white transition-colors" />
-                              <span className="absolute left-0.5 top-0.5 w-5 h-5 rounded-full bg-[#A0A0A0] peer-checked:bg-black peer-checked:translate-x-5 transition-transform" />
-                            </span>
-                          </label>
-                          <div className="p-3.5">
-                            <button
-                              type="button"
-                              disabled={saving}
-                              onClick={() =>
-                                void handlePatchSettings({
-                                  default_notifications: defaultNotifications,
-                                  voice_room_enabled: voiceEnabled,
-                                })
-                              }
-                              className="w-full min-h-[44px] px-4 rounded-[16px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer"
-                            >
-                              Save Notification Defaults
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                  <NotificationsAndVoicePrefsPanel
+                    groupId={effectiveGroup.id}
+                    myMember={myMember}
+                    speechAlertsConfig={speechAlertsConfig}
+                    setSpeechAlertsConfig={setSpeechAlertsConfig}
+                    defaultNotifications={defaultNotifications}
+                    setDefaultNotifications={setDefaultNotifications}
+                    voiceEnabled={voiceEnabled}
+                    setVoiceEnabled={setVoiceEnabled}
+                    canManageServer={Boolean(isOwner || perms.manage_group_settings)}
+                    onSaveServerDefaults={async (payload, msg) => {
+                      await handlePatchSettings(payload, msg);
+                    }}
+                    onUpdated={async (msg) => {
+                      await notifySaved(msg);
+                    }}
+                    onError={(err) => setBannerError(err)}
+                  />
                 )}
 
                 {/* 9. PRIVACY & SECURITY */}
@@ -4529,6 +4056,42 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         </select>
                       </div>
 
+                      <label className={`px-4 py-3.5 flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
+                        <div>
+                          <p className="text-sm font-medium text-white">Allow Direct Messages from Server Members</p>
+                          <p className="text-xs text-[#A0A0A0] mt-0.5">Let non-friend members start a DM from member profiles</p>
+                        </div>
+                        <span className="relative inline-flex items-center shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={allowDirectMessages}
+                            disabled={!perms.manage_group_settings}
+                            onChange={(e) => setAllowDirectMessages(e.target.checked)}
+                            className="sr-only peer"
+                          />
+                          <span className="w-11 h-6 rounded-full bg-[#303030] peer-checked:bg-white transition-colors" />
+                          <span className="absolute left-0.5 top-0.5 w-5 h-5 rounded-full bg-[#A0A0A0] peer-checked:bg-black peer-checked:translate-x-5 transition-transform" />
+                        </span>
+                      </label>
+
+                      <label className={`px-4 py-3.5 flex items-center justify-between gap-3 ${perms.manage_group_settings ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
+                        <div>
+                          <p className="text-sm font-medium text-white">Route Non-Friend DMs to Message Requests</p>
+                          <p className="text-xs text-[#A0A0A0] mt-0.5">Require recipient acceptance before opening a DM thread</p>
+                        </div>
+                        <span className="relative inline-flex items-center shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={allowMessageRequests}
+                            disabled={!perms.manage_group_settings}
+                            onChange={(e) => setAllowMessageRequests(e.target.checked)}
+                            className="sr-only peer"
+                          />
+                          <span className="w-11 h-6 rounded-full bg-[#303030] peer-checked:bg-white transition-colors" />
+                          <span className="absolute left-0.5 top-0.5 w-5 h-5 rounded-full bg-[#A0A0A0] peer-checked:bg-black peer-checked:translate-x-5 transition-transform" />
+                        </span>
+                      </label>
+
                       <div className="px-4 py-3.5 flex items-center justify-between gap-3">
                         <span className="text-sm font-medium text-white shrink-0">Slowmode Cooldown</span>
                         <select
@@ -4564,6 +4127,8 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                             require_approval: requireApproval,
                             privacy_level: privacyLevel,
                             announcements_only: announcementsOnly,
+                            allow_direct_messages: allowDirectMessages,
+                            allow_message_requests: allowMessageRequests,
                             slowmode_seconds: slowmodeSeconds,
                           })
                         }
@@ -4919,194 +4484,46 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
 
                 {/* EMOJI & STICKERS */}
                 {(section === 'emoji' || section === 'stickers') && (
-                  <div className="space-y-5">
-                    <div className="px-1">
-                      <h3 className="font-display text-base font-bold text-white">
-                        {section === 'emoji' ? 'Custom Emoji' : 'Custom Stickers'}
-                      </h3>
-                      <p className="text-xs text-[#A0A0A0] mt-0.5 leading-relaxed">
-                        Manage custom {section === 'emoji' ? 'emojis' : 'stickers'} available in this community.
-                      </p>
-                    </div>
-                    {(isOwner || perms.manage_community || perms.edit_group_info) && (
-                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                        <div className="px-4 py-3.5 flex items-center justify-between gap-3">
-                          <span className="text-sm font-medium text-white shrink-0">
-                            {section === 'emoji' ? 'Emoji Name' : 'Sticker Name'}
-                          </span>
-                          <input
-                            type="text"
-                            value={newExprName}
-                            onChange={(e) => setNewExprName(e.target.value)}
-                            placeholder={section === 'emoji' ? 'e.g. wave' : 'e.g. gg'}
-                            className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
-                          />
-                        </div>
-                        <div className="px-4 py-3.5 flex items-center justify-between gap-3">
-                          <span className="text-sm font-medium text-white shrink-0">Image URL</span>
-                          <input
-                            type="url"
-                            value={newExprUrl}
-                            onChange={(e) => setNewExprUrl(e.target.value)}
-                            placeholder="https://..."
-                            className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
-                          />
-                        </div>
-                        <div className="p-3.5">
-                          <button
-                            type="button"
-                            disabled={saving || !newExprName.trim() || !newExprUrl.trim()}
-                            onClick={async () => {
-                              setSaving(true);
-                              setBannerError(null);
-                              try {
-                                await api.createCommunityExpression(effectiveGroup.id, {
-                                  kind: section === 'emoji' ? 'emoji' : 'sticker',
-                                  name: newExprName.trim(),
-                                  media_url: newExprUrl.trim(),
-                                });
-                                setNewExprName('');
-                                setNewExprUrl('');
-                                await notifySaved(section === 'emoji' ? 'Emoji added.' : 'Sticker added.');
-                              } catch (err) {
-                                setBannerError(api.extractApiErrorMessage(err));
-                              } finally {
-                                setSaving(false);
-                              }
-                            }}
-                            className="w-full min-h-[44px] px-4 rounded-[16px] bg-white hover:bg-neutral-200 text-black text-sm font-bold cursor-pointer disabled:opacity-45"
-                          >
-                            + Add {section === 'emoji' ? 'Emoji' : 'Sticker'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-4">
-                      {expressionsList.filter((e) => e.kind === (section === 'emoji' ? 'emoji' : 'sticker')).length === 0 ? (
-                        <p className="text-xs text-[#A0A0A0] text-center py-4">
-                          No custom {section === 'emoji' ? 'emojis' : 'stickers'} uploaded yet.
-                        </p>
-                      ) : (
-                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                          {expressionsList
-                            .filter((e) => e.kind === (section === 'emoji' ? 'emoji' : 'sticker'))
-                            .map((expr) => (
-                              <div
-                                key={expr.id}
-                                className="p-2.5 rounded-[16px] bg-[#1E1E1E] border border-[#303030] flex items-center gap-2.5"
-                              >
-                                <img
-                                  src={expr.media_url}
-                                  alt={expr.name}
-                                  referrerPolicy="no-referrer"
-                                  className="w-9 h-9 rounded-lg object-cover shrink-0"
-                                />
-                                <p className="text-xs font-medium text-white truncate flex-1">{expr.name}</p>
-                                {(isOwner || perms.manage_community) && (
-                                  <button
-                                    type="button"
-                                    aria-label={`Delete ${expr.name}`}
-                                    onClick={async () => {
-                                      setSaving(true);
-                                      try {
-                                        await api.deleteCommunityExpression(effectiveGroup.id, expr.id);
-                                        await notifySaved('Expression removed.');
-                                      } catch (err) {
-                                        setBannerError(api.extractApiErrorMessage(err));
-                                      } finally {
-                                        setSaving(false);
-                                      }
-                                    }}
-                                    className="text-[#A0A0A0] hover:text-white cursor-pointer"
-                                  >
-                                    <Trash2 className="w-4 h-4" />
-                                  </button>
-                                )}
-                              </div>
-                            ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
+                  <ExpressionsPanel
+                    groupId={effectiveGroup.id}
+                    mode={section === 'emoji' ? 'emoji' : 'sticker'}
+                    expressions={expressionsList}
+                    canManage={Boolean(isOwner || perms.manage_community || perms.edit_group_info)}
+                    onChanged={async (notice) => {
+                      await notifySaved(notice);
+                    }}
+                    onError={(err) => setBannerError(err)}
+                  />
                 )}
 
                 {/* AUTOMOD */}
                 {section === 'automod' && (
-                  <div className="space-y-4">
-                    <div>
-                      <h3 className="font-display text-lg font-bold text-white">AutoMod</h3>
-                      <p className="text-xs text-[#A0A0A0] mt-0.5">
-                        Automatically filter spam, scams, and blocked terms before they disrupt chat.
-                      </p>
-                    </div>
-                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={automodEnabled}
-                        disabled={!canManageAutoMod}
-                        onClick={() => setAutomodEnabled((v) => !v)}
-                        className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer disabled:opacity-50"
-                      >
-                        <div>
-                          <p className="text-[15px] font-medium text-white">Enable AutoMod</p>
-                          <p className="text-xs text-[#A0A0A0]">Screen messages for blocked words</p>
-                        </div>
-                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${automodEnabled ? 'bg-white justify-end' : 'bg-[#1E1E1E] justify-start'}`}>
-                          <span className={`w-6 h-6 rounded-full ${automodEnabled ? 'bg-black' : 'bg-neutral-400'}`} />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={automodAntiSpam}
-                        disabled={!canManageAutoMod}
-                        onClick={() => setAutomodAntiSpam((v) => !v)}
-                        className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer disabled:opacity-50"
-                      >
-                        <div>
-                          <p className="text-[15px] font-medium text-white">Anti-Spam Protection</p>
-                          <p className="text-xs text-[#A0A0A0]">Throttle repeated rapid messages</p>
-                        </div>
-                        <span className={`w-12 h-7 rounded-full p-0.5 flex items-center transition-colors ${automodAntiSpam ? 'bg-white justify-end' : 'bg-[#1E1E1E] justify-start'}`}>
-                          <span className={`w-6 h-6 rounded-full ${automodAntiSpam ? 'bg-black' : 'bg-neutral-400'}`} />
-                        </span>
-                      </button>
-                      <div className="p-4 space-y-3">
-                        <label className="block text-xs text-[#A0A0A0]">Blocked Words (comma separated)</label>
-                        <input
-                          type="text"
-                          value={automodBlockedWordsInput}
-                          disabled={!canManageAutoMod}
-                          onChange={(e) => setAutomodBlockedWordsInput(e.target.value)}
-                          placeholder="spam, scam, phishing"
-                          className="w-full h-11 px-4 rounded-[14px] bg-[#1E1E1E] text-sm text-white placeholder:text-neutral-500"
-                        />
-                        {canManageAutoMod && (
-                          <button
-                            type="button"
-                            disabled={saving}
-                            onClick={() =>
-                              void handlePatchSettings(
-                                {
-                                  automod_enabled: automodEnabled,
-                                  automod_anti_spam: automodAntiSpam,
-                                  automod_blocked_words: automodBlockedWordsInput
-                                    .split(',')
-                                    .map((s) => s.trim())
-                                    .filter(Boolean),
-                                },
-                                'AutoMod settings saved.'
-                              )
-                            }
-                            className="h-10 px-5 rounded-full bg-white text-black text-xs font-semibold cursor-pointer disabled:opacity-50"
-                          >
-                            {saving ? 'Saving...' : 'Save AutoMod'}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
+                  <AutoModPanel
+                    enabled={automodEnabled}
+                    setEnabled={setAutomodEnabled}
+                    antiSpam={automodAntiSpam}
+                    setAntiSpam={setAutomodAntiSpam}
+                    blockedWordsInput={automodBlockedWordsInput}
+                    setBlockedWordsInput={setAutomodBlockedWordsInput}
+                    config={automodConfig}
+                    setConfig={setAutomodConfig}
+                    canManage={Boolean(canManageAutoMod)}
+                    saving={saving}
+                    onSave={async () => {
+                      await handlePatchSettings(
+                        {
+                          automod_enabled: automodEnabled,
+                          automod_anti_spam: automodAntiSpam,
+                          automod_blocked_words: automodBlockedWordsInput
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                          automod_config: automodConfig,
+                        },
+                        'AutoMod settings saved.'
+                      );
+                    }}
+                  />
                 )}
 
                 {/* BANS */}
@@ -5199,35 +4616,26 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
 
                 {/* WELCOME SCREEN */}
                 {section === 'welcome_screen' && (
-                  <div className="space-y-4">
-                    <div>
-                      <h3 className="font-display text-lg font-bold text-white">Welcome Screen</h3>
-                      <p className="text-xs text-[#A0A0A0] mt-0.5">
-                        Greeting message shown to new members arriving in your community.
-                      </p>
-                    </div>
-                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-5 space-y-4">
-                      <textarea
-                        rows={4}
-                        maxLength={500}
-                        value={welcomeMessage}
-                        disabled={!canEditCommunity}
-                        onChange={(e) => setWelcomeMessage(e.target.value)}
-                        placeholder="Welcome to our community! Pick a channel to start chatting."
-                        className="w-full p-4 rounded-[16px] bg-[#1E1E1E] text-sm text-white placeholder:text-neutral-500 resize-none"
-                      />
-                      {canEditCommunity && (
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() => void handlePatchSettings({ welcome_message: welcomeMessage.trim() }, 'Welcome screen saved.')}
-                          className="h-11 px-5 rounded-full bg-white text-black text-sm font-semibold cursor-pointer disabled:opacity-50"
-                        >
-                          {saving ? 'Saving...' : 'Save Welcome Screen'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
+                  <WelcomeScreenPanel
+                    welcomeMessage={welcomeMessage}
+                    setWelcomeMessage={setWelcomeMessage}
+                    welcomeTemplates={welcomeTemplates}
+                    setWelcomeTemplates={setWelcomeTemplates}
+                    welcomeRandomEnabled={welcomeRandomEnabled}
+                    setWelcomeRandomEnabled={setWelcomeRandomEnabled}
+                    canEdit={Boolean(canEditCommunity)}
+                    saving={saving}
+                    onSave={async () => {
+                      await handlePatchSettings(
+                        {
+                          welcome_message: welcomeMessage.trim(),
+                          welcome_templates: welcomeTemplates,
+                          welcome_random_enabled: welcomeRandomEnabled,
+                        },
+                        'Welcome screen & templates saved.'
+                      );
+                    }}
+                  />
                 )}
 
                 {/* DISCOVERY */}
@@ -5331,6 +4739,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
           </motion.div>
         </motion.div>
       )}
+      </AnimatePresence>
       {roleWizardOpen && effectiveGroup && (
         <RoleCreationWizard
           open={roleWizardOpen}
@@ -5338,7 +4747,23 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
           onSubmit={async (payload) => {
             const created = await api.createCustomGroupRole(effectiveGroup.id, payload);
             setSelectedRoleId(created.id);
-            await notifySaved(`Created role "${created.name}".`);
+            setAssignMembersDismissLabel('Skip for Now');
+            setAssignMembersRole(created);
+            await notifySaved(`Created role "${created.name}". Assign members now.`);
+          }}
+        />
+      )}
+      {assignMembersRole && effectiveGroup && (
+        <AssignMembersModal
+          open={Boolean(assignMembersRole)}
+          onClose={() => setAssignMembersRole(null)}
+          groupId={effectiveGroup.id}
+          role={assignMembersRole}
+          members={members}
+          reducedMotion={reducedMotion}
+          dismissLabel={assignMembersDismissLabel}
+          onAssigned={async (count) => {
+            await notifySaved(`Assigned "${assignMembersRole.name}" to ${count} member${count === 1 ? '' : 's'}.`);
           }}
         />
       )}
@@ -5349,16 +4774,6 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
         onClose={() => setNewRoleColorPickerOpen(false)}
         onSave={(hex) => setNewRoleColor(hex)}
       />
-      <CompactHexColorPicker
-        open={editRoleColorPickerOpen}
-        value={isValidHexColor(editRoleColor) ? editRoleColor : '#FFFFFF'}
-        previewName={editRoleName.trim() || 'Role'}
-        onClose={() => setEditRoleColorPickerOpen(false)}
-        onSave={(hex) => {
-          setEditRoleColor(hex);
-          setEditRoleDirty(true);
-        }}
-      />
-    </AnimatePresence>
+    </>
   );
 };

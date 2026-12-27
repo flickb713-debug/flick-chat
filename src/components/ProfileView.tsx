@@ -403,7 +403,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const reduced = motionPrefs.reducedMotion;
   const trimmedBio = (profile.bio ?? '').trim();
-  const effectiveCoins = coins ?? profile.coins ?? 1000;
+  const effectiveCoins = coins ?? profile.coins ?? 0;
   const activeDecorationId =
     equippedDecorationId !== undefined
       ? equippedDecorationId

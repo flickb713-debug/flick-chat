@@ -10,11 +10,14 @@ import {
   Download,
   FileText,
   Flag,
+  Gem,
+  Gift,
   Key,
   Layers,
   Lock,
   Megaphone,
   Menu,
+  Receipt,
   RefreshCw,
   Search,
   Server,
@@ -33,6 +36,13 @@ import { BrandLogo } from '../BrandLogo';
 import { dedupeById, dedupeByKey } from '../../lib/dedupe';
 import * as ownerApi from '../../services/ownerApi';
 import type { Profile } from '../../types/flick';
+import {
+  CopyIdButton,
+  OwnerCurrencyGrantSection,
+  OwnerShardPlansSection,
+  OwnerTransactionsSection,
+  type SelectedOwnerUser,
+} from './OwnerEconomySections';
 
 interface OwnerPanelDashboardProps {
   profile: Profile;
@@ -43,6 +53,11 @@ interface OwnerPanelDashboardProps {
 type OwnerSection =
   | 'dashboard'
   | 'users'
+  | 'give_coins'
+  | 'give_shards'
+  | 'shard_plans'
+  | 'transactions'
+  | 'audit'
   | 'roles'
   | 'panels'
   | 'app_mgmt'
@@ -55,7 +70,6 @@ type OwnerSection =
   | 'notifications'
   | 'app_logs'
   | 'security_logs'
-  | 'audit'
   | 'health'
   | 'feature_flags'
   | 'api_status'
@@ -63,9 +77,32 @@ type OwnerSection =
   | 'backup'
   | 'owner_settings';
 
+const PRIMARY_SECTIONS: OwnerSection[] = [
+  'dashboard',
+  'users',
+  'give_coins',
+  'give_shards',
+  'shard_plans',
+  'transactions',
+  'audit',
+];
+
+const OWNER_ONLY_UI_SECTIONS = new Set<OwnerSection>([
+  'give_coins',
+  'give_shards',
+  'shard_plans',
+  'transactions',
+  'owner_settings',
+]);
+
 const OWNER_SECTIONS: Array<{ id: OwnerSection; label: string; Icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'dashboard', label: 'Dashboard', Icon: Activity },
-  { id: 'users', label: 'User Management', Icon: Users },
+  { id: 'dashboard', label: 'Overview', Icon: Activity },
+  { id: 'users', label: 'Users', Icon: Users },
+  { id: 'give_coins', label: 'Give Coins', Icon: Coins },
+  { id: 'give_shards', label: 'Give Shards', Icon: Gem },
+  { id: 'shard_plans', label: 'Shards Plans', Icon: Gift },
+  { id: 'transactions', label: 'Transactions', Icon: Receipt },
+  { id: 'audit', label: 'Audit Logs', Icon: FileText },
   { id: 'roles', label: 'Roles & Permissions', Icon: Shield },
   { id: 'panels', label: 'Panel Management', Icon: Layers },
   { id: 'app_mgmt', label: 'App Management', Icon: Sliders },
@@ -78,7 +115,6 @@ const OWNER_SECTIONS: Array<{ id: OwnerSection; label: string; Icon: React.Compo
   { id: 'notifications', label: 'Notifications', Icon: Bell },
   { id: 'app_logs', label: 'App Logs', Icon: Terminal },
   { id: 'security_logs', label: 'Security Logs', Icon: Lock },
-  { id: 'audit', label: 'Audit History', Icon: FileText },
   { id: 'health', label: 'System Health', Icon: Activity },
   { id: 'feature_flags', label: 'Feature Flags', Icon: Flag },
   { id: 'api_status', label: 'API & Integrations Status', Icon: Server },
@@ -137,8 +173,13 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
   const [dashboard, setDashboard] = useState<any>(null);
   const [users, setUsers] = useState<any[]>([]);
   const [userSearch, setUserSearch] = useState('');
+  const [userStatusFilter, setUserStatusFilter] = useState<'all' | 'active' | 'restricted' | 'suspended'>('all');
+  const [userPage, setUserPage] = useState(1);
+  const [userTotal, setUserTotal] = useState(0);
+  const [userTotalPages, setUserTotalPages] = useState(1);
   const [selectedUserDetail, setSelectedUserDetail] = useState<any>(null);
   const [modReason, setModReason] = useState('');
+  const [prefillGrantUser, setPrefillGrantUser] = useState<SelectedOwnerUser | null>(null);
 
   const [roles, setRoles] = useState<any[]>([]);
   const [roleAssignments, setRoleAssignments] = useState<any[]>([]);
@@ -196,6 +237,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
   const [backups, setBackups] = useState<any[]>([]);
   const [ownerSettings, setOwnerSettings] = useState<any>(null);
   const [migration033Missing, setMigration033Missing] = useState(false);
+  const [migration038Missing, setMigration038Missing] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -246,11 +288,23 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             break;
           }
           case 'users': {
-            const d = await ownerApi.fetchOwnerUsers(userSearch, 30);
+            const d = await ownerApi.fetchOwnerUsers({
+              q: userSearch,
+              status: userStatusFilter,
+              page: userPage,
+              limit: 20,
+            });
             setUsers(dedupeById(d.users ?? []));
+            setUserTotal(Number(d.total ?? 0));
+            setUserTotalPages(Number(d.totalPages ?? 1));
             if (d.migration033Applied === false) setMigration033Missing(true);
             break;
           }
+          case 'give_coins':
+          case 'give_shards':
+          case 'shard_plans':
+          case 'transactions':
+            break;
           case 'roles': {
             const d = await ownerApi.fetchOwnerRoles(roleSearch);
             setRoles(dedupeById(d.roles ?? []));
@@ -367,7 +421,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
         setLoading(false);
       }
     },
-    [accessState, userSearch, roleSearch, logFilter, logQuery, logFrom, logTo, logPage]
+    [accessState, userSearch, userStatusFilter, userPage, roleSearch, logFilter, logQuery, logFrom, logTo, logPage]
   );
 
   useEffect(() => {
@@ -488,7 +542,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
         {/* Navigation Drawer */}
         <AnimatePresence>
           {drawerOpen && (
-            <>
+            <React.Fragment key="owner-drawer-content">
               <motion.div
                 key="owner-drawer-overlay"
                 initial={{ opacity: 0 }}
@@ -520,33 +574,68 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                   </button>
                 </div>
                 <div className="p-2.5 space-y-1">
-                  {visibleSections.map(({ id, label, Icon }) => {
-                    const active = activeSection === id;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        onClick={() => {
-                          setActiveSection(id);
-                          setDrawerOpen(false);
-                        }}
-                        className={`w-full px-3.5 py-2.5 rounded-[16px] text-xs font-semibold flex items-center justify-between transition cursor-pointer ${
-                          active
-                            ? 'bg-white text-black border border-white'
-                            : 'bg-transparent text-white hover:bg-white/10 border border-transparent'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2.5 min-w-0">
-                          <Icon className="w-4 h-4 shrink-0" />
-                          <span className="truncate">{label}</span>
-                        </span>
-                        <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-75" />
-                      </button>
-                    );
-                  })}
+                  {visibleSections
+                    .filter((s) => PRIMARY_SECTIONS.includes(s.id))
+                    .map(({ id, label, Icon }) => {
+                      const active = activeSection === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => {
+                            setActiveSection(id);
+                            setDrawerOpen(false);
+                          }}
+                          className={`w-full px-3.5 py-2.5 rounded-[16px] text-xs font-semibold flex items-center justify-between transition cursor-pointer ${
+                            active
+                              ? 'bg-white text-black border border-white'
+                              : 'bg-transparent text-white hover:bg-white/10 border border-transparent'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <Icon className="w-4 h-4 shrink-0" />
+                            <span className="truncate">{label}</span>
+                          </span>
+                          <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                        </button>
+                      );
+                    })}
+                  {visibleSections.some((s) => !PRIMARY_SECTIONS.includes(s.id)) && (
+                    <div className="pt-3 mt-2 border-t border-white/15 space-y-1">
+                      <p className="px-3 pb-1 text-[10px] font-bold uppercase tracking-[0.14em] text-[#BDBDBD]">
+                        System &amp; Moderation
+                      </p>
+                      {visibleSections
+                        .filter((s) => !PRIMARY_SECTIONS.includes(s.id))
+                        .map(({ id, label, Icon }) => {
+                          const active = activeSection === id;
+                          return (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => {
+                                setActiveSection(id);
+                                setDrawerOpen(false);
+                              }}
+                              className={`w-full px-3.5 py-2.5 rounded-[16px] text-xs font-semibold flex items-center justify-between transition cursor-pointer ${
+                                active
+                                  ? 'bg-white text-black border border-white'
+                                  : 'bg-transparent text-white hover:bg-white/10 border border-transparent'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2.5 min-w-0">
+                                <Icon className="w-4 h-4 shrink-0" />
+                                <span className="truncate">{label}</span>
+                              </span>
+                              <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                            </button>
+                          );
+                        })}
+                    </div>
+                  )}
                 </div>
               </motion.nav>
-            </>
+            </React.Fragment>
           )}
         </AnimatePresence>
 
@@ -556,6 +645,11 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             {migration033Missing && (
               <div className="rounded-[20px] border-[1.5px] border-white bg-[#111111] px-4 py-3 text-xs text-white">
                 Apply <span className="font-mono font-bold">supabase/migrations/033_owner_panel_rbac_logs.sql</span> in Supabase SQL Editor to enable full RBAC roles, admin panels, app config persistence, moderation history, and audit logging.
+              </div>
+            )}
+            {migration038Missing && (
+              <div className="rounded-[20px] border-[1.5px] border-white bg-[#111111] px-4 py-3 text-xs text-white">
+                Apply <span className="font-mono font-bold">supabase/migrations/038_owner_economy_and_shard_plans.sql</span> in Supabase SQL Editor to enable atomic coin/shard grants, shard reward plans, and shard transaction history.
               </div>
             )}
 
@@ -672,26 +766,203 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             {activeSection === 'users' && (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h2 className="font-display text-lg font-bold uppercase">User Management</h2>
+                  <div>
+                    <h2 className="font-display text-lg font-bold uppercase">
+                      User Management ({userTotal.toLocaleString()})
+                    </h2>
+                    <p className="text-xs text-[#DADADA]">
+                      Search by username, email, or exact internal User ID.
+                    </p>
+                  </div>
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
+                      setUserPage(1);
                       void loadSection('users');
                     }}
-                    className="flex items-center gap-2 w-full sm:w-auto"
+                    className="flex flex-wrap items-center gap-2 w-full lg:w-auto"
                   >
                     <div className="relative flex-1 sm:w-72">
                       <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#DADADA]" />
                       <input
                         value={userSearch}
                         onChange={(e) => setUserSearch(e.target.value)}
-                        placeholder="Search by @username..."
+                        placeholder="Username, email, or User ID..."
                         className={`${INPUT_CLS} pl-9`}
                       />
                     </div>
+                    <select
+                      value={userStatusFilter}
+                      onChange={(e) => {
+                        setUserStatusFilter(e.target.value as any);
+                        setUserPage(1);
+                      }}
+                      className={`${INPUT_CLS} w-36`}
+                      aria-label="Filter by account status"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="active">Active</option>
+                      <option value="restricted">Restricted</option>
+                      <option value="suspended">Suspended</option>
+                    </select>
                     <button type="submit" className={BTN_PRIMARY}>Search</button>
                   </form>
                 </div>
+
+                {selectedUserDetail && (
+                  <div className={`${CARD} space-y-4`}>
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <h3 className="font-display text-base font-bold uppercase text-white">
+                          {selectedUserDetail.user?.display_name || 'Player'}{' '}
+                          <span className="text-xs font-sans font-normal text-[#DADADA]">
+                            @{selectedUserDetail.user?.username || 'unknown'}
+                          </span>
+                        </h3>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[11px] text-[#DADADA] break-all">
+                            ID: {selectedUserDetail.user?.id}
+                          </span>
+                          {selectedUserDetail.user?.id && (
+                            <CopyIdButton value={selectedUserDetail.user.id} onCopied={showToast} />
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedUserDetail(null)}
+                        className="w-8 h-8 rounded-[12px] border border-white/40 flex items-center justify-center cursor-pointer"
+                        aria-label="Close user details"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                      <div className={INNER_CARD}>
+                        <p className="text-[10px] uppercase text-[#BDBDBD]">Coins</p>
+                        <p className="font-mono text-base font-bold text-white">
+                          {Number(selectedUserDetail.user?.coins ?? 0).toLocaleString()}
+                        </p>
+                      </div>
+                      <div className={INNER_CARD}>
+                        <p className="text-[10px] uppercase text-[#BDBDBD]">Shards</p>
+                        <p className="font-mono text-base font-bold text-white">
+                          {Number(selectedUserDetail.user?.shards ?? 0).toLocaleString()}
+                        </p>
+                      </div>
+                      <div className={INNER_CARD}>
+                        <p className="text-[10px] uppercase text-[#BDBDBD]">Status</p>
+                        <p className="font-bold uppercase text-white">
+                          {selectedUserDetail.user?.account_status || 'active'}
+                        </p>
+                      </div>
+                      <div className={INNER_CARD}>
+                        <p className="text-[10px] uppercase text-[#BDBDBD]">Joined</p>
+                        <p className="text-[11px] text-white">
+                          {formatDate(selectedUserDetail.user?.created_at)}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                      {accessInfo?.isOwner && (
+                        <div className={INNER_CARD}>
+                          <p className="text-[10px] uppercase text-[#BDBDBD]">Email (Owner Only)</p>
+                          <p className="text-white truncate">{selectedUserDetail.user?.email || '—'}</p>
+                        </div>
+                      )}
+                      <div className={INNER_CARD}>
+                        <p className="text-[10px] uppercase text-[#BDBDBD]">Activity</p>
+                        <p className="text-white">
+                          {selectedUserDetail.activity?.messageCount ?? '—'} msgs · {selectedUserDetail.activity?.groupCount ?? '—'} groups
+                        </p>
+                      </div>
+                      <div className={INNER_CARD}>
+                        <p className="text-[10px] uppercase text-[#BDBDBD]">Last Seen</p>
+                        <p className="text-white">{formatDate(selectedUserDetail.activity?.lastSeenAt || selectedUserDetail.user?.last_seen_at)}</p>
+                      </div>
+                    </div>
+
+                    {accessInfo?.isOwner && (
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPrefillGrantUser(selectedUserDetail.user);
+                            setActiveSection('give_coins');
+                          }}
+                          className={BTN_PRIMARY}
+                        >
+                          <Coins className="w-3.5 h-3.5 inline mr-1.5" />
+                          Give Coins
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPrefillGrantUser(selectedUserDetail.user);
+                            setActiveSection('give_shards');
+                          }}
+                          className={BTN_OUTLINE}
+                        >
+                          <Gem className="w-3.5 h-3.5 inline mr-1.5" />
+                          Give Shards
+                        </button>
+                      </div>
+                    )}
+
+                    <p className="text-[11px] text-[#BDBDBD]">
+                      Privacy protected: Passwords, hashes, tokens, private messages, and private credentials are never exposed.
+                    </p>
+
+                    {accessInfo?.isOwner && (
+                      <div className="space-y-2">
+                        <p className="text-[11px] font-bold uppercase text-[#DADADA]">
+                          Transaction History ({(selectedUserDetail.transactions ?? []).length})
+                        </p>
+                        {(selectedUserDetail.transactions ?? []).length === 0 ? (
+                          <p className="text-xs text-[#DADADA]">No coin or shard transactions recorded for this user.</p>
+                        ) : (
+                          <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                            {dedupeById(selectedUserDetail.transactions ?? []).map((tx: any) => (
+                              <div key={tx.id} className={`${INNER_CARD} text-xs flex flex-wrap items-center justify-between gap-2`}>
+                                <div className="min-w-0">
+                                  <span className="font-bold text-white">{tx.txType}</span>
+                                  <span className="text-[#DADADA]"> · {tx.reason || '—'}</span>
+                                  <p className="text-[10px] text-[#BDBDBD] font-mono">{formatDate(tx.createdAt)}</p>
+                                </div>
+                                <span className="font-mono font-bold text-white shrink-0">
+                                  {tx.currency === 'coins'
+                                    ? `${tx.coinAmount > 0 ? '+' : ''}${Number(tx.coinAmount).toLocaleString()} Coins`
+                                    : `${tx.shardAmount > 0 ? '+' : ''}${Number(tx.shardAmount).toLocaleString()} Shards`}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <input
+                      value={modReason}
+                      onChange={(e) => setModReason(e.target.value)}
+                      placeholder="Moderation note / reason for next action..."
+                      className={INPUT_CLS}
+                    />
+                    <div className="space-y-2">
+                      <p className="text-[11px] font-bold uppercase text-[#DADADA]">Moderation History</p>
+                      {(selectedUserDetail.moderationHistory ?? []).length === 0 ? (
+                        <p className="text-xs text-[#DADADA]">No moderation events recorded.</p>
+                      ) : (
+                        dedupeById(selectedUserDetail.moderationHistory ?? []).map((m: any) => (
+                          <div key={m.id} className={`${INNER_CARD} text-xs`}>
+                            <span className="font-bold uppercase">{m.action}</span> — {m.reason} ({formatDate(m.created_at)})
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {loading ? (
                   <SkeletonList rows={5} />
@@ -703,17 +974,29 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
                     {users.map((u) => (
                       <div key={u.id} className={`${CARD} space-y-3`}>
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="min-w-0">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 space-y-0.5">
                             <p className="font-display text-sm font-bold text-white truncate">
                               {u.display_name || 'Player'}
                             </p>
                             <p className="text-xs text-[#DADADA] truncate">
                               @{u.username || 'unknown'} · Joined {formatDate(u.created_at)}
                             </p>
+                            {accessInfo?.isOwner && u.email && (
+                              <p className="text-[11px] text-[#BDBDBD] truncate">{u.email}</p>
+                            )}
+                            <p className="font-mono text-[10px] text-[#BDBDBD] truncate">ID: {u.id}</p>
                           </div>
-                          <span className="px-2.5 py-1 rounded-full bg-white text-black font-bold text-[10px] uppercase shrink-0">
+                          <span className="px-2.5 py-1 rounded-[12px] bg-white text-black font-bold text-[10px] uppercase shrink-0">
                             {u.account_status || 'active'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-2 text-[11px] font-mono">
+                          <span className="px-2.5 py-1 rounded-[12px] bg-[#111111] border border-white/25 text-white">
+                            Coins: {Number(u.coins ?? 0).toLocaleString()}
+                          </span>
+                          <span className="px-2.5 py-1 rounded-[12px] bg-[#111111] border border-white/25 text-white">
+                            Shards: {Number(u.shards ?? 0).toLocaleString()}
                           </span>
                         </div>
                         <div className="flex flex-wrap gap-2">
@@ -729,8 +1012,32 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                             }}
                             className={BTN_OUTLINE}
                           >
-                            View Info
+                            View Details
                           </button>
+                          {accessInfo?.isOwner && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPrefillGrantUser(u);
+                                  setActiveSection('give_coins');
+                                }}
+                                className={BTN_OUTLINE}
+                              >
+                                + Coins
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPrefillGrantUser(u);
+                                  setActiveSection('give_shards');
+                                }}
+                                className={BTN_OUTLINE}
+                              >
+                                + Shards
+                              </button>
+                            </>
+                          )}
                           {u.account_status === 'suspended' ? (
                             <button
                               type="button"
@@ -778,44 +1085,64 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                   </div>
                 )}
 
-                {selectedUserDetail && (
-                  <div className={`${CARD} space-y-3`}>
-                    <div className="flex items-center justify-between">
-                      <h3 className="font-display text-sm font-bold uppercase">
-                        Public &amp; Moderation Record: @{selectedUserDetail.user?.username || 'user'}
-                      </h3>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedUserDetail(null)}
-                        className="cursor-pointer"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                    <p className="text-xs text-[#DADADA]">
-                      Privacy protected: Passwords, hashes, tokens, private messages, and private media are never exposed.
-                    </p>
-                    <input
-                      value={modReason}
-                      onChange={(e) => setModReason(e.target.value)}
-                      placeholder="Moderation note / reason for next action..."
-                      className={INPUT_CLS}
-                    />
-                    <div className="space-y-2">
-                      <p className="text-[11px] font-bold uppercase text-[#DADADA]">Moderation History</p>
-                      {(selectedUserDetail.moderationHistory ?? []).length === 0 ? (
-                        <p className="text-xs text-[#DADADA]">No moderation events recorded.</p>
-                      ) : (
-                        dedupeById(selectedUserDetail.moderationHistory ?? []).map((m: any) => (
-                          <div key={m.id} className={`${INNER_CARD} text-xs`}>
-                            <span className="font-bold uppercase">{m.action}</span> — {m.reason} ({formatDate(m.created_at)})
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                )}
+                <div className="flex items-center justify-between gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={userPage <= 1}
+                    onClick={() => setUserPage((p) => Math.max(1, p - 1))}
+                    className={BTN_OUTLINE}
+                  >
+                    Previous
+                  </button>
+                  <span className="text-xs text-[#DADADA]">
+                    Page {userPage} of {userTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={userPage >= userTotalPages}
+                    onClick={() => setUserPage((p) => p + 1)}
+                    className={BTN_OUTLINE}
+                  >
+                    Next
+                  </button>
+                </div>
               </div>
+            )}
+
+            {activeSection === 'give_coins' && accessInfo?.isOwner && (
+              <OwnerCurrencyGrantSection
+                currency="coins"
+                initialUser={prefillGrantUser}
+                onConsumeInitialUser={() => setPrefillGrantUser(null)}
+                onConfirmDialog={setConfirmDialog}
+                onToast={showToast}
+                onMigration038Missing={() => setMigration038Missing(true)}
+              />
+            )}
+
+            {activeSection === 'give_shards' && accessInfo?.isOwner && (
+              <OwnerCurrencyGrantSection
+                currency="shards"
+                initialUser={prefillGrantUser}
+                onConsumeInitialUser={() => setPrefillGrantUser(null)}
+                onConfirmDialog={setConfirmDialog}
+                onToast={showToast}
+                onMigration038Missing={() => setMigration038Missing(true)}
+              />
+            )}
+
+            {activeSection === 'shard_plans' && accessInfo?.isOwner && (
+              <OwnerShardPlansSection
+                onConfirmDialog={setConfirmDialog}
+                onToast={showToast}
+                onMigration038Missing={() => setMigration038Missing(true)}
+              />
+            )}
+
+            {activeSection === 'transactions' && accessInfo?.isOwner && (
+              <OwnerTransactionsSection
+                onMigration038Missing={() => setMigration038Missing(true)}
+              />
             )}
 
             {activeSection === 'roles' && (
@@ -1095,7 +1422,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                       className={INPUT_CLS}
                     />
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                      {OWNER_SECTIONS.map((sec) => {
+                      {OWNER_SECTIONS.filter((s) => !OWNER_ONLY_UI_SECTIONS.has(s.id)).map((sec) => {
                         const checked = editingPanel.permittedModules.includes(sec.id);
                         return (
                           <label
@@ -1391,7 +1718,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             {activeSection === 'economy' && (
               <div className={`${CARD} space-y-4`}>
                 <h2 className="font-display text-lg font-bold uppercase">Coins &amp; Economy</h2>
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div className={INNER_CARD}>
                     <p className="text-[11px] uppercase text-[#DADADA]">Sampled Accounts</p>
                     <p className="font-display text-xl font-bold">{economy?.sampledAccounts ?? 0}</p>
@@ -1402,8 +1729,15 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                       {Number(economy?.totalCoinsSampled ?? 0).toLocaleString()}
                     </p>
                   </div>
+                  <div className={INNER_CARD}>
+                    <p className="text-[11px] uppercase text-[#DADADA]">Total Shards (Sampled)</p>
+                    <p className="font-display text-xl font-bold">
+                      {Number(economy?.totalShardsSampled ?? 0).toLocaleString()}
+                    </p>
+                  </div>
                 </div>
                 <div className="space-y-2">
+                  <p className="text-[11px] font-bold uppercase text-[#DADADA]">Recent Coin Ledger</p>
                   {dedupeById(economy?.recentTransactions ?? []).map((tx: any) => (
                     <div key={tx.id} className={`${INNER_CARD} flex items-center justify-between text-xs`}>
                       <span>{tx.tx_type} ({tx.source_type})</span>
@@ -1421,9 +1755,14 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                   <p className="text-xs text-[#DADADA]">No active subscription records.</p>
                 ) : (
                   subscriptions.map((s) => (
-                    <div key={s.id} className={`${INNER_CARD} flex items-center justify-between text-xs`}>
-                      <span className="font-bold">{s.tier} · {s.plan_id}</span>
-                      <span className="uppercase">{s.status}</span>
+                    <div key={s.id} className={`${INNER_CARD} flex flex-wrap items-center justify-between gap-2 text-xs`}>
+                      <div>
+                        <span className="font-bold">{s.tier} · {s.plan_id}</span>
+                        <p className="text-[10px] text-[#BDBDBD] font-mono">
+                          Started {formatDate(s.started_at)} · Updated {formatDate(s.updated_at)}
+                        </p>
+                      </div>
+                      <span className="uppercase font-bold">{s.status}</span>
                     </div>
                   ))
                 )}

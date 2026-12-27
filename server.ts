@@ -1511,6 +1511,7 @@ export function createApiRouter(
           display_name: displayName,
           avatar_url: avatarUrl,
           gender,
+          coins: 0,
           status: 'online',
           privacy_profile: 'public',
           show_online_status: true,
@@ -2765,6 +2766,358 @@ export function createApiRouter(
     }
   });
 
+  // Group/Member DM Privacy Gating & Message Requests
+  async function openOrCreateDmPair(
+    supabaseAdmin: NonNullable<ReturnType<typeof resolveSupabaseAdmin>>,
+    userA: string,
+    userB: string
+  ): Promise<string> {
+    const pairKey = userA < userB ? `${userA}:${userB}` : `${userB}:${userA}`;
+    const { data: existing } = await supabaseAdmin
+      .from('conversations')
+      .select('id')
+      .eq('dm_pair_key', pairKey)
+      .maybeSingle();
+
+    if (existing?.id) {
+      return String(existing.id);
+    }
+
+    const { data: created, error: createErr } = await supabaseAdmin
+      .from('conversations')
+      .insert({
+        type: 'dm',
+        dm_pair_key: pairKey,
+        created_by: userA,
+      })
+      .select('id')
+      .single();
+
+    if (createErr || !created?.id) {
+      const { data: raceExisting } = await supabaseAdmin
+        .from('conversations')
+        .select('id')
+        .eq('dm_pair_key', pairKey)
+        .maybeSingle();
+      if (raceExisting?.id) return String(raceExisting.id);
+      throw new Error(createErr?.message || 'Unable to create direct message conversation.');
+    }
+
+    const convId = String(created.id);
+    await supabaseAdmin.from('conversation_members').upsert(
+      [
+        { conversation_id: convId, user_id: userA, role: 'member' },
+        { conversation_id: convId, user_id: userB, role: 'member' },
+      ],
+      { onConflict: 'conversation_id,user_id' }
+    );
+    return convId;
+  }
+
+  router.post('/dm/start', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+
+    const targetUserId = typeof req.body?.targetUserId === 'string' ? req.body.targetUserId.trim() : '';
+    const groupId = typeof req.body?.groupId === 'string' && UUID_RE.test(req.body.groupId.trim())
+      ? req.body.groupId.trim()
+      : null;
+    const initialMessage = typeof req.body?.initialMessage === 'string'
+      ? req.body.initialMessage.trim().slice(0, 300)
+      : '';
+
+    if (!UUID_RE.test(targetUserId)) {
+      res.status(400).json({ error: 'Valid targetUserId is required.' });
+      return;
+    }
+
+    try {
+      const { data: meRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id, display_name, username, avatar_url')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+      if (!meRow?.id) {
+        res.status(404).json({ error: 'Your profile was not found.' });
+        return;
+      }
+      if (meRow.id === targetUserId) {
+        res.status(400).json({ error: 'You cannot message yourself.' });
+        return;
+      }
+
+      const blocked = await isBlockedPair(supabaseAdmin, meRow.id, targetUserId);
+      if (blocked) {
+        res.status(403).json({ error: 'Cannot message a blocked user.' });
+        return;
+      }
+
+      const pairKey = meRow.id < targetUserId ? `${meRow.id}:${targetUserId}` : `${targetUserId}:${meRow.id}`;
+      const { data: existingDm } = await supabaseAdmin
+        .from('conversations')
+        .select('id')
+        .eq('dm_pair_key', pairKey)
+        .maybeSingle();
+
+      // Always preserve existing DM threads
+      if (existingDm?.id) {
+        res.json({ status: 'opened', conversationId: String(existingDm.id) });
+        return;
+      }
+
+      // Accepted friends can always DM directly
+      const { data: friendship } = await supabaseAdmin
+        .from('friendships')
+        .select('id, status')
+        .or(
+          `and(requester_id.eq.${meRow.id},addressee_id.eq.${targetUserId}),and(requester_id.eq.${targetUserId},addressee_id.eq.${meRow.id})`
+        )
+        .maybeSingle();
+
+      if (friendship?.status === 'accepted') {
+        const conversationId = await openOrCreateDmPair(supabaseAdmin, meRow.id, targetUserId);
+        res.json({ status: 'opened', conversationId });
+        return;
+      }
+
+      // Check shared group DM privacy settings
+      let allowDirectMessages = true;
+      let allowMessageRequests = true;
+      if (groupId) {
+        const { data: group } = await supabaseAdmin
+          .from('conversations')
+          .select('id, name, allow_direct_messages, allow_message_requests')
+          .eq('id', groupId)
+          .eq('type', 'group')
+          .maybeSingle();
+        if (group) {
+          allowDirectMessages = group.allow_direct_messages !== false;
+          allowMessageRequests = group.allow_message_requests !== false;
+        }
+      }
+
+      if (allowDirectMessages) {
+        const conversationId = await openOrCreateDmPair(supabaseAdmin, meRow.id, targetUserId);
+        res.json({ status: 'opened', conversationId });
+        return;
+      }
+
+      if (!allowMessageRequests) {
+        res.status(403).json({
+          error: 'Direct messages from this server are disabled for non-friends.',
+          code: 'DM_DISABLED',
+        });
+        return;
+      }
+
+      // Check if an accepted request already exists
+      const { data: existingReq } = await supabaseAdmin
+        .from('dm_message_requests')
+        .select('*')
+        .eq('sender_id', meRow.id)
+        .eq('recipient_id', targetUserId)
+        .maybeSingle();
+
+      if (existingReq?.status === 'accepted') {
+        const conversationId = await openOrCreateDmPair(supabaseAdmin, meRow.id, targetUserId);
+        res.json({ status: 'opened', conversationId });
+        return;
+      }
+      if (existingReq?.status === 'blocked') {
+        res.status(403).json({ error: 'This user declined or blocked message requests from you.' });
+        return;
+      }
+
+      const { data: savedReq, error: reqErr } = await supabaseAdmin
+        .from('dm_message_requests')
+        .upsert(
+          {
+            sender_id: meRow.id,
+            recipient_id: targetUserId,
+            group_id: groupId,
+            initial_message: initialMessage || null,
+            status: 'pending',
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'sender_id,recipient_id' }
+        )
+        .select('*')
+        .single();
+
+      if (reqErr) {
+        const msg = String(reqErr.message ?? '').toLowerCase();
+        if (msg.includes('dm_message_requests') || msg.includes('does not exist')) {
+          res.status(503).json({
+            error: 'Apply supabase/migrations/041_ultimate_group_system_upgrade.sql to enable Message Requests.',
+          });
+          return;
+        }
+        throw reqErr;
+      }
+
+      await supabaseAdmin.from('notifications').insert({
+        user_id: targetUserId,
+        actor_id: meRow.id,
+        type: 'dm_request',
+        title: `${meRow.display_name || 'Someone'} sent you a message request`,
+        body: initialMessage || 'Accept or decline this message request in your Inbox.',
+        entity_id: String(savedReq.id),
+      });
+
+      res.status(202).json({ status: 'request_sent', request: savedReq });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to start direct message.',
+      });
+    }
+  });
+
+  router.get('/dm/requests', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+
+    try {
+      const { data: meRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+      if (!meRow?.id) {
+        res.status(404).json({ error: 'Your profile was not found.' });
+        return;
+      }
+
+      const { data: rows, error } = await supabaseAdmin
+        .from('dm_message_requests')
+        .select('*')
+        .or(`recipient_id.eq.${meRow.id},sender_id.eq.${meRow.id}`)
+        .order('updated_at', { ascending: false })
+        .limit(60);
+
+      if (error) {
+        const msg = String(error.message ?? '').toLowerCase();
+        if (msg.includes('dm_message_requests') || msg.includes('does not exist')) {
+          res.json({ incoming: [], outgoing: [] });
+          return;
+        }
+        throw error;
+      }
+
+      const list = (rows ?? []) as Array<Record<string, any>>;
+      const userIds = Array.from(new Set(list.flatMap((r) => [String(r.sender_id), String(r.recipient_id)])));
+      const groupIds = Array.from(new Set(list.map((r) => r.group_id).filter(Boolean) as string[]));
+
+      const [profRes, grpRes] = await Promise.all([
+        userIds.length > 0
+          ? supabaseAdmin
+              .from('profiles')
+              .select('id, display_name, username, avatar_url, status')
+              .in('id', userIds)
+          : Promise.resolve({ data: [] }),
+        groupIds.length > 0
+          ? supabaseAdmin.from('conversations').select('id, name, icon_url').in('id', groupIds)
+          : Promise.resolve({ data: [] }),
+      ]);
+
+      const profMap = new Map(((profRes.data ?? []) as Array<Record<string, any>>).map((p) => [String(p.id), p]));
+      const grpMap = new Map(((grpRes.data ?? []) as Array<Record<string, any>>).map((g) => [String(g.id), g]));
+
+      const enriched = list.map((r): Record<string, any> => ({
+        ...r,
+        sender: profMap.get(String(r.sender_id)),
+        recipient: profMap.get(String(r.recipient_id)),
+        group: r.group_id ? grpMap.get(String(r.group_id)) : undefined,
+      }));
+
+      res.json({
+        incoming: enriched.filter((r) => r.recipient_id === meRow.id),
+        outgoing: enriched.filter((r) => r.sender_id === meRow.id),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load message requests.',
+      });
+    }
+  });
+
+  router.post('/dm/requests/:requestId/respond', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    const fbUser = req.firebaseUser!;
+    const supabaseAdmin = resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+
+    const requestId = typeof req.params.requestId === 'string' ? req.params.requestId.trim() : '';
+    const action = req.body?.action === 'accept' ? 'accepted' : req.body?.action === 'block' ? 'blocked' : req.body?.action === 'decline' ? 'declined' : null;
+    if (!UUID_RE.test(requestId) || !action) {
+      res.status(400).json({ error: 'Valid requestId and action (accept, decline, or block) are required.' });
+      return;
+    }
+
+    try {
+      const { data: meRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id, display_name')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+      if (!meRow?.id) {
+        res.status(404).json({ error: 'Your profile was not found.' });
+        return;
+      }
+
+      const { data: reqRow } = await supabaseAdmin
+        .from('dm_message_requests')
+        .select('*')
+        .eq('id', requestId)
+        .maybeSingle();
+      if (!reqRow) {
+        res.status(404).json({ error: 'Message request not found.' });
+        return;
+      }
+      if (reqRow.recipient_id !== meRow.id) {
+        res.status(403).json({ error: 'Only the recipient can respond to this message request.' });
+        return;
+      }
+
+      const { data: updated, error: updErr } = await supabaseAdmin
+        .from('dm_message_requests')
+        .update({ status: action, updated_at: new Date().toISOString() })
+        .eq('id', requestId)
+        .select('*')
+        .single();
+      if (updErr) throw updErr;
+
+      let conversationId: string | null = null;
+      if (action === 'accepted') {
+        conversationId = await openOrCreateDmPair(supabaseAdmin, meRow.id, String(reqRow.sender_id));
+      } else if (action === 'blocked') {
+        await supabaseAdmin.from('friendships').upsert(
+          {
+            requester_id: meRow.id,
+            addressee_id: String(reqRow.sender_id),
+            status: 'blocked',
+          },
+          { onConflict: 'requester_id,addressee_id' }
+        );
+      }
+
+      res.json({ status: action, request: updated, conversationId });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to respond to message request.',
+      });
+    }
+  });
+
   router.use(
     '/shop',
     createShopRouter({
@@ -2848,7 +3201,7 @@ export function createApiRouter(
       const results = [];
       for (const rec of recipients) {
         if (!rec.user_id || rec.user_id === sender.id) continue;
-        if (rec.muted || rec.notify_level === 'mute') {
+        if (rec.muted || rec.notify_level === 'mute' || rec.notify_level === 'nothing') {
           results.push({ userId: rec.user_id, sent: false, reason: 'conversation_muted' });
           continue;
         }

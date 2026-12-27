@@ -3,7 +3,6 @@ import { getAnalytics, isSupported as isAnalyticsSupported } from 'firebase/anal
 import {
   browserLocalPersistence,
   browserPopupRedirectResolver,
-  browserSessionPersistence,
   getAuth,
   GoogleAuthProvider,
   indexedDBLocalPersistence,
@@ -42,26 +41,58 @@ export const firebaseApp: FirebaseApp | null = isFirebaseConfigured
     : initializeApp(firebaseConfig)
   : null;
 
+/**
+ * Durable-only persistence order for Capacitor Android WebView and desktop/mobile web.
+ * Never falls back to session-only or in-memory (NONE) persistence.
+ */
+export const DURABLE_AUTH_PERSISTENCE = [
+  indexedDBLocalPersistence,
+  browserLocalPersistence,
+];
+
+let cachedFirebaseAuth: Auth | null = null;
+
 function createFirebaseAuth(app: FirebaseApp): Auth {
+  if (cachedFirebaseAuth) {
+    return cachedFirebaseAuth;
+  }
   if (typeof window === 'undefined') {
-    return getAuth(app);
+    cachedFirebaseAuth = getAuth(app);
+    return cachedFirebaseAuth;
   }
   try {
-    return initializeAuth(app, {
-      persistence: [
-        browserLocalPersistence,
-        indexedDBLocalPersistence,
-        browserSessionPersistence,
-      ],
+    cachedFirebaseAuth = initializeAuth(app, {
+      persistence: DURABLE_AUTH_PERSISTENCE,
       popupRedirectResolver: browserPopupRedirectResolver,
     });
+    return cachedFirebaseAuth;
   } catch {
-    // Already initialized (e.g. HMR or secondary import)
-    return getAuth(app);
+    // Already initialized (e.g. HMR or secondary module evaluation)
+    cachedFirebaseAuth = getAuth(app);
+    return cachedFirebaseAuth;
   }
 }
 
 export const firebaseAuth: Auth | null = firebaseApp ? createFirebaseAuth(firebaseApp) : null;
+
+export function hasDurableAuthStorage(): { indexedDB: boolean; localStorage: boolean } {
+  if (typeof window === 'undefined') {
+    return { indexedDB: false, localStorage: false };
+  }
+  let indexedDBAvailable = false;
+  try {
+    indexedDBAvailable = typeof window.indexedDB !== 'undefined' && window.indexedDB !== null;
+  } catch {
+    indexedDBAvailable = false;
+  }
+  let localStorageAvailable = false;
+  try {
+    localStorageAvailable = typeof window.localStorage !== 'undefined' && window.localStorage !== null;
+  } catch {
+    localStorageAvailable = false;
+  }
+  return { indexedDB: indexedDBAvailable, localStorage: localStorageAvailable };
+}
 
 export async function waitForFirebaseAuthReady(): Promise<void> {
   if (!firebaseAuth || typeof firebaseAuth.authStateReady !== 'function') return;

@@ -75,8 +75,8 @@ export const GiftModal: React.FC<GiftModalProps> = ({
   onConfirmGift,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
-  const [recipients, setRecipients] = useState<GiftRecipientOption[]>(
-    () => (initialRecipients ?? []).filter((u) => u.id !== currentUserId)
+  const [recipients, setRecipients] = useState<GiftRecipientOption[]>(() =>
+    dedupeById((initialRecipients ?? []).filter((u) => u.id !== currentUserId))
   );
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -96,10 +96,19 @@ export const GiftModal: React.FC<GiftModalProps> = ({
     setActiveItemId(itemId);
   }, [itemId]);
 
+  const uniqueCatalogItems = useMemo(
+    () => dedupeById(catalogItems ?? []),
+    [catalogItems]
+  );
+
   const activeCatalogItem = useMemo(() => {
-    if (!catalogItems || catalogItems.length === 0) return null;
-    return catalogItems.find((c) => c.id === (activeItemId ?? itemId)) ?? catalogItems[0] ?? null;
-  }, [catalogItems, activeItemId, itemId]);
+    if (uniqueCatalogItems.length === 0) return null;
+    return (
+      uniqueCatalogItems.find((c) => c.id === (activeItemId ?? itemId)) ??
+      uniqueCatalogItems[0] ??
+      null
+    );
+  }, [uniqueCatalogItems, activeItemId, itemId]);
 
   const resolvedItemName = activeCatalogItem?.name ?? itemName;
   const resolvedItemId = activeCatalogItem?.id ?? activeItemId ?? itemId;
@@ -439,11 +448,11 @@ export const GiftModal: React.FC<GiftModalProps> = ({
               ) : (
                 <div className="space-y-4">
                   {/* Optional Item Selector Strip when gifting from Shop catalog */}
-                  {!isSubscription && catalogItems && catalogItems.length > 1 && (
+                  {!isSubscription && uniqueCatalogItems.length > 1 && (
                     <div className="space-y-2">
                       <p className="text-xs font-semibold text-white">Select Gift Item</p>
                       <div className="flex gap-2 overflow-x-auto smooth-scroll-x pb-1">
-                        {catalogItems.map((item) => {
+                        {uniqueCatalogItems.map((item) => {
                           const isCurrentItem = item.id === resolvedItemId;
                           return (
                             <button
@@ -539,7 +548,7 @@ export const GiftModal: React.FC<GiftModalProps> = ({
                   ) : (
                     <div className="space-y-3">
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                        {recipients.map((user) => {
+                        {dedupeById(recipients).map((user) => {
                           const selected = user.id === selectedRecipientId;
                           return (
                             <motion.button

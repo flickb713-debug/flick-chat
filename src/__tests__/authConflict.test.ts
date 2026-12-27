@@ -369,6 +369,11 @@ describe('Firebase Auth Account Conflict & Secure Linking', () => {
     expect(
       formatFirebaseAuthError(new FirebaseError('auth/account-exists-with-different-credential', 'x'))
     ).toContain('different sign-in method');
+    expect(
+      formatFirebaseAuthError(
+        new FirebaseError('auth/internal-error', 'Firebase: Error (auth/internal-error).')
+      )
+    ).toContain('new tab');
 
     const conflict = new AuthAccountConflictError({
       kind: 'link_google_to_password',
@@ -682,5 +687,57 @@ describe('Firebase Auth Account Conflict & Secure Linking', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
-});
 
+  it('falls back to redirect on auth/internal-error when top-level and warns with actionable message when embedded', async () => {
+    mocks.isNativeAndroid.mockReturnValue(false);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const origWindow = (globalThis as { window?: unknown }).window;
+    try {
+      // Top-level window: falls back to signInWithRedirect
+      const topWindow = {
+        location: { origin: 'https://ais-dev-example.run.app' },
+        sessionStorage: { setItem: vi.fn(), getItem: vi.fn(), removeItem: vi.fn() },
+        localStorage: { setItem: vi.fn(), getItem: vi.fn(), removeItem: vi.fn() },
+      } as Record<string, unknown>;
+      topWindow.self = topWindow;
+      topWindow.top = topWindow;
+      (globalThis as { window?: unknown }).window = topWindow;
+
+      mocks.signInWithPopup.mockRejectedValueOnce(
+        new FirebaseError('auth/internal-error', 'Firebase: Error (auth/internal-error).')
+      );
+      mocks.signInWithRedirect.mockResolvedValueOnce(undefined);
+
+      const topRes = await signInWithGoogle();
+      expect(topRes).toEqual({ profile: null, isNewUser: false, redirecting: true });
+      expect(mocks.signInWithRedirect).toHaveBeenCalledTimes(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      // Embedded iframe: does NOT redirect (Google blocks framing); throws clear guidance
+      mocks.signInWithRedirect.mockClear();
+      warnSpy.mockClear();
+      const iframeWindow = {
+        location: { origin: 'https://ais-dev-example.run.app' },
+        self: {},
+        top: {},
+      };
+      (globalThis as { window?: unknown }).window = iframeWindow;
+
+      mocks.signInWithPopup.mockRejectedValueOnce(
+        new FirebaseError('auth/internal-error', 'Firebase: Error (auth/internal-error).')
+      );
+
+      await expect(signInWithGoogle()).rejects.toThrow('new tab');
+      expect(mocks.signInWithRedirect).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      (globalThis as { window?: unknown }).window = origWindow;
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+});

@@ -23,11 +23,12 @@ import { LoadingSpinner } from './LoadingSpinner';
 import { dedupeById } from '../lib/dedupe';
 import { formatRelativeTime } from '../lib/validation';
 import { useI18n } from '../lib/i18n';
-import type { AppNotification } from '../types/flick';
+import type { AppNotification, DmMessageRequest } from '../types/flick';
 
 type NotifCategory =
   | 'all'
   | 'messages'
+  | 'message_requests'
   | 'friend_requests'
   | 'group_invitations'
   | 'mentions'
@@ -35,6 +36,7 @@ type NotifCategory =
 
 interface NotificationsViewProps {
   notifications: AppNotification[];
+  dmRequests?: DmMessageRequest[];
   reducedMotion: boolean;
   loading?: boolean;
   onMarkRead: (id: string) => Promise<void>;
@@ -46,11 +48,16 @@ interface NotificationsViewProps {
   onDeclineFriendFromNotif: (friendshipId: string, notifId: string) => Promise<void>;
   onAcceptGroupInvite?: (token: string, notifId: string, groupId?: string | null) => Promise<void>;
   onDeclineGroupInvite?: (token: string, notifId: string, groupId?: string | null) => Promise<void>;
+  onRespondDmRequest?: (
+    requestId: string,
+    action: 'accept' | 'decline' | 'block'
+  ) => Promise<void>;
 }
 
-const CATEGORIES: Array<{ id: NotifCategory; labelKey: string }> = [
+const CATEGORIES: Array<{ id: NotifCategory; labelKey: string; fallbackLabel?: string }> = [
   { id: 'all', labelKey: 'notif.all' },
   { id: 'messages', labelKey: 'notif.messages' },
+  { id: 'message_requests', labelKey: 'notif.messageRequests', fallbackLabel: 'Message Requests' },
   { id: 'friend_requests', labelKey: 'notif.friendRequests' },
   { id: 'group_invitations', labelKey: 'notif.groupInvitations' },
   { id: 'mentions', labelKey: 'notif.mentions' },
@@ -72,6 +79,7 @@ function cleanNotifBody(body: string): string {
 
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
   notifications,
+  dmRequests = [],
   reducedMotion,
   loading = false,
   onMarkRead,
@@ -83,14 +91,22 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   onDeclineFriendFromNotif,
   onAcceptGroupInvite,
   onDeclineGroupInvite,
+  onRespondDmRequest,
 }) => {
   const { t } = useI18n();
   const [category, setCategory] = useState<NotifCategory>('all');
   const [busyNotifId, setBusyNotifId] = useState<string | null>(null);
+  const [busyDmReqId, setBusyDmReqId] = useState<string | null>(null);
   const [resolvedInviteState, setResolvedInviteState] = useState<Record<string, 'accepted' | 'declined'>>({});
   const [inlineError, setInlineError] = useState<string | null>(null);
 
+  const pendingDmRequests = useMemo(
+    () => dedupeById(dmRequests).filter((r) => r.status === 'pending'),
+    [dmRequests]
+  );
+
   const filtered = useMemo(() => {
+    if (category === 'message_requests') return [];
     return dedupeById(
       notifications.filter((n) => {
         if (category === 'all') return true;
@@ -202,18 +218,26 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         <div className="flex items-center gap-1.5 smooth-scroll-x pb-1">
           {CATEGORIES.map((c) => {
             const active = category === c.id;
+            const rawLabel = t(c.labelKey);
+            const label =
+              rawLabel === c.labelKey && c.fallbackLabel ? c.fallbackLabel : rawLabel;
             return (
               <button
                 key={c.id}
                 type="button"
                 onClick={() => setCategory(c.id)}
-                className={`min-h-[36px] px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
+                className={`min-h-[36px] px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
                   active
                     ? 'bg-white border-white text-black light:bg-[#0A0A0A] light:border-[#0A0A0A] light:text-white'
                     : 'bg-[#111111] border-[#292929] text-[#B3B3B3] hover:text-white light:bg-white light:border-black/12 light:text-[#555555] light:hover:text-[#0A0A0A]'
                 }`}
               >
-                {t(c.labelKey)}
+                <span>{label}</span>
+                {c.id === 'message_requests' && pendingDmRequests.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-[#DC2626] text-white text-[10px] font-bold">
+                    {pendingDmRequests.length}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -236,16 +260,135 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           </div>
         )}
 
+        {/* DM Message Requests Section */}
+        {onRespondDmRequest &&
+          (category === 'all' || category === 'messages' || category === 'message_requests') &&
+          pendingDmRequests.length > 0 && (
+            <section aria-label="Message Requests" className="space-y-2.5">
+              <div className="flex items-center justify-between px-1">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-[#A1A1AA] light:text-zinc-600">
+                  Message Requests ({pendingDmRequests.length})
+                </h2>
+              </div>
+              {pendingDmRequests.map((req) => {
+                const isBusy = busyDmReqId === req.id;
+                const senderName =
+                  req.sender?.display_name || req.sender?.username || 'Player';
+                return (
+                  <article
+                    key={req.id}
+                    className="p-4 rounded-[20px] bg-[#141418] light:bg-white border border-white/25 light:border-black/15 flex items-start gap-3.5"
+                  >
+                    <Avatar
+                      src={req.sender?.avatar_url}
+                      name={senderName}
+                      size="md"
+                      decorationId={req.sender?.equipped_decoration_id}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold truncate">{senderName}</p>
+                          {req.sender?.username && (
+                            <p className="text-[11px] text-[#9E9EA8] light:text-zinc-500 font-mono-tabular truncate">
+                              @{req.sender.username}
+                            </p>
+                          )}
+                        </div>
+                        <span className="text-[11px] font-mono-tabular text-[#777777] light:text-[#666666] shrink-0">
+                          {formatRelativeTime(req.created_at)}
+                        </span>
+                      </div>
+                      {req.initial_message && (
+                        <p className="text-xs text-[#D4D4D8] light:text-zinc-700 mt-1.5 leading-relaxed">
+                          &ldquo;{req.initial_message}&rdquo;
+                        </p>
+                      )}
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            if (busyDmReqId) return;
+                            setBusyDmReqId(req.id);
+                            setInlineError(null);
+                            void onRespondDmRequest(req.id, 'accept')
+                              .catch((err) =>
+                                setInlineError(
+                                  err instanceof Error ? err.message : 'Unable to accept message request.'
+                                )
+                              )
+                              .finally(() => setBusyDmReqId(null));
+                          }}
+                          className="min-h-[34px] px-3.5 rounded-lg fc-btn-primary text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          {isBusy && <LoadingSpinner size="xs" inverted />}
+                          <span>Accept</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            if (busyDmReqId) return;
+                            setBusyDmReqId(req.id);
+                            setInlineError(null);
+                            void onRespondDmRequest(req.id, 'decline')
+                              .catch((err) =>
+                                setInlineError(
+                                  err instanceof Error ? err.message : 'Unable to decline message request.'
+                                )
+                              )
+                              .finally(() => setBusyDmReqId(null));
+                          }}
+                          className="min-h-[34px] px-3 rounded-lg bg-black light:bg-[#F1F1F4] border border-[#292929] light:border-black/15 text-[#B3B3B3] light:text-[#555555] hover:text-white light:hover:text-[#0A0A0A] text-xs cursor-pointer disabled:opacity-50"
+                        >
+                          Decline
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            if (busyDmReqId) return;
+                            setBusyDmReqId(req.id);
+                            setInlineError(null);
+                            void onRespondDmRequest(req.id, 'block')
+                              .catch((err) =>
+                                setInlineError(
+                                  err instanceof Error ? err.message : 'Unable to block sender.'
+                                )
+                              )
+                              .finally(() => setBusyDmReqId(null));
+                          }}
+                          className="min-h-[34px] px-3 rounded-lg bg-[#DC2626]/15 border border-[#DC2626]/40 text-[#FF5555] light:text-[#DC2626] hover:bg-[#DC2626]/25 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          Block
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </section>
+          )}
+
         {loading ? (
           <div className="py-16 flex justify-center">
             <LoadingSpinner size="lg" label="Loading notifications" />
           </div>
-        ) : filtered.length === 0 ? (
+        ) : filtered.length === 0 &&
+          !(
+            (category === 'all' || category === 'messages' || category === 'message_requests') &&
+            pendingDmRequests.length > 0
+          ) ? (
           <div className="py-16 text-center rounded-[24px] bg-[#111111] light:bg-white border border-[#292929] light:border-black/10 space-y-2">
             <Bell className="w-8 h-8 text-[#777777] mx-auto" />
-            <p className="font-display text-base font-semibold">{t('notif.caughtUp')}</p>
+            <p className="font-display text-base font-semibold">
+              {category === 'message_requests' ? 'No pending message requests' : t('notif.caughtUp')}
+            </p>
             <p className="text-xs text-[#B3B3B3] light:text-[#555555]">
-              {t('notif.caughtUpBody')}
+              {category === 'message_requests'
+                ? 'Incoming message requests from server members will appear here.'
+                : t('notif.caughtUpBody')}
             </p>
           </div>
         ) : (

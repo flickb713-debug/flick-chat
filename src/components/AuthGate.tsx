@@ -167,6 +167,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [checkingStepEmail, setCheckingStepEmail] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [offerBrowserGoogle, setOfferBrowserGoogle] = useState(false);
+  const [offerNewTabGoogle, setOfferNewTabGoogle] = useState(false);
   const [retryingBackend, setRetryingBackend] = useState(false);
   const [connectivityError, setConnectivityError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(initialAuthError);
@@ -739,6 +740,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setConflictKind(null);
     setInfoMsg(null);
     setOfferBrowserGoogle(false);
+    setOfferNewTabGoogle(false);
     let readyNow = backendReady;
     if (!readyNow) {
       await initializeSupabaseFromRuntime(true);
@@ -792,6 +794,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       } else {
         if (isNativeAndroid()) {
           setOfferBrowserGoogle(true);
+        } else if (
+          rawMsg.toLowerCase().includes('new tab') ||
+          rawMsg.toLowerCase().includes('auth/internal-error') ||
+          rawMsg.toLowerCase().includes('popup')
+        ) {
+          setOfferNewTabGoogle(true);
         }
         setError(rawMsg || 'Google sign-in failed. Please try again.');
       }
@@ -1106,6 +1114,17 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                           <span>Continue in Browser</span>
                         </button>
                       )}
+                      {offerNewTabGoogle && typeof window !== 'undefined' && (
+                        <a
+                          href={window.location.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[32px] px-3 rounded-lg bg-white text-black hover:bg-[#EAEAEA] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Globe className="w-3.5 h-3.5" />
+                          <span>Open in New Tab</span>
+                        </a>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1327,6 +1346,19 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                           <Globe className="w-3.5 h-3.5" />
                           <span>Continue in Browser</span>
                         </button>
+                      </div>
+                    )}
+                    {offerNewTabGoogle && typeof window !== 'undefined' && (
+                      <div className="flex flex-wrap gap-2 pt-0.5">
+                        <a
+                          href={window.location.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[30px] px-3 rounded-lg bg-white text-black hover:bg-[#EAEAEA] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Globe className="w-3.5 h-3.5" />
+                          <span>Open in New Tab</span>
+                        </a>
                       </div>
                     )}
                   </div>

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
+  CalendarCheck2,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -26,6 +27,10 @@ import type {
 } from '../types/flick';
 import { formatCoins } from '../data/shopCatalog';
 import {
+  DAILY_LOGIN_REWARD_COINS,
+  evaluateDailyLoginStatus,
+} from '../lib/dailyLoginReward';
+import {
   UNITY_ADS_DEFAULTS,
   getUnityAdsNativeStatus,
   initializeUnityAdsOnAndroid,
@@ -39,9 +44,11 @@ import { CoinLeaderboardView } from './CoinLeaderboardView';
 
 interface CoinCenterViewProps {
   currentBalance: number;
+  lastCoinClaimAt?: string | null;
   reducedMotion: boolean;
   initialState?: CoinCenterStatePayload | null;
   onBalanceUpdated: (nextBalance: number) => void;
+  onDailyClaimed?: (payload: { coins: number; lastCoinClaimAt: string; nextClaimAt: string }) => void;
   onClose: () => void;
   onOpenShop?: () => void;
 }
@@ -157,9 +164,11 @@ function classifyUnityAdError(rawMessage: string): { title: string; message: str
 
 export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
   currentBalance,
+  lastCoinClaimAt = null,
   reducedMotion,
   initialState = null,
   onBalanceUpdated,
+  onDailyClaimed,
   onClose,
   onOpenShop,
 }) => {
@@ -174,6 +183,14 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
   const [countdownLabel, setCountdownLabel] = useState(() =>
     formatCountdownUntil(initialState?.nextResetAt)
   );
+  const [dailyLastClaimAt, setDailyLastClaimAt] = useState<string | null>(
+    initialState?.dailyLogin?.lastClaimAt ?? lastCoinClaimAt ?? null
+  );
+  const [dailyClaiming, setDailyClaiming] = useState(false);
+  const [dailyClaimError, setDailyClaimError] = useState<string | null>(null);
+  const [dailyClaimSuccess, setDailyClaimSuccess] = useState<number | null>(null);
+  const [dailyTick, setDailyTick] = useState(() => Date.now());
+  const dailyClaimInFlightRef = useRef(false);
 
   // Unity Ads SDK initialization state (proactive on Android WebView)
   const [sdkPhase, setSdkPhase] = useState<SdkPhase>(() =>
@@ -243,12 +260,90 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
       const next = await api.fetchCoinCenterState();
       if (!mountedRef.current) return;
       setCenterState(next);
+      if (next.dailyLogin?.lastClaimAt !== undefined) {
+        setDailyLastClaimAt(next.dailyLogin.lastClaimAt);
+      }
       onBalanceUpdated(next.balance);
     } catch (err) {
       if (!mountedRef.current) return;
       setError(api.extractApiErrorMessage(err, 'Unable to load Coin Center.'));
     } finally {
       if (mountedRef.current) setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (lastCoinClaimAt && !dailyLastClaimAt) {
+      setDailyLastClaimAt(lastCoinClaimAt);
+    }
+  }, [lastCoinClaimAt, dailyLastClaimAt]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setDailyTick(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (dailyClaimSuccess === null) return;
+    const timer = window.setTimeout(() => {
+      if (mountedRef.current) setDailyClaimSuccess(null);
+    }, 3200);
+    return () => window.clearTimeout(timer);
+  }, [dailyClaimSuccess]);
+
+  const dailyLoginStatus = useMemo(
+    () => evaluateDailyLoginStatus(dailyLastClaimAt, dailyTick),
+    [dailyLastClaimAt, dailyTick]
+  );
+
+  const dailyCountdownLabel = useMemo(
+    () => formatCountdownUntil(dailyLoginStatus.nextClaimAt),
+    [dailyLoginStatus.nextClaimAt, dailyTick]
+  );
+
+  const handleClaimDailyLogin = async () => {
+    if (dailyClaimInFlightRef.current || dailyLoginStatus.claimedToday) return;
+    dailyClaimInFlightRef.current = true;
+    setDailyClaiming(true);
+    setDailyClaimError(null);
+    try {
+      const res = await api.claimDailyCoins();
+      if (!mountedRef.current) return;
+      setDailyLastClaimAt(res.lastCoinClaimAt);
+      setDailyClaimSuccess(res.awarded);
+      setCenterState((prev) =>
+        prev
+          ? {
+              ...prev,
+              balance: res.coins,
+              dailyLogin: {
+                rewardCoins: res.awarded,
+                utcDate: res.utcDate ?? evaluateDailyLoginStatus(res.lastCoinClaimAt).utcDate,
+                lastClaimAt: res.lastCoinClaimAt,
+                claimedToday: true,
+                canClaim: false,
+                nextClaimAt: res.nextClaimAt,
+                remainingMs: Math.max(0, Date.parse(res.nextClaimAt) - Date.now()),
+              },
+            }
+          : prev
+      );
+      onBalanceUpdated(res.coins);
+      onDailyClaimed?.({
+        coins: res.coins,
+        lastCoinClaimAt: res.lastCoinClaimAt,
+        nextClaimAt: res.nextClaimAt,
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setDailyClaimError(
+        api.extractApiErrorMessage(err, 'Unable to claim daily login reward.')
+      );
+    } finally {
+      dailyClaimInFlightRef.current = false;
+      if (mountedRef.current) setDailyClaiming(false);
     }
   };
 
@@ -798,6 +893,116 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                 )}
               </div>
             </div>
+          </section>
+
+          {/* Daily Login Reward Card — 50 Coins, Resets at 00:00 UTC */}
+          <section
+            aria-label="Daily Login Reward"
+            data-testid="daily-login-reward-card"
+            className="rounded-[26px] bg-[#0B0B0B] light:bg-white border border-white/25 light:border-black/10 p-5 sm:p-6 space-y-4 shadow-[0_18px_46px_rgba(0,0,0,0.55)] light:shadow-[0_12px_32px_rgba(0,0,0,0.06)] relative overflow-hidden"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-12 h-12 rounded-[16px] bg-white text-black light:bg-[#0A0A0A] light:text-white flex items-center justify-center shrink-0">
+                  <CalendarCheck2 className="w-6 h-6" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="font-display text-base sm:text-lg font-bold truncate">
+                    Daily Login Reward
+                  </h2>
+                  <p className="text-xs text-[#A3A3A3] light:text-[#555555] font-mono-tabular">
+                    +{DAILY_LOGIN_REWARD_COINS} Coins · Resets at 00:00 UTC
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`text-[11px] font-bold px-3 py-1.5 rounded-[12px] border shrink-0 ${
+                  dailyLoginStatus.claimedToday
+                    ? 'bg-[#141414] border-white/20 text-white/70 light:bg-[#ECECF0] light:border-black/10 light:text-black/60'
+                    : 'bg-white border-white text-black light:bg-[#0A0A0A] light:border-[#0A0A0A] light:text-white'
+                }`}
+              >
+                {dailyLoginStatus.claimedToday ? 'Claimed Today' : 'Available'}
+              </span>
+            </div>
+
+            <div className="rounded-[18px] bg-[#121212] light:bg-[#F5F5F7] border border-white/15 light:border-black/10 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-[11px] uppercase tracking-[0.14em] text-[#9E9EA8] light:text-[#666666] font-semibold">
+                  Reward Amount
+                </p>
+                <p className="font-display text-2xl font-bold font-mono-tabular flex items-center gap-2">
+                  <Coins className="w-5 h-5" />
+                  <span>{DAILY_LOGIN_REWARD_COINS} Coins</span>
+                </p>
+              </div>
+
+              <div className="text-start sm:text-end">
+                <p className="text-[11px] uppercase tracking-[0.14em] text-[#9E9EA8] light:text-[#666666] font-semibold">
+                  Next Reward
+                </p>
+                <p className="text-xs font-mono-tabular font-semibold text-white/90 light:text-[#1A1A1A] flex items-center gap-1.5 sm:justify-end mt-0.5">
+                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {dailyLoginStatus.claimedToday ? dailyCountdownLabel : 'Ready now'}
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <AnimatePresence>
+              {dailyClaimSuccess !== null && (
+                <motion.div
+                  key="daily-login-success"
+                  initial={reducedMotion ? false : { opacity: 0, scale: 0.96, y: 6 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={reducedMotion ? undefined : { opacity: 0, scale: 0.96, y: -4 }}
+                  transition={{ duration: reducedMotion ? 0 : 0.24, ease: [0.16, 1, 0.3, 1] }}
+                  className="rounded-[16px] bg-white text-black light:bg-[#0A0A0A] light:text-white px-4 py-3 flex items-center justify-center gap-2 text-xs font-bold"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>+{dailyClaimSuccess} Coins added to your balance!</span>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {dailyClaimError && (
+              <p className="text-xs text-[#E4E4E7] light:text-[#27272A] flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>{dailyClaimError}</span>
+              </p>
+            )}
+
+            {dailyLoginStatus.claimedToday ? (
+              <button
+                type="button"
+                disabled
+                className="w-full min-h-[48px] rounded-[18px] bg-[#161616] light:bg-[#ECECF0] border border-white/20 light:border-black/10 text-sm font-bold text-white/60 light:text-black/50 inline-flex items-center justify-center gap-2 cursor-not-allowed"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Claimed Today · Next in {dailyCountdownLabel}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={dailyClaiming}
+                onClick={() => void handleClaimDailyLogin()}
+                aria-label="Claim 50 Daily Login Coins"
+                className="w-full min-h-[48px] rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black light:bg-[#0A0A0A] light:hover:bg-[#222222] light:text-white text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer press-scale transition-colors disabled:opacity-60"
+              >
+                {dailyClaiming ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Claiming {DAILY_LOGIN_REWARD_COINS} Coins...</span>
+                  </>
+                ) : (
+                  <>
+                    <Coins className="w-4 h-4" />
+                    <span>Claim {DAILY_LOGIN_REWARD_COINS} Coins</span>
+                  </>
+                )}
+              </button>
+            )}
           </section>
 
           {/* Featured Daily Video Challenge #1 Card — Monochrome B&W */}

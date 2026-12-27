@@ -96,6 +96,7 @@ export async function joinGroupVoiceRoom(params: {
   onRemoteScreenStopped?: (peerId: string) => void;
   onLocalScreenStopped?: (reason?: string) => void;
   onPeerStateChange?: (peerId: string, state: 'connecting' | 'connected') => void;
+  onRemoteSpeakingChange?: (peerId: string, speaking: boolean) => void;
 }): Promise<VoiceRoomSession> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone access is unavailable in this environment.');
@@ -151,6 +152,13 @@ export async function joinGroupVoiceRoom(params: {
       if (speaking !== lastSpeaking) {
         lastSpeaking = speaking;
         params.onSpeakingChange(speaking);
+        if (channel) {
+          void channel.send({
+            type: 'broadcast',
+            event: 'voice-speaking',
+            payload: { userId: params.userId, speaking },
+          });
+        }
       }
       rafId = requestAnimationFrame(monitorSpeaking);
     };
@@ -328,6 +336,10 @@ export async function joinGroupVoiceRoom(params: {
             params.onRemoteScreenStopped?.(payload.userId);
           }
         })
+        .on('broadcast', { event: 'voice-speaking' }, ({ payload }) => {
+          if (!payload || payload.userId === params.userId) return;
+          params.onRemoteSpeakingChange?.(String(payload.userId), Boolean(payload.speaking));
+        })
         .on('presence', { event: 'join' }, ({ newPresences }) => {
           for (const p of newPresences) {
             const remoteId = p.presence_ref || (p as { user_id?: string }).user_id;
@@ -340,6 +352,7 @@ export async function joinGroupVoiceRoom(params: {
           for (const p of leftPresences) {
             const remoteId = p.presence_ref || (p as { user_id?: string }).user_id;
             if (!remoteId) continue;
+            params.onRemoteSpeakingChange?.(remoteId, false);
             const pc = peers.get(remoteId);
             if (pc) {
               pc.close();

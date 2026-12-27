@@ -18,7 +18,13 @@ import {
 import { Avatar } from './Avatar';
 import { LoadingSpinner } from './LoadingSpinner';
 import { canSupportScreenShare } from '../lib/callManager';
-import type { GroupChannel, Profile, VoiceParticipant } from '../types/flick';
+import { dedupeByKey } from '../lib/dedupe';
+import type {
+  GroupChannel,
+  Profile,
+  SpeechAlertsConfig,
+  VoiceParticipant,
+} from '../types/flick';
 
 interface VoiceRoomViewProps {
   channel: GroupChannel;
@@ -36,6 +42,9 @@ interface VoiceRoomViewProps {
   peerConnectionStates?: Record<string, 'connecting' | 'connected'>;
   error?: string | null;
   canInvite?: boolean;
+  speechAlertsConfig?: SpeechAlertsConfig | null;
+  userSpeechAlertsEnabled?: boolean;
+  onToggleSpeechAlertsOptOut?: (enabled: boolean) => Promise<void> | void;
   onBack: () => void;
   onJoinVoice: () => Promise<void> | void;
   onLeaveVoice: () => Promise<void> | void;
@@ -63,6 +72,9 @@ export const VoiceRoomView: React.FC<VoiceRoomViewProps> = ({
   peerConnectionStates = {},
   error = null,
   canInvite = true,
+  speechAlertsConfig = null,
+  userSpeechAlertsEnabled = true,
+  onToggleSpeechAlertsOptOut,
   onBack,
   onJoinVoice,
   onLeaveVoice,
@@ -76,6 +88,12 @@ export const VoiceRoomView: React.FC<VoiceRoomViewProps> = ({
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
   const [leaving, setLeaving] = useState(false);
   const [togglingShare, setTogglingShare] = useState(false);
+  const [speechAlertNotice, setSpeechAlertNotice] = useState<{
+    speakers: string[];
+    seconds: number;
+  } | null>(null);
+  const continuousSpeakStartRef = useRef<number | null>(null);
+  const lastAlertSentAtRef = useRef<number>(0);
 
   const activeScreenStream = localScreenStream || remoteScreenShare?.stream || null;
   const activePresenterName = localScreenStream
@@ -94,6 +112,93 @@ export const VoiceRoomView: React.FC<VoiceRoomViewProps> = ({
     }
     void el.play().catch(() => {});
   }, [activeScreenStream]);
+
+  // Privacy-safe Speech Activity Alerts: driven strictly by active Voice Room speaking state
+  // (never records audio or opens background mic outside Voice Room).
+  useEffect(() => {
+    const alertsActive =
+      isJoined &&
+      Boolean(speechAlertsConfig?.enabled) &&
+      userSpeechAlertsEnabled !== false;
+    if (!alertsActive) {
+      continuousSpeakStartRef.current = null;
+      setSpeechAlertNotice(null);
+      return;
+    }
+
+    const thresholdSec = Math.max(
+      5,
+      Math.min(300, Number(speechAlertsConfig?.threshold_seconds ?? 20))
+    );
+
+    const checkSpeaking = () => {
+      const activeSpeakers = participants
+        .filter((p) => {
+          const isSelf = p.user_id === currentUser.id;
+          return isSelf ? isSpeaking && !isMuted : Boolean(p.is_speaking && !p.is_muted);
+        })
+        .map((p) => p.profile?.display_name || (p.user_id === currentUser.id ? currentUser.display_name : 'Member'));
+
+      if (activeSpeakers.length === 0) {
+        continuousSpeakStartRef.current = null;
+        return;
+      }
+
+      const now = Date.now();
+      if (continuousSpeakStartRef.current === null) {
+        continuousSpeakStartRef.current = now;
+        return;
+      }
+
+      const elapsedSec = Math.floor((now - continuousSpeakStartRef.current) / 1000);
+      if (elapsedSec >= thresholdSec && now - lastAlertSentAtRef.current >= 30_000) {
+        lastAlertSentAtRef.current = now;
+        if (speechAlertsConfig?.notify_in_app !== false) {
+          setSpeechAlertNotice({ speakers: activeSpeakers, seconds: elapsedSec });
+        }
+        if (speechAlertsConfig?.notify_sound && typeof window !== 'undefined') {
+          try {
+            const Ctx =
+              window.AudioContext ||
+              (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+            if (Ctx) {
+              const ctx = new Ctx();
+              const osc = ctx.createOscillator();
+              const gain = ctx.createGain();
+              osc.type = 'sine';
+              osc.frequency.setValueAtTime(660, ctx.currentTime);
+              osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.14);
+              gain.gain.setValueAtTime(0.06, ctx.currentTime);
+              gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+              osc.connect(gain);
+              gain.connect(ctx.destination);
+              osc.start();
+              osc.stop(ctx.currentTime + 0.26);
+              window.setTimeout(() => void ctx.close().catch(() => {}), 350);
+            }
+          } catch {
+            // Ignore autoplay AudioContext restrictions
+          }
+        }
+      }
+    };
+
+    checkSpeaking();
+    const timer = window.setInterval(checkSpeaking, 1000);
+    return () => window.clearInterval(timer);
+  }, [
+    isJoined,
+    speechAlertsConfig?.enabled,
+    speechAlertsConfig?.threshold_seconds,
+    speechAlertsConfig?.notify_in_app,
+    speechAlertsConfig?.notify_sound,
+    userSpeechAlertsEnabled,
+    participants,
+    currentUser.id,
+    currentUser.display_name,
+    isSpeaking,
+    isMuted,
+  ]);
 
   const handleLeave = async () => {
     if (leaving) return;
@@ -115,10 +220,10 @@ export const VoiceRoomView: React.FC<VoiceRoomViewProps> = ({
     }
   };
 
-  const displayParticipants = participants.filter((p) => p.user_id);
+  const displayParticipants = dedupeByKey(participants, (p) => p.user_id);
 
   return (
-    <div className="h-full w-full flex flex-col bg-[#050505] text-white overflow-hidden">
+    <div className="h-full w-full flex flex-col bg-[#050505] light:bg-[#F5F5F7] text-white light:text-[#0A0A0A] overflow-hidden">
       {/* Header: Back | Channel Name | Screen Share + Invite */}
       <header className="px-4 py-3.5 border-b border-white/10 bg-[#0A0A0A] flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
@@ -194,6 +299,43 @@ export const VoiceRoomView: React.FC<VoiceRoomViewProps> = ({
 
       {/* Main Content */}
       <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
+        {speechAlertNotice && (
+          <div
+            role="status"
+            className="max-w-3xl mx-auto p-3.5 rounded-[18px] bg-[#141418] light:bg-white border border-amber-400/45 light:border-amber-600/40 text-xs text-white light:text-zinc-900 flex flex-wrap items-center justify-between gap-2.5"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="truncate">
+                Sustained speech activity ({speechAlertNotice.seconds}s):{' '}
+                <strong>{speechAlertNotice.speakers.join(', ')}</strong>
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {onToggleSpeechAlertsOptOut && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSpeechAlertNotice(null);
+                    void onToggleSpeechAlertsOptOut(false);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-white/10 light:bg-zinc-200 hover:bg-white/20 text-[11px] font-semibold cursor-pointer"
+                >
+                  Mute Alerts for Me
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSpeechAlertNotice(null)}
+                aria-label="Dismiss speech alert"
+                className="opacity-70 hover:opacity-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"

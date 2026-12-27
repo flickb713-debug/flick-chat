@@ -20,6 +20,7 @@ import { Avatar } from './Avatar';
 import { BrandLogo } from './BrandLogo';
 import { StreakFlameBadge } from './ChatStreakModal';
 import { ChatThread } from './ChatThread';
+import type { VideoFullscreenLaunchPayload } from './ChatVideoMessage';
 import { AsyncStateView } from './LoadingSpinner';
 import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { useI18n } from '../lib/i18n';
@@ -152,6 +153,7 @@ interface HomeWorkspaceProps {
   workspaceError?: string | null;
   onRetryWorkspace?: () => void;
   onPreviewMedia: (url: string, alt: string) => void;
+  onOpenFullscreenVideo?: (payload: VideoFullscreenLaunchPayload) => void;
   onJoinPublicGroup: (
     codeOrId: string
   ) => Promise<void | { pending?: boolean; message?: string }>;
@@ -190,6 +192,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   onOpenJoinGroup,
   onOpenFriendProfile,
   onStartDm,
+  onSendFriendRequest,
   onLoadOlderMessages,
   onSendMessage,
   onEditMessage,
@@ -240,6 +243,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   workspaceError = null,
   onRetryWorkspace,
   onPreviewMedia,
+  onOpenFullscreenVideo,
   onJoinPublicGroup,
   isVisible = true,
   onMessagesViewed,
@@ -502,6 +506,9 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               }
               onTypingSignal={() => onTypingSignal(activeConversation.id)}
               onOpenProfile={onOpenFriendProfile}
+              onStartDm={onStartDm}
+              onOpenConversation={(convId) => onSelectConversation(convId)}
+              onSendFriendRequest={onSendFriendRequest}
               onOpenGroupSettings={(section) => onOpenGroupSettings(activeConversation, section)}
               activeVoiceChannelId={activeVoiceChannelId}
               isJoiningVoice={isJoiningVoice}
@@ -518,6 +525,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               onDismissVoiceError={onDismissVoiceError}
               registerGroupBackHandler={registerGroupBackHandler}
               onPreviewMedia={onPreviewMedia}
+              onOpenFullscreenVideo={onOpenFullscreenVideo}
               isVisible={isVisible}
               chatStreak={streaksByConv?.[activeConversation.id] ?? null}
               onMessagesViewed={
@@ -549,7 +557,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                   >
                     <Coins className="w-4 h-4 text-white light:text-[#0A0A0A] shrink-0" />
                     <span className="font-mono-tabular text-xs font-bold">
-                      {formatCoins(currentUser.coins ?? 1000)}
+                      {formatCoins(currentUser.coins ?? 0)}
                     </span>
                   </button>
                 )}

@@ -15,6 +15,10 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { DEFAULT_AVATAR_DECORATIONS, formatCoins, RARITY_LABEL } from '../data/shopCatalog';
+import {
+  DAILY_LOGIN_REWARD_COINS,
+  evaluateDailyLoginStatus,
+} from '../lib/dailyLoginReward';
 import { giftShopItem } from '../services/flickApi';
 import type { AvatarDecoration, Profile, ProfileEffect, ShopGiftRecord } from '../types/flick';
 import { AnimatedAvatarDecoration } from './AnimatedAvatarDecoration';
@@ -127,11 +131,7 @@ const CoinIcon: React.FC<{ className?: string }> = ({ className = 'w-4 h-4' }) =
 );
 
 function getClaimCooldownRemainingMs(lastClaimAt: string | null): number {
-  if (!lastClaimAt) return 0;
-  const parsed = Date.parse(lastClaimAt);
-  if (!Number.isFinite(parsed)) return 0;
-  const cooldownMs = 12 * 60 * 60 * 1000;
-  return Math.max(0, parsed + cooldownMs - Date.now());
+  return evaluateDailyLoginStatus(lastClaimAt).remainingMs;
 }
 
 function formatDurationShort(ms: number): string {
@@ -1084,12 +1084,12 @@ export const ShopView: React.FC<ShopViewProps> = ({
                             <span>
                               {busyAction === 'claim'
                                 ? 'Claiming Coins...'
-                                : 'Claim +250 Daily Coins'}
+                                : `Claim +${DAILY_LOGIN_REWARD_COINS} Daily Coins`}
                             </span>
                           </button>
                         ) : (
                           <p className="text-xs text-[#A0A0A0]">
-                            Daily coin reward available in {formatDurationShort(claimRemainingMs)}
+                            Daily login reward resets in {formatDurationShort(claimRemainingMs)} (00:00 UTC)
                           </p>
                         )}
                       </div>

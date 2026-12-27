@@ -12,6 +12,10 @@ import type {
   ChatStreakState,
   UnityRewardedAdsStatus,
 } from '../src/types/flick.ts';
+import {
+  evaluateDailyLoginStatus,
+  INITIAL_STARTER_COINS as SHARED_INITIAL_STARTER_COINS,
+} from '../src/lib/dailyLoginReward.ts';
 
 export interface CoinsVerifiedUser {
   uid: string;
@@ -30,7 +34,7 @@ export const KARACHI_TIMEZONE = 'Asia/Karachi';
 export const DAILY_TASK_REWARD_COINS = 250;
 export const FIRST_DAY_TASK_QUOTA = 20;
 export const SUBSEQUENT_DAY_TASK_QUOTA = 10;
-export const INITIAL_STARTER_COINS = 1000;
+export const INITIAL_STARTER_COINS = SHARED_INITIAL_STARTER_COINS; // 0 Coins for new accounts
 export const UNITY_ANDROID_GAME_ID =
   (process.env.UNITY_ANDROID_GAME_ID || '800554800').trim() || '800554800';
 export const UNITY_REWARDED_PLACEMENT_ID =
@@ -1260,7 +1264,7 @@ export function createCoinsRouter(deps: {
         created_at: profile.created_at,
       });
 
-      const [completionsRes, txRes] = await Promise.all([
+      const [completionsRes, txRes, claimRowRes] = await Promise.all([
         supabaseAdmin
           .from('daily_task_completions')
           .select('*')
@@ -1273,7 +1277,18 @@ export function createCoinsRouter(deps: {
           .eq('user_id', profile.id)
           .order('created_at', { ascending: false })
           .limit(25),
+        supabaseAdmin
+          .from('profiles')
+          .select('last_coin_claim_at')
+          .eq('id', profile.id)
+          .maybeSingle(),
       ]);
+
+      const rawLastClaimAt =
+        claimRowRes.data && typeof (claimRowRes.data as { last_coin_claim_at?: unknown }).last_coin_claim_at === 'string'
+          ? ((claimRowRes.data as { last_coin_claim_at: string }).last_coin_claim_at || null)
+          : null;
+      const dailyLogin = evaluateDailyLoginStatus(rawLastClaimAt);
 
       const payload: CoinCenterStatePayload = {
         balance,
@@ -1290,6 +1305,7 @@ export function createCoinsRouter(deps: {
           : [],
         unityAds: getUnityAdsPublicStatus(),
         migration032Applied: dailyState.migration032Applied,
+        dailyLogin,
       };
 
       res.json(payload);

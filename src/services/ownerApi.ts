@@ -64,10 +64,27 @@ export function fetchOwnerDashboard(): Promise<any> {
   return ownerRequest('/dashboard');
 }
 
-export function fetchOwnerUsers(q = '', limit = 25): Promise<any> {
+export interface OwnerUserQueryParams {
+  q?: string;
+  status?: 'all' | 'active' | 'restricted' | 'suspended';
+  page?: number;
+  limit?: number;
+}
+
+export function fetchOwnerUsers(
+  qOrParams: string | OwnerUserQueryParams = '',
+  limit = 20
+): Promise<any> {
   const qs = new URLSearchParams();
-  if (q.trim()) qs.set('q', q.trim());
-  qs.set('limit', String(limit));
+  if (typeof qOrParams === 'string') {
+    if (qOrParams.trim()) qs.set('q', qOrParams.trim());
+    qs.set('limit', String(limit));
+  } else {
+    if (qOrParams.q?.trim()) qs.set('q', qOrParams.q.trim());
+    if (qOrParams.status && qOrParams.status !== 'all') qs.set('status', qOrParams.status);
+    qs.set('page', String(qOrParams.page || 1));
+    qs.set('limit', String(qOrParams.limit || limit));
+  }
   return ownerRequest(`/users?${qs.toString()}`);
 }
 
@@ -190,6 +207,111 @@ export function fetchOwnerShop(): Promise<any> {
 
 export function fetchOwnerEconomy(): Promise<any> {
   return ownerRequest('/economy');
+}
+
+export function grantOwnerCoins(payload: {
+  userId: string;
+  amount: number;
+  reason?: string;
+  idempotencyKey: string;
+}): Promise<any> {
+  return ownerRequest('/economy/coins/grant', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function grantOwnerShards(payload: {
+  userId: string;
+  amount: number;
+  reason?: string;
+  idempotencyKey: string;
+}): Promise<any> {
+  return ownerRequest('/economy/shards/grant', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface ShardRewardPlan {
+  id: string;
+  name: string;
+  description: string;
+  shards_amount: number;
+  bonus_shards: number;
+  display_order: number;
+  is_active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export function fetchOwnerShardPlans(): Promise<{ plans: ShardRewardPlan[]; migration038Applied: boolean }> {
+  return ownerRequest('/shard-plans');
+}
+
+export function createOwnerShardPlan(payload: {
+  name: string;
+  description?: string;
+  shards_amount: number;
+  bonus_shards?: number;
+  display_order?: number;
+  is_active?: boolean;
+}): Promise<{ plan: ShardRewardPlan }> {
+  return ownerRequest('/shard-plans', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateOwnerShardPlan(
+  planId: string,
+  payload: Partial<{
+    name: string;
+    description: string;
+    shards_amount: number;
+    bonus_shards: number;
+    display_order: number;
+    is_active: boolean;
+  }>
+): Promise<{ plan: ShardRewardPlan }> {
+  return ownerRequest(`/shard-plans/${encodeURIComponent(planId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteOwnerShardPlan(planId: string): Promise<{ ok: boolean }> {
+  return ownerRequest(`/shard-plans/${encodeURIComponent(planId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function assignOwnerShardPlan(
+  planId: string,
+  payload: { userId: string; reason?: string; idempotencyKey: string }
+): Promise<any> {
+  return ownerRequest(`/shard-plans/${encodeURIComponent(planId)}/assign`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchOwnerTransactions(params: {
+  type?: 'all' | 'coins' | 'shards';
+  user?: string;
+  from?: string;
+  to?: string;
+  page?: number;
+  limit?: number;
+}): Promise<any> {
+  const qs = new URLSearchParams();
+  if (params.type && params.type !== 'all') qs.set('type', params.type);
+  if (params.user?.trim()) qs.set('user', params.user.trim());
+  if (params.from) qs.set('from', params.from);
+  if (params.to) qs.set('to', params.to);
+  qs.set('page', String(params.page || 1));
+  qs.set('limit', String(params.limit || 25));
+  return ownerRequest(`/transactions?${qs.toString()}`);
 }
 
 export function fetchOwnerSubscriptions(): Promise<any> {

@@ -16,6 +16,9 @@ import { CallHistoryPage } from '../components/settings/QualityAndCallPages';
 import { SecurityPrivacyPage } from '../components/settings/ExtraSettingsPages';
 import { HomeWorkspace } from '../components/HomeWorkspace';
 import { AnimatedAvatarDecoration } from '../components/AnimatedAvatarDecoration';
+import { GroupSettingsModal } from '../components/GroupSettingsModal';
+import { VoiceRoomView } from '../components/VoiceRoomView';
+import { GiftModal } from '../components/GiftModal';
 import type {
   AppNotification,
   CoinCenterStatePayload,
@@ -27,6 +30,7 @@ import type {
   GroupPermissions,
   GroupRoleDef,
   Profile,
+  VoiceParticipant,
 } from '../types/flick';
 
 const BASE_PROFILE: Profile = {
@@ -554,6 +558,134 @@ describe('Duplicate React Key Protection & Winter Collection Animations', () => 
         onToggleMute={() => {}}
         onToggleDeafen={() => {}}
         onPreviewMedia={() => {}}
+      />
+    );
+
+    assertNoDuplicateKeyWarning();
+  });
+
+  it('renders GroupSettingsModal, VoiceRoomView, and GiftModal without duplicate key warnings', () => {
+    const groupConv: Conversation = {
+      id: 'g1',
+      name: 'Beta Clan',
+      type: 'group',
+      dm_pair_key: null,
+      description: 'Regression test group',
+      icon_url: null,
+      banner_url: null,
+      invite_code: 'BETA01',
+      is_public: true,
+      voice_room_enabled: true,
+      announcements_only: false,
+      created_by: BASE_PROFILE.id,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      members: [],
+      channels: [],
+      unread_count: 0,
+      last_message: null,
+    };
+
+    // Always-mounted closed state (exact state mounted in App.tsx on startup)
+    renderToStaticMarkup(
+      <GroupSettingsModal
+        open={false}
+        onClose={() => {}}
+        reducedMotion
+        group={null}
+        currentUserId={BASE_PROFILE.id}
+        friends={[]}
+        onInviteFriend={async () => {}}
+        onUpdateGroup={async () => {}}
+        onChangeRole={async () => {}}
+        onKickMember={async () => {}}
+        onLeaveGroup={async () => {}}
+      />
+    );
+
+    // Open state
+    renderToStaticMarkup(
+      <GroupSettingsModal
+        open
+        onClose={() => {}}
+        reducedMotion
+        group={groupConv}
+        currentUserId={BASE_PROFILE.id}
+        friends={[]}
+        onInviteFriend={async () => {}}
+        onUpdateGroup={async () => {}}
+        onChangeRole={async () => {}}
+        onKickMember={async () => {}}
+        onLeaveGroup={async () => {}}
+      />
+    );
+
+    const voiceChannel: GroupChannel = {
+      id: 'vc1',
+      conversation_id: 'g1',
+      category_id: 'cat1',
+      name: 'Lounge',
+      slug: 'lounge',
+      description: '',
+      channel_type: 'voice',
+      position: 0,
+      is_private: false,
+      is_readonly: false,
+      allowed_roles: ['member'],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    const dupVoiceParticipant: VoiceParticipant = {
+      conversation_id: 'g1',
+      user_id: PEER_PROFILE.id,
+      is_muted: false,
+      is_deafened: false,
+      is_speaking: false,
+      joined_at: '2026-01-01T00:00:00Z',
+      profile: PEER_PROFILE,
+    };
+
+    renderToStaticMarkup(
+      <VoiceRoomView
+        channel={voiceChannel}
+        groupName="Beta Clan"
+        currentUser={BASE_PROFILE}
+        participants={[dupVoiceParticipant, dupVoiceParticipant]}
+        isJoined
+        isMuted={false}
+        isDeafened={false}
+        isSpeaking={false}
+        onBack={() => {}}
+        onJoinVoice={() => {}}
+        onLeaveVoice={() => {}}
+        onToggleMute={() => {}}
+        onToggleDeafen={() => {}}
+        onToggleScreenShare={() => {}}
+        onOpenChannelChat={() => {}}
+        onOpenInvite={() => {}}
+      />
+    );
+
+    const dupCatalog = [...DEFAULT_AVATAR_DECORATIONS.slice(0, 2), ...DEFAULT_AVATAR_DECORATIONS.slice(0, 2)];
+    renderToStaticMarkup(
+      <GiftModal
+        open
+        mode="coins"
+        currentUserId={BASE_PROFILE.id}
+        itemName={DEFAULT_AVATAR_DECORATIONS[0]!.name}
+        itemId={DEFAULT_AVATAR_DECORATIONS[0]!.id}
+        catalogItems={dupCatalog}
+        priceLabel="500 Coins"
+        priceCoins={500}
+        userCoins={5000}
+        reducedMotion
+        initialRecipients={[
+          { id: PEER_PROFILE.id, display_name: PEER_PROFILE.display_name, username: PEER_PROFILE.username },
+          { id: PEER_PROFILE.id, display_name: PEER_PROFILE.display_name, username: PEER_PROFILE.username },
+        ]}
+        onClose={() => {}}
+        onConfirmGift={async () => {}}
       />
     );
 

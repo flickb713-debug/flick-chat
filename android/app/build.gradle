@@ -22,8 +22,8 @@ def hasReleaseSigning = releaseStoreFilePath &&
     releaseKeyAlias &&
     releaseKeyPassword
 
-def resolvedVersionCode = Math.max(1, (System.getenv('ANDROID_VERSION_CODE') ?: project.findProperty('VERSION_CODE') ?: '2').toString().toInteger())
-def resolvedVersionName = (System.getenv('ANDROID_VERSION_NAME') ?: project.findProperty('VERSION_NAME') ?: '1.0.1').toString()
+def resolvedVersionCode = Math.max(1, (System.getenv('ANDROID_VERSION_CODE') ?: project.findProperty('VERSION_CODE') ?: '3').toString().toInteger())
+def resolvedVersionName = (System.getenv('ANDROID_VERSION_NAME') ?: project.findProperty('VERSION_NAME') ?: '1.0.2').toString()
 
 android {
     namespace = "com.flickchat.app"

@@ -341,6 +341,7 @@ export interface GroupRoleDef {
   conversation_id: string;
   name: string;
   slug: string;
+  description?: string;
   color: string;
   icon_emoji?: string | null;
   display_separately?: boolean;
@@ -384,6 +385,9 @@ export interface GroupChannel {
   sync_permissions?: boolean;
   permissions?: Record<string, boolean>;
   unread_count?: number;
+  is_archived?: boolean;
+  archived_at?: string | null;
+  last_activity_at?: string;
   created_at: string;
   updated_at: string;
 }
@@ -493,19 +497,80 @@ export interface GroupAuditLog {
   actor?: Profile;
 }
 
+export type ReportTargetType = 'user' | 'message' | 'group' | 'channel';
+export type ReportWorkflowStatus =
+  | 'open'
+  | 'pending'
+  | 'under_review'
+  | 'reviewed'
+  | 'resolved'
+  | 'rejected'
+  | 'dismissed';
+
 export interface GroupReport {
   id: string;
   reporter_id: string;
   conversation_id?: string | null;
   target_user_id: string | null;
   target_message_id: string | null;
+  target_channel_id?: string | null;
+  target_type?: ReportTargetType;
   reason: string;
-  status: 'open' | 'reviewed' | 'resolved';
+  description?: string;
+  evidence_url?: string | null;
+  status: ReportWorkflowStatus;
   resolution_note?: string | null;
   resolved_by?: string | null;
+  resolved_at?: string | null;
   created_at: string;
+  updated_at?: string;
   reporter?: Profile;
   target_user?: Profile;
+}
+
+export interface GroupSecurityAlert {
+  id: string;
+  conversation_id: string;
+  user_id: string | null;
+  alert_type: string;
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  title: string;
+  details: Record<string, unknown>;
+  status: 'open' | 'acknowledged' | 'resolved';
+  resolved_by: string | null;
+  resolved_at: string | null;
+  created_at: string;
+  updated_at: string;
+  user?: Profile;
+}
+
+export interface DmMessageRequest {
+  id: string;
+  sender_id: string;
+  recipient_id: string;
+  source_group_id: string | null;
+  conversation_id: string | null;
+  initial_message: string;
+  status: 'pending' | 'accepted' | 'declined' | 'blocked';
+  created_at: string;
+  updated_at: string;
+  sender?: Profile;
+  recipient?: Profile;
+}
+
+export interface AutoModConfig {
+  block_links?: boolean;
+  max_mentions?: number;
+  duplicate_window_seconds?: number;
+  spam_burst_limit?: number;
+  spam_window_seconds?: number;
+}
+
+export interface SpeechAlertsConfig {
+  enabled?: boolean;
+  threshold_seconds?: number;
+  notify_in_app?: boolean;
+  notify_sound?: boolean;
 }
 
 export interface GroupDashboardStats {
@@ -519,10 +584,16 @@ export interface GroupDashboardStats {
   channelCount: number;
 }
 
+export type ChannelNotifyLevel = 'all' | 'mentions' | 'nothing' | 'mute';
+
 export interface ConversationMember {
   conversation_id: string;
   user_id: string;
   role: GroupRole;
+  nickname?: string | null;
+  is_verified?: boolean;
+  verified_by?: string | null;
+  verified_at?: string | null;
   custom_role_id?: string | null;
   additional_role_ids?: string[] | null;
   custom_role?: GroupRoleDef | null;
@@ -531,9 +602,108 @@ export interface ConversationMember {
   muted: boolean;
   muted_until?: string | null;
   muted_reason?: string | null;
-  notify_level?: 'all' | 'mentions' | 'mute';
+  notify_level?: ChannelNotifyLevel;
+  previous_notify_level?: 'all' | 'mentions' | 'nothing';
+  hide_muted_channels?: boolean;
+  speech_alerts_enabled?: boolean;
+  is_restricted?: boolean;
   can_post_announcements?: boolean;
   profile?: Profile;
+}
+
+export type ChannelDetailsTab = 'members' | 'media' | 'pins' | 'threads' | 'links' | 'files';
+
+export interface ChannelMemberItem {
+  user_id: string;
+  role: GroupRole;
+  nickname?: string | null;
+  is_verified?: boolean;
+  verified_at?: string | null;
+  custom_role_id?: string | null;
+  additional_role_ids?: string[];
+  joined_at: string;
+  muted_until?: string | null;
+  muted_reason?: string | null;
+  is_restricted?: boolean;
+  profile?: Profile;
+  assigned_roles: GroupRoleDef[];
+}
+
+export interface ChannelThreadItem {
+  id: string;
+  conversation_id: string;
+  channel_id: string;
+  starter_message_id: string | null;
+  title: string;
+  reply_count: number;
+  last_message_at: string;
+  created_at: string;
+  created_by: string | null;
+  creator?: Profile;
+  is_derived?: boolean;
+}
+
+export interface ChannelLinkItem {
+  id: string;
+  message_id: string;
+  url: string;
+  hostname: string;
+  context: string;
+  created_at: string;
+  sender?: Profile;
+}
+
+export interface ChannelDetailsOverview {
+  channel: GroupChannel;
+  category: GroupCategory | null;
+  member_count: number;
+  my_notify_level: ChannelNotifyLevel;
+  can_manage_channel: boolean;
+  can_pin_messages: boolean;
+  counts: {
+    members: number;
+    media: number;
+    pins: number;
+    threads: number;
+    files: number;
+  };
+}
+
+export interface ChannelDetailsResponse {
+  tab: ChannelDetailsTab | 'overview';
+  overview?: ChannelDetailsOverview;
+  members?: ChannelMemberItem[];
+  media?: Message[];
+  pins?: Message[];
+  threads?: ChannelThreadItem[];
+  links?: ChannelLinkItem[];
+  files?: Message[];
+  roles?: GroupRoleDef[];
+  total: number;
+  hasMore: boolean;
+}
+
+export interface MemberDetailPermissions {
+  canManage: boolean;
+  canChangeNickname: boolean;
+  canManageRoles: boolean;
+  canVerify: boolean;
+  canTimeout: boolean;
+  canKick: boolean;
+  canBan: boolean;
+  canTransferOwnership: boolean;
+  callerRank: number;
+  targetRank: number;
+  callerRole: GroupRole;
+}
+
+export interface MemberDetailProfileResponse {
+  member: ChannelMemberItem;
+  mutualGroups: Array<{ id: string; name: string; icon_url: string | null; member_count: number }>;
+  friendshipStatus: 'none' | 'pending_outgoing' | 'pending_incoming' | 'accepted' | 'blocked';
+  friendshipId: string | null;
+  availableRoles: GroupRoleDef[];
+  permissions: MemberDetailPermissions;
 }
 
 export interface Conversation {
@@ -561,6 +731,8 @@ export interface Conversation {
   server_template?: string;
   theme_preset?: string;
   welcome_message?: string;
+  welcome_templates?: string[];
+  welcome_random_enabled?: boolean;
   member_rules?: string;
   allow_direct_messages?: boolean;
   allow_message_requests?: boolean;
@@ -569,7 +741,9 @@ export interface Conversation {
   automod_enabled?: boolean;
   automod_blocked_words?: string[];
   automod_anti_spam?: boolean;
-  security_verification_level?: 'none' | 'low' | 'medium' | 'high';
+  automod_config?: AutoModConfig;
+  speech_alerts_config?: SpeechAlertsConfig;
+  security_verification_level?: 'none' | 'low' | 'medium' | 'high' | 'highest';
   security_join_protection?: boolean;
   security_suspicious_alerts?: boolean;
   boost_count?: number;
@@ -577,6 +751,8 @@ export interface Conversation {
   community_enabled?: boolean;
   inactive_channel_id?: string | null;
   inactive_timeout_seconds?: number;
+  inactive_warning_seconds?: number;
+  inactive_auto_archive?: boolean;
   system_channel_id?: string | null;
   system_welcome_messages?: boolean;
   system_welcome_stickers?: boolean;
@@ -616,6 +792,7 @@ export interface GroupWorkspacePayload {
   bans: GroupBan[];
   joinRequests: GroupJoinRequest[];
   reports: GroupReport[];
+  securityAlerts?: GroupSecurityAlert[];
   auditLogs: GroupAuditLog[];
   permissionOverrides?: Array<{
     id: string;
@@ -655,6 +832,7 @@ export interface Message {
   content: string;
   message_type: MessageType;
   attachment_url: string | null;
+  attachment_storage_ref?: string | null;
   attachment_name: string | null;
   attachment_mime: string | null;
   attachment_size: number | null;
@@ -891,6 +1069,16 @@ export interface UnityRewardedAdsStatus {
   requiresNativeAndroid: boolean;
 }
 
+export interface DailyLoginRewardState {
+  rewardCoins: number;
+  utcDate: string;
+  lastClaimAt: string | null;
+  claimedToday: boolean;
+  canClaim: boolean;
+  nextClaimAt: string;
+  remainingMs: number;
+}
+
 export interface CoinCenterStatePayload {
   balance: number;
   karachiDate: string;
@@ -902,6 +1090,7 @@ export interface CoinCenterStatePayload {
   transactions: CoinTransactionRecord[];
   unityAds: UnityRewardedAdsStatus;
   migration032Applied: boolean;
+  dailyLogin?: DailyLoginRewardState;
 }
 
 export interface CoinLeaderboardEntry {

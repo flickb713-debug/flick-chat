@@ -33,6 +33,15 @@ import {
 } from '../lib/capacitorBridge';
 import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { createRequestDeduper } from '../lib/perfUtils';
+import {
+  cacheSignedUrl,
+  DEFAULT_SIGNED_URL_TTL_SECONDS,
+  invalidateCachedSignedUrl,
+  lookupStorageRefForUrl,
+  parseStorageRef,
+  probeVideoFileMetadata,
+  resolveStorageRefsBatch,
+} from '../lib/videoMediaCache';
 import { firebaseAuth, googleAuthProvider } from '../lib/firebase';
 
 const workspaceRequestDeduper = createRequestDeduper();
@@ -70,6 +79,10 @@ import {
 import type {
   AppNotification,
   AvatarDecoration,
+  ChannelDetailsResponse,
+  ChannelDetailsTab,
+  ChannelNotifyLevel,
+  ChannelThreadItem,
   CommunityAnnouncement,
   CommunityBoost,
   CommunityEvent,
@@ -77,6 +90,7 @@ import type {
   CommunityTemplateType,
   Conversation,
   ConversationMember,
+  DmMessageRequest,
   Friendship,
   GamingEvent,
   GenderOption,
@@ -88,10 +102,14 @@ import type {
   GroupReport,
   GroupRole,
   GroupRoleDef,
+  GroupSecurityAlert,
   GroupWorkspacePayload,
+  MemberDetailProfileResponse,
   Message,
   MessageReaction,
   Profile,
+  ReportTargetType,
+  ReportWorkflowStatus,
   ShopStatePayload,
   TeamRecruitment,
   UserDecoration,
@@ -280,6 +298,8 @@ export function formatFirebaseAuthError(err: unknown): string {
         return 'This sign-in method is not supported in this mobile WebView. Use Email & Password to sign in.';
       case 'auth/operation-not-allowed':
         return 'This sign-in method is not enabled in Firebase Authentication Console yet.';
+      case 'auth/internal-error':
+        return 'Google sign-in popup could not complete in this browser view (often caused by embedded preview storage/cookie restrictions). Open FLICK CHAT in a new tab, allow popups/third-party cookies, or sign in with Email & Password.';
       default:
         return err.message || 'Authentication error occurred.';
     }
@@ -490,6 +510,39 @@ export function clearCachedProfile(): void {
   }
 }
 
+type SyncedFirebaseSessionResult = {
+  profile: Profile;
+  linkedExisting: boolean;
+  tokenRoleClaim: string | null;
+  hasAuthenticatedRoleClaim: boolean;
+  claimError: string | null;
+};
+
+const inFlightSessionSyncByUid = new Map<string, Promise<SyncedFirebaseSessionResult>>();
+
+function hasExplicitProfileMetadata(
+  options?: {
+    displayName?: string;
+    username?: string;
+    gender?: GenderOption;
+    dateOfBirth?: string;
+    country?: string;
+    countryCode?: string;
+    avatarUrl?: string;
+  }
+): boolean {
+  if (!options) return false;
+  return Boolean(
+    options.displayName ||
+      options.username ||
+      options.gender ||
+      options.dateOfBirth ||
+      options.country ||
+      options.countryCode ||
+      options.avatarUrl
+  );
+}
+
 export async function syncFirebaseSessionWithBackend(
   fbUser: FirebaseUser,
   options?: {
@@ -501,104 +554,118 @@ export async function syncFirebaseSessionWithBackend(
     countryCode?: string;
     avatarUrl?: string;
   }
-): Promise<{
-  profile: Profile;
-  linkedExisting: boolean;
-  tokenRoleClaim: string | null;
-  hasAuthenticatedRoleClaim: boolean;
-  claimError: string | null;
-}> {
-  if (!isSupabaseConfigured) {
-    await initializeSupabaseFromRuntime();
+): Promise<SyncedFirebaseSessionResult> {
+  const canDedupe = !hasExplicitProfileMetadata(options);
+  if (canDedupe) {
+    const existing = inFlightSessionSyncByUid.get(fbUser.uid);
+    if (existing) {
+      return existing;
+    }
   }
 
-  const idToken =
-    (await getFreshFirebaseIdToken(false)) ?? (await fbUser.getIdToken(false));
-  const initialDiag = inspectFirebaseIdTokenClaims(idToken, 5_000);
-
-  const response = await apiFetchWithRetry(
-    '/api/auth/session',
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({
-        displayName: options?.displayName,
-        username: options?.username,
-        gender: options?.gender,
-        dateOfBirth: options?.dateOfBirth,
-        country: options?.country,
-        countryCode: options?.countryCode,
-        avatarUrl: options?.avatarUrl,
-      }),
-    },
-    { retries: 1, timeoutMs: 15_000, contextLabel: 'FLICK CHAT backend' }
-  );
-
-  const data = (await response.json().catch(() => ({}))) as {
-    profile?: Profile;
-    supabaseAccessToken?: string;
-    expiresAt?: number;
-    linkedExisting?: boolean;
-    hasAuthenticatedRoleClaim?: boolean;
-    customRoleClaimAssigned?: boolean;
-    needsTokenRefresh?: boolean;
-    adminCredentialConfigured?: boolean;
-    claimError?: string | null;
-    error?: string;
-  };
-
-  if (!response.ok || !data.profile || !data.supabaseAccessToken) {
-    throw new Error(
-      data.error || 'Failed to verify Firebase session with the FLICK CHAT backend.'
-    );
-  }
-
-  let activeToken: string | null = idToken;
-  let finalDiag = initialDiag;
-
-  // Force-refresh Firebase ID token whenever the backend assigned or confirmed role="authenticated"
-  // while the cached client token did not yet include it.
-  if (
-    data.customRoleClaimAssigned ||
-    data.needsTokenRefresh ||
-    (!initialDiag.hasAuthenticatedRoleClaim && data.hasAuthenticatedRoleClaim)
-  ) {
-    activeToken = (await getFreshFirebaseIdToken(true)) ?? (await fbUser.getIdToken(true));
-    finalDiag = inspectFirebaseIdTokenClaims(activeToken, 5_000);
-
-    // Retry once after brief delay if Firebase STS propagation lagged right after setCustomUserClaims
-    if (!finalDiag.hasAuthenticatedRoleClaim && data.hasAuthenticatedRoleClaim) {
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      activeToken = (await getFreshFirebaseIdToken(true)) ?? (await fbUser.getIdToken(true));
-      finalDiag = inspectFirebaseIdTokenClaims(activeToken, 5_000);
+  const runSync = async (): Promise<SyncedFirebaseSessionResult> => {
+    if (!isSupabaseConfigured) {
+      await initializeSupabaseFromRuntime();
     }
 
-    logSafeFirebaseTokenDiagnostics('Post-claim force-refreshed Firebase ID token', finalDiag);
-  } else {
-    setSupabaseBridgeToken(
-      idToken,
-      data.expiresAt ?? Date.now() + 50 * 60_000
+    const idToken =
+      (await getFreshFirebaseIdToken(false)) ?? (await fbUser.getIdToken(false));
+    const initialDiag = inspectFirebaseIdTokenClaims(idToken, 5_000);
+
+    const response = await apiFetchWithRetry(
+      '/api/auth/session',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          displayName: options?.displayName,
+          username: options?.username,
+          gender: options?.gender,
+          dateOfBirth: options?.dateOfBirth,
+          country: options?.country,
+          countryCode: options?.countryCode,
+          avatarUrl: options?.avatarUrl,
+        }),
+      },
+      { retries: 1, timeoutMs: 15_000, contextLabel: 'FLICK CHAT backend' }
     );
-    logSafeFirebaseTokenDiagnostics('Verified Firebase ID token', finalDiag);
-  }
 
-  if (activeToken && finalDiag.hasAuthenticatedRoleClaim) {
-    setSupabaseBridgeToken(activeToken, data.expiresAt ?? Date.now() + 50 * 60_000);
-  }
+    const data = (await response.json().catch(() => ({}))) as {
+      profile?: Profile;
+      supabaseAccessToken?: string;
+      expiresAt?: number;
+      linkedExisting?: boolean;
+      hasAuthenticatedRoleClaim?: boolean;
+      customRoleClaimAssigned?: boolean;
+      needsTokenRefresh?: boolean;
+      adminCredentialConfigured?: boolean;
+      claimError?: string | null;
+      error?: string;
+    };
 
-  saveCachedProfile(fbUser.uid, data.profile);
+    if (!response.ok || !data.profile || !data.supabaseAccessToken) {
+      throw new Error(
+        data.error || 'Failed to verify Firebase session with the FLICK CHAT backend.'
+      );
+    }
 
-  return {
-    profile: data.profile,
-    linkedExisting: Boolean(data.linkedExisting),
-    tokenRoleClaim: finalDiag.roleClaim,
-    hasAuthenticatedRoleClaim: finalDiag.hasAuthenticatedRoleClaim,
-    claimError: data.claimError ?? null,
+    let activeToken: string | null = idToken;
+    let finalDiag = initialDiag;
+
+    // Force-refresh Firebase ID token whenever the backend assigned or confirmed role="authenticated"
+    // while the cached client token did not yet include it.
+    if (
+      data.customRoleClaimAssigned ||
+      data.needsTokenRefresh ||
+      (!initialDiag.hasAuthenticatedRoleClaim && data.hasAuthenticatedRoleClaim)
+    ) {
+      activeToken = (await getFreshFirebaseIdToken(true)) ?? (await fbUser.getIdToken(true));
+      finalDiag = inspectFirebaseIdTokenClaims(activeToken, 5_000);
+
+      // Retry once after brief delay if Firebase STS propagation lagged right after setCustomUserClaims
+      if (!finalDiag.hasAuthenticatedRoleClaim && data.hasAuthenticatedRoleClaim) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        activeToken = (await getFreshFirebaseIdToken(true)) ?? (await fbUser.getIdToken(true));
+        finalDiag = inspectFirebaseIdTokenClaims(activeToken, 5_000);
+      }
+
+      logSafeFirebaseTokenDiagnostics('Post-claim force-refreshed Firebase ID token', finalDiag);
+    } else {
+      setSupabaseBridgeToken(
+        idToken,
+        data.expiresAt ?? Date.now() + 50 * 60_000
+      );
+      logSafeFirebaseTokenDiagnostics('Verified Firebase ID token', finalDiag);
+    }
+
+    if (activeToken && finalDiag.hasAuthenticatedRoleClaim) {
+      setSupabaseBridgeToken(activeToken, data.expiresAt ?? Date.now() + 50 * 60_000);
+    }
+
+    saveCachedProfile(fbUser.uid, data.profile);
+
+    return {
+      profile: data.profile,
+      linkedExisting: Boolean(data.linkedExisting),
+      tokenRoleClaim: finalDiag.roleClaim,
+      hasAuthenticatedRoleClaim: finalDiag.hasAuthenticatedRoleClaim,
+      claimError: data.claimError ?? null,
+    };
   };
+
+  if (!canDedupe) {
+    return runSync();
+  }
+
+  const promise = runSync().finally(() => {
+    inFlightSessionSyncByUid.delete(fbUser.uid);
+  });
+  inFlightSessionSyncByUid.set(fbUser.uid, promise);
+  return promise;
 }
 
 export async function signUpWithEmail(params: {
@@ -955,16 +1022,64 @@ export async function signInWithGoogle(): Promise<{
   } catch (err) {
     if (err instanceof AuthAccountConflictError) throw err;
     if (err instanceof FirebaseError) {
-      console.error('[FLICK GoogleAuth] Web popup sign-in error:', {
+      const embedded = isEmbeddedInIframe();
+      const diag = {
         code: err.code,
         message: err.message,
         origin: typeof window !== 'undefined' ? window.location.origin : 'unknown',
-      });
-      if (err.code === 'auth/popup-blocked') {
-        markWebGoogleRedirectPending('redirect');
-        await signInWithRedirect(auth, googleAuthProvider);
-        return { profile: null, isNewUser: false, redirecting: true };
+        embedded,
+      };
+
+      const isExpectedPopupRestriction =
+        err.code === 'auth/popup-blocked' ||
+        err.code === 'auth/internal-error' ||
+        err.code === 'auth/popup-closed-by-user' ||
+        err.code === 'auth/cancelled-popup-request' ||
+        err.code === 'auth/operation-not-supported-in-this-environment';
+
+      if (isExpectedPopupRestriction) {
+        console.warn('[FLICK GoogleAuth] Web popup sign-in interrupted:', diag);
+      } else {
+        console.error('[FLICK GoogleAuth] Web popup sign-in error:', diag);
       }
+
+      if (err.code === 'auth/internal-error') {
+        const current = auth.currentUser;
+        const alreadyGoogle = Boolean(
+          current && current.providerData.some((p) => p.providerId === 'google.com')
+        );
+        if (current && alreadyGoogle) {
+          const synced = await syncFirebaseSessionWithBackend(current);
+          return {
+            profile: synced.profile,
+            isNewUser: false,
+            redirecting: false,
+          };
+        }
+      }
+
+      if (
+        (err.code === 'auth/popup-blocked' || err.code === 'auth/internal-error') &&
+        !embedded
+      ) {
+        try {
+          markWebGoogleRedirectPending('redirect');
+          await signInWithRedirect(auth, googleAuthProvider);
+          return { profile: null, isNewUser: false, redirecting: true };
+        } catch (redirectErr) {
+          consumeWebGoogleRedirectPending();
+          throw new Error(
+            formatNetworkFetchError(formatFirebaseAuthError(redirectErr), 'FLICK CHAT backend')
+          );
+        }
+      }
+
+      if (err.code === 'auth/popup-blocked' && embedded) {
+        throw new Error(
+          'Your browser blocked the Google sign-in popup inside this preview window. Open FLICK CHAT in a new tab or sign in with Email & Password.'
+        );
+      }
+
       if (err.code === 'auth/account-exists-with-different-credential') {
         const pendingCredential = GoogleAuthProvider.credentialFromError(err);
         const conflictEmail = extractConflictEmail(err);
@@ -981,6 +1096,15 @@ export async function signInWithGoogle(): Promise<{
       }
     }
     throw new Error(formatNetworkFetchError(formatFirebaseAuthError(err), 'FLICK CHAT backend'));
+  }
+}
+
+function isEmbeddedInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
   }
 }
 
@@ -1348,7 +1472,7 @@ function normalizeClientProfile(row: Profile): Profile {
       ? row.coins
       : typeof shopPrefs?.coins === 'number' && Number.isFinite(shopPrefs.coins)
       ? shopPrefs.coins
-      : 1000;
+      : 0;
   const rawShards =
     typeof row.shards === 'number' && Number.isFinite(row.shards)
       ? row.shards
@@ -2777,34 +2901,72 @@ export async function fetchMessages(
   }
 
   const msgById = new Map(list.map((m) => [m.id, m]));
+  const rawStorageRefs = list
+    .map((m) => m.attachment_url)
+    .filter((u): u is string => Boolean(u && parseStorageRef(u)));
+  const resolvedSignedMap =
+    rawStorageRefs.length > 0
+      ? await resolveStorageRefsBatch(client, rawStorageRefs, {
+          ttlSeconds: DEFAULT_SIGNED_URL_TTL_SECONDS,
+        })
+      : new Map<string, string>();
 
-  return Promise.all(
-    list.map(async (m) => {
-      let attachmentUrl = m.attachment_url;
-      if (attachmentUrl?.startsWith('storage://chat-media/')) {
-        const objectPath = attachmentUrl.replace('storage://chat-media/', '');
-        const { data: signed } = await client.storage
-          .from('chat-media')
-          .createSignedUrl(objectPath, 3600);
-        if (signed?.signedUrl) attachmentUrl = signed.signedUrl;
-      } else if (attachmentUrl?.startsWith('storage://voice-messages/')) {
-        const objectPath = attachmentUrl.replace('storage://voice-messages/', '');
-        const { data: signed } = await client.storage
-          .from('voice-messages')
-          .createSignedUrl(objectPath, 3600);
-        if (signed?.signedUrl) attachmentUrl = signed.signedUrl;
-      }
+  return list.map((m) => {
+    const rawAttachment = m.attachment_url;
+    const parsedRef = parseStorageRef(rawAttachment);
+    const attachmentUrl = parsedRef
+      ? resolvedSignedMap.get(parsedRef.rawRef) ?? rawAttachment
+      : rawAttachment;
 
-      return {
-        ...m,
-        attachment_url: attachmentUrl,
-        sender: senderMap.get(m.sender_id),
-        reply_to: m.reply_to_id ? msgById.get(m.reply_to_id) ?? null : null,
-        reactions: reactionsList.filter((r) => r.message_id === m.id),
-        reads: readsList.filter((rd) => rd.message_id === m.id),
-      };
-    })
-  );
+    return {
+      ...m,
+      attachment_url: attachmentUrl,
+      attachment_storage_ref: parsedRef ? parsedRef.rawRef : m.attachment_storage_ref ?? null,
+      sender: senderMap.get(m.sender_id),
+      reply_to: m.reply_to_id ? msgById.get(m.reply_to_id) ?? null : null,
+      reactions: reactionsList.filter((r) => r.message_id === m.id),
+      reads: readsList.filter((rd) => rd.message_id === m.id),
+    };
+  });
+}
+
+/**
+ * Refreshes an expired or broken Supabase signed media URL using its canonical
+ * `storage://` reference (or reverse-lookup cache) without busting valid URLs.
+ */
+export async function refreshSignedMediaUrl(
+  storageRefOrUrl: string,
+  options?: { forceRefresh?: boolean }
+): Promise<string | null> {
+  const rawRef = lookupStorageRefForUrl(storageRefOrUrl);
+  if (!rawRef) return null;
+  if (options?.forceRefresh) {
+    invalidateCachedSignedUrl(rawRef);
+  }
+  const client = requireSupabaseClient();
+  const resolved = await resolveStorageRefsBatch(client, [rawRef], {
+    ttlSeconds: DEFAULT_SIGNED_URL_TTL_SECONDS,
+    forceRefresh: Boolean(options?.forceRefresh),
+  });
+  return resolved.get(rawRef) ?? null;
+}
+
+/**
+ * Builds an authenticated HTTP Range streaming URL (`/api/media/stream`) for
+ * private storage objects (used for CORS-safe saving or explicit Range streaming).
+ */
+export function buildAuthenticatedMediaStreamUrl(
+  storageRef: string,
+  options?: { download?: boolean; fileName?: string }
+): string | null {
+  const parsed = parseStorageRef(storageRef);
+  if (!parsed) return null;
+  const params = new URLSearchParams({ ref: parsed.rawRef });
+  if (options?.download) {
+    params.set('download', '1');
+    if (options.fileName) params.set('name', options.fileName);
+  }
+  return `${getApiBaseUrl()}/api/media/stream?${params.toString()}`;
 }
 
 export async function sendMessage(params: {
@@ -2884,6 +3046,13 @@ export async function sendMessage(params: {
       }
     }
 
+    if (check.mediaType === 'video') {
+      const meta = await probeVideoFileMetadata(params.attachmentFile);
+      if (meta.durationSeconds && meta.durationSeconds > 0) {
+        durationSeconds = meta.durationSeconds;
+      }
+    }
+
     params.onUploadProgress?.(12);
     const ext = params.attachmentFile.name.split('.').pop() || 'bin';
     const path = `${params.conversationId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
@@ -2891,7 +3060,8 @@ export async function sendMessage(params: {
     const { error: uploadErr } = await client.storage
       .from('chat-media')
       .upload(path, params.attachmentFile, {
-        cacheControl: '3600',
+        // Object paths are immutable unique keys — longer cacheControl improves Range chunk reuse
+        cacheControl: check.mediaType === 'video' ? '86400' : '3600',
         upsert: false,
         contentType: params.attachmentFile.type || undefined,
       });
@@ -3003,16 +3173,16 @@ export async function sendMessage(params: {
   if (!params.channelId && created?.id && firebaseAuth?.currentUser) {
     void dispatchDmPushNotification(params.conversationId, created.id).catch(() => {});
   }
-  if (created.attachment_url?.startsWith('storage://chat-media/')) {
-    const objectPath = created.attachment_url.replace('storage://chat-media/', '');
-    const { data: signed } = await client.storage.from('chat-media').createSignedUrl(objectPath, 3600);
-    if (signed?.signedUrl) created.attachment_url = signed.signedUrl;
-  } else if (created.attachment_url?.startsWith('storage://voice-messages/')) {
-    const objectPath = created.attachment_url.replace('storage://voice-messages/', '');
+  const parsedCreatedRef = parseStorageRef(created.attachment_url);
+  if (parsedCreatedRef) {
+    created.attachment_storage_ref = parsedCreatedRef.rawRef;
     const { data: signed } = await client.storage
-      .from('voice-messages')
-      .createSignedUrl(objectPath, 3600);
-    if (signed?.signedUrl) created.attachment_url = signed.signedUrl;
+      .from(parsedCreatedRef.bucket)
+      .createSignedUrl(parsedCreatedRef.objectPath, DEFAULT_SIGNED_URL_TTL_SECONDS);
+    if (signed?.signedUrl) {
+      cacheSignedUrl(parsedCreatedRef.rawRef, signed.signedUrl, DEFAULT_SIGNED_URL_TTL_SECONDS);
+      created.attachment_url = signed.signedUrl;
+    }
   }
 
   return created;
@@ -3614,6 +3784,12 @@ export async function patchGroupSettings(
       | 'system_boost_messages'
       | 'system_setup_tips'
       | 'show_boost_progress_bar'
+      | 'welcome_templates'
+      | 'welcome_random_enabled'
+      | 'inactive_warning_seconds'
+      | 'inactive_auto_archive'
+      | 'automod_config'
+      | 'speech_alerts_config'
     >
   >
 ): Promise<Conversation> {
@@ -3624,6 +3800,7 @@ export async function patchGroupSettings(
       body: JSON.stringify(updates),
     }
   );
+  invalidateWorkspaceCaches();
   return res.group;
 }
 
@@ -3651,6 +3828,7 @@ export async function createCustomGroupRole(
   groupId: string,
   payload: {
     name: string;
+    description?: string | null;
     color: string;
     icon_emoji?: string | null;
     display_separately?: boolean;
@@ -3666,6 +3844,8 @@ export async function createCustomGroupRole(
       body: JSON.stringify(payload),
     }
   );
+  invalidateWorkspaceCaches();
+  invalidateChannelDetailsCache(groupId);
   return res.role;
 }
 
@@ -3674,6 +3854,7 @@ export async function updateGroupRoleDef(
   roleId: string,
   payload: {
     name?: string;
+    description?: string | null;
     color?: string;
     icon_emoji?: string | null;
     display_separately?: boolean;
@@ -3689,13 +3870,47 @@ export async function updateGroupRoleDef(
       body: JSON.stringify(payload),
     }
   );
+  invalidateWorkspaceCaches();
+  invalidateChannelDetailsCache(groupId);
   return res.role;
+}
+
+export async function assignRoleMembers(
+  groupId: string,
+  roleId: string,
+  userIds: string[]
+): Promise<{ assignedCount: number; roleId: string }> {
+  const res = await fetchGroupApi<{ assignedCount: number; roleId: string }>(
+    `/${encodeURIComponent(groupId)}/roles/${encodeURIComponent(roleId)}/members`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ userIds }),
+    }
+  );
+  invalidateWorkspaceCaches();
+  invalidateChannelDetailsCache(groupId);
+  return res;
+}
+
+export async function removeRoleMember(
+  groupId: string,
+  roleId: string,
+  userId: string
+): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/roles/${encodeURIComponent(roleId)}/members/${encodeURIComponent(userId)}`,
+    { method: 'DELETE' }
+  );
+  invalidateWorkspaceCaches();
+  invalidateChannelDetailsCache(groupId);
 }
 
 export async function deleteGroupRoleDef(groupId: string, roleId: string): Promise<void> {
   await fetchGroupApi(`/${encodeURIComponent(groupId)}/roles/${encodeURIComponent(roleId)}`, {
     method: 'DELETE',
   });
+  invalidateWorkspaceCaches();
+  invalidateChannelDetailsCache(groupId);
 }
 
 export async function reorderGroupRoles(
@@ -3709,6 +3924,7 @@ export async function reorderGroupRoles(
       body: JSON.stringify({ roleIds }),
     }
   );
+  invalidateWorkspaceCaches();
   return res.roles;
 }
 
@@ -3718,8 +3934,14 @@ export async function patchGroupMember(
   payload: {
     role?: GroupRole;
     custom_role_id?: string | null;
-    notify_level?: 'all' | 'mentions' | 'mute';
+    additional_role_ids?: string[];
+    nickname?: string | null;
+    is_verified?: boolean;
+    is_restricted?: boolean;
+    notify_level?: 'all' | 'mentions' | 'nothing' | 'mute';
+    action?: 'unmute';
     hide_muted_channels?: boolean;
+    speech_alerts_enabled?: boolean;
   }
 ): Promise<ConversationMember> {
   const res = await fetchGroupApi<{ member: ConversationMember }>(
@@ -3729,6 +3951,28 @@ export async function patchGroupMember(
       body: JSON.stringify(payload),
     }
   );
+  invalidateWorkspaceCaches();
+  invalidateChannelDetailsCache(groupId);
+  return res.member;
+}
+
+export async function updateGroupNotifications(
+  groupId: string,
+  payload: {
+    notify_level?: 'all' | 'mentions' | 'nothing' | 'mute';
+    action?: 'unmute';
+    hide_muted_channels?: boolean;
+    speech_alerts_enabled?: boolean;
+  }
+): Promise<ConversationMember> {
+  const res = await fetchGroupApi<{ member: ConversationMember }>(
+    `/${encodeURIComponent(groupId)}/notifications`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }
+  );
+  invalidateWorkspaceCaches();
   return res.member;
 }
 
@@ -3957,6 +4201,22 @@ export async function duplicateGroupChannel(
   return res.channel;
 }
 
+export async function archiveGroupChannel(
+  groupId: string,
+  channelId: string,
+  isArchived = true
+): Promise<GroupChannel> {
+  const res = await fetchGroupApi<{ channel: GroupChannel }>(
+    `/${encodeURIComponent(groupId)}/channels/${encodeURIComponent(channelId)}/archive`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ is_archived: isArchived }),
+    }
+  );
+  invalidateWorkspaceCaches();
+  return res.channel;
+}
+
 export async function deleteGroupChannel(groupId: string, channelId: string): Promise<void> {
   await fetchGroupApi(
     `/${encodeURIComponent(groupId)}/channels/${encodeURIComponent(channelId)}`,
@@ -3964,6 +4224,7 @@ export async function deleteGroupChannel(groupId: string, channelId: string): Pr
       method: 'DELETE',
     }
   );
+  invalidateWorkspaceCaches();
 }
 
 export async function reorderGroupChannels(groupId: string, channelIds: string[]): Promise<void> {
@@ -3971,12 +4232,44 @@ export async function reorderGroupChannels(groupId: string, channelIds: string[]
     method: 'POST',
     body: JSON.stringify({ channelIds }),
   });
+  invalidateWorkspaceCaches();
+}
+
+export async function fetchGroupReports(groupId: string): Promise<GroupReport[]> {
+  const res = await fetchGroupApi<{ reports: GroupReport[] }>(
+    `/${encodeURIComponent(groupId)}/reports`,
+    { method: 'GET' }
+  );
+  return res.reports ?? [];
+}
+
+export async function submitGroupReport(
+  groupId: string,
+  payload: {
+    target_type: ReportTargetType;
+    target_user_id?: string | null;
+    target_message_id?: string | null;
+    target_channel_id?: string | null;
+    reason: string;
+    description?: string;
+    evidence_url?: string | null;
+  }
+): Promise<GroupReport> {
+  const res = await fetchGroupApi<{ report: GroupReport }>(
+    `/${encodeURIComponent(groupId)}/reports`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  invalidateWorkspaceCaches();
+  return res.report;
 }
 
 export async function resolveGroupReport(
   groupId: string,
   reportId: string,
-  status: 'reviewed' | 'resolved',
+  status: ReportWorkflowStatus | 'reviewed',
   note?: string
 ): Promise<GroupReport> {
   const res = await fetchGroupApi<{ report: GroupReport }>(
@@ -3986,6 +4279,7 @@ export async function resolveGroupReport(
       body: JSON.stringify({ status, note }),
     }
   );
+  invalidateWorkspaceCaches();
   return res.report;
 }
 
@@ -4239,6 +4533,22 @@ export async function createCommunityExpression(
       body: JSON.stringify(payload),
     }
   );
+  invalidateWorkspaceCaches();
+  return res.expression;
+}
+
+export async function uploadCommunityExpressionFile(
+  groupId: string,
+  payload: { kind: 'emoji' | 'sticker' | 'icon'; name: string; dataUrl: string }
+): Promise<CommunityExpression> {
+  const res = await fetchGroupApi<{ expression: CommunityExpression }>(
+    `/${encodeURIComponent(groupId)}/expressions/upload`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  invalidateWorkspaceCaches();
   return res.expression;
 }
 
@@ -4247,6 +4557,31 @@ export async function deleteCommunityExpression(groupId: string, exprId: string)
     `/${encodeURIComponent(groupId)}/expressions/${encodeURIComponent(exprId)}`,
     { method: 'DELETE' }
   );
+  invalidateWorkspaceCaches();
+}
+
+export async function fetchGroupSecurityAlerts(groupId: string): Promise<GroupSecurityAlert[]> {
+  const res = await fetchGroupApi<{ alerts: GroupSecurityAlert[] }>(
+    `/${encodeURIComponent(groupId)}/security-alerts`,
+    { method: 'GET' }
+  );
+  return res.alerts ?? [];
+}
+
+export async function updateGroupSecurityAlert(
+  groupId: string,
+  alertId: string,
+  status: 'open' | 'acknowledged' | 'resolved'
+): Promise<GroupSecurityAlert> {
+  const res = await fetchGroupApi<{ alert: GroupSecurityAlert }>(
+    `/${encodeURIComponent(groupId)}/security-alerts/${encodeURIComponent(alertId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }
+  );
+  invalidateWorkspaceCaches();
+  return res.alert;
 }
 
 // ── Community Slash Commands ─────────────────────────────────────
@@ -4339,8 +4674,10 @@ export async function equipDecoration(decorationId: string | null): Promise<{
 export async function claimDailyCoins(): Promise<{
   coins: number;
   awarded: number;
+  transactionId?: string | null;
   lastCoinClaimAt: string;
   nextClaimAt: string;
+  utcDate?: string;
 }> {
   return fetchShopApi('/claim-coins', {
     method: 'POST',
@@ -5009,6 +5346,158 @@ export async function endCallSession(callId: string): Promise<{ ended: boolean }
     method: 'POST',
   });
 }
+
+// ----------------------------------------------------------------------------
+// Channel Details, Threads, Notification Prefs & Member Profile Panel
+// ----------------------------------------------------------------------------
+
+const channelDetailsDeduper = createRequestDeduper();
+const channelDetailsCache = new Map<string, { ts: number; data: ChannelDetailsResponse }>();
+const CHANNEL_DETAILS_TTL_MS = 20_000;
+
+export function invalidateChannelDetailsCache(groupId?: string, channelId?: string): void {
+  if (!groupId) {
+    channelDetailsCache.clear();
+    channelDetailsDeduper.clear();
+    return;
+  }
+  const prefix = channelId ? `${groupId}:${channelId}:` : `${groupId}:`;
+  for (const key of Array.from(channelDetailsCache.keys())) {
+    if (key.startsWith(prefix)) channelDetailsCache.delete(key);
+  }
+}
+
+export async function fetchChannelDetails(
+  groupId: string,
+  channelId: string,
+  params: {
+    tab: ChannelDetailsTab | 'overview';
+    q?: string;
+    limit?: number;
+    offset?: number;
+    force?: boolean;
+  }
+): Promise<ChannelDetailsResponse> {
+  const q = (params.q ?? '').trim();
+  const limit = params.limit ?? 30;
+  const offset = params.offset ?? 0;
+  const cacheKey = `${groupId}:${channelId}:${params.tab}:${q}:${limit}:${offset}`;
+
+  if (!params.force && offset === 0) {
+    const cached = channelDetailsCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < CHANNEL_DETAILS_TTL_MS) {
+      return cached.data;
+    }
+  }
+
+  const search = new URLSearchParams({
+    tab: params.tab,
+    limit: String(limit),
+    offset: String(offset),
+  });
+  if (q) search.set('q', q);
+
+  const run = async () => {
+    const data = await fetchGroupApi<ChannelDetailsResponse>(
+      `/${encodeURIComponent(groupId)}/channels/${encodeURIComponent(channelId)}/details?${search.toString()}`,
+      { method: 'GET' }
+    );
+    if (offset === 0) {
+      channelDetailsCache.set(cacheKey, { ts: Date.now(), data });
+    }
+    return data;
+  };
+
+  return channelDetailsDeduper.run(cacheKey, run);
+}
+
+export async function putChannelNotificationPref(
+  groupId: string,
+  channelId: string,
+  notifyLevelOrAction: ChannelNotifyLevel | { action: 'unmute' }
+): Promise<{ notify_level: ChannelNotifyLevel; scope: string }> {
+  const body =
+    typeof notifyLevelOrAction === 'string'
+      ? { notify_level: notifyLevelOrAction }
+      : { action: notifyLevelOrAction.action };
+  const res = await fetchGroupApi<{ notify_level: ChannelNotifyLevel; scope: string }>(
+    `/${encodeURIComponent(groupId)}/channels/${encodeURIComponent(channelId)}/notifications`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }
+  );
+  invalidateChannelDetailsCache(groupId, channelId);
+  invalidateWorkspaceCaches();
+  return res;
+}
+
+export async function createChannelThread(
+  groupId: string,
+  channelId: string,
+  payload: { title: string; starterMessageId?: string | null }
+): Promise<ChannelThreadItem> {
+  const res = await fetchGroupApi<{ thread: ChannelThreadItem }>(
+    `/${encodeURIComponent(groupId)}/channels/${encodeURIComponent(channelId)}/threads`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  invalidateChannelDetailsCache(groupId, channelId);
+  return res.thread;
+}
+
+export async function fetchGroupMemberProfile(
+  groupId: string,
+  userId: string
+): Promise<MemberDetailProfileResponse> {
+  return channelDetailsDeduper.run(
+    `member:${groupId}:${userId}`,
+    () =>
+      fetchGroupApi<MemberDetailProfileResponse>(
+        `/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}/profile`,
+        { method: 'GET' }
+      )
+  );
+}
+
+export async function startDirectMessageWithPrivacy(params: {
+  targetUserId: string;
+  groupId?: string | null;
+  initialMessage?: string;
+}): Promise<{
+  status: 'opened' | 'request_sent';
+  conversationId?: string;
+  request?: DmMessageRequest;
+}> {
+  return fetchAuthedJsonApi('/api', '/dm/start', {
+    method: 'POST',
+    body: JSON.stringify({
+      targetUserId: params.targetUserId,
+      groupId: params.groupId ?? null,
+      initialMessage: params.initialMessage ?? '',
+    }),
+  });
+}
+
+export async function fetchDmMessageRequests(): Promise<{
+  incoming: DmMessageRequest[];
+  outgoing: DmMessageRequest[];
+}> {
+  return fetchAuthedJsonApi('/api', '/dm/requests', { method: 'GET' });
+}
+
+export async function respondDmMessageRequest(
+  requestId: string,
+  action: 'accept' | 'decline' | 'block'
+): Promise<{ status: string; request: DmMessageRequest; conversationId: string | null }> {
+  return fetchAuthedJsonApi('/api', `/dm/requests/${encodeURIComponent(requestId)}/respond`, {
+    method: 'POST',
+    body: JSON.stringify({ action }),
+  });
+}
+
 
 
 

@@ -13,10 +13,27 @@ import {
   type ChannelPermissionOverrideRecord,
 } from '../src/lib/channelPermissions.ts';
 import {
+  computeEffectiveAuthorityScore,
   computeRealRoleMemberCounts,
   isEveryoneRole,
 } from '../src/lib/rolePermissions.ts';
 import { isBlockedPair, sendPushToUser } from './pushService.ts';
+
+export function isMissingMigration041Error(err: unknown): boolean {
+  const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
+  return (
+    msg.includes('welcome_templates') ||
+    msg.includes('welcome_random_enabled') ||
+    msg.includes('inactive_warning_seconds') ||
+    msg.includes('inactive_auto_archive') ||
+    msg.includes('automod_config') ||
+    msg.includes('speech_alerts_config') ||
+    msg.includes('group_security_alerts') ||
+    msg.includes('previous_notify_level') ||
+    msg.includes('is_restricted') ||
+    msg.includes('is_archived')
+  );
+}
 
 export function isMissingMigration028Error(err: unknown): boolean {
   const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
@@ -808,6 +825,181 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     }
   }
 
+  async function recordSecurityAlert(
+    supabase: SupabaseClient,
+    params: {
+      conversationId: string;
+      userId?: string | null;
+      alertType: string;
+      severity?: 'low' | 'medium' | 'high' | 'critical';
+      title: string;
+      details?: Record<string, unknown>;
+    }
+  ) {
+    try {
+      await supabase.from('group_security_alerts').insert({
+        conversation_id: params.conversationId,
+        user_id: params.userId ?? null,
+        alert_type: params.alertType,
+        severity: params.severity ?? 'medium',
+        title: params.title.slice(0, 180),
+        details: params.details ?? {},
+        status: 'open',
+      });
+    } catch {
+      // Non-fatal if Migration 041 isn't applied yet
+    }
+  }
+
+  const joinSpikeTimestamps = new Map<string, number[]>();
+  const welcomeSentDedup = new Map<string, number>();
+
+  async function checkJoinSecurityGate(
+    supabase: SupabaseClient,
+    groupRow: Record<string, any>,
+    caller: { id: string; display_name?: string | null; username?: string | null },
+    fbUser: GroupsVerifiedUser | undefined
+  ): Promise<{ blocked: boolean; requireApproval: boolean; reason?: string }> {
+    const level = String(groupRow.security_verification_level || 'none');
+    const { data: callerProf } = await supabase
+      .from('profiles')
+      .select('id, created_at, username, email')
+      .eq('id', caller.id)
+      .maybeSingle();
+
+    const accountCreatedMs = callerProf?.created_at ? new Date(String(callerProf.created_at)).getTime() : Date.now();
+    const accountAgeMin = (Date.now() - accountCreatedMs) / 60_000;
+    const hasEmailVerified = Boolean(fbUser?.emailVerified || callerProf?.email);
+    const hasUsername = Boolean(callerProf?.username || caller.username);
+
+    if (level === 'low' && !hasEmailVerified && !hasUsername) {
+      return {
+        blocked: true,
+        requireApproval: false,
+        reason: 'Low security requires a verified email or claimed username to join.',
+      };
+    }
+    if (level === 'medium' && accountAgeMin < 5 && !hasEmailVerified) {
+      return {
+        blocked: true,
+        requireApproval: false,
+        reason: 'Medium security requires your account to be at least 5 minutes old or email verified.',
+      };
+    }
+    if (level === 'high' && (!hasEmailVerified || accountAgeMin < 10)) {
+      await recordSecurityAlert(supabase, {
+        conversationId: String(groupRow.id),
+        userId: caller.id,
+        alertType: 'verification_blocked',
+        severity: 'medium',
+        title: `Blocked unverified join attempt by ${caller.display_name || 'User'}`,
+        details: { level, accountAgeMin: Math.round(accountAgeMin) },
+      });
+      return {
+        blocked: true,
+        requireApproval: false,
+        reason: 'High security requires a verified email and at least 10 minutes account age.',
+      };
+    }
+    if (level === 'highest') {
+      if (!hasEmailVerified) {
+        return {
+          blocked: true,
+          requireApproval: false,
+          reason: 'Highest security requires a verified email address.',
+        };
+      }
+      // Route highest security joins through moderator approval unless already approved
+      return { blocked: false, requireApproval: true };
+    }
+
+    if (groupRow.security_join_protection) {
+      const gid = String(groupRow.id);
+      const now = Date.now();
+      const recent = (joinSpikeTimestamps.get(gid) ?? []).filter((ts) => now - ts < 60_000);
+      recent.push(now);
+      joinSpikeTimestamps.set(gid, recent);
+      if (recent.length >= 6) {
+        if (groupRow.security_suspicious_alerts !== false) {
+          await recordSecurityAlert(supabase, {
+            conversationId: gid,
+            userId: caller.id,
+            alertType: 'join_spike_raid',
+            severity: 'high',
+            title: 'Join protection triggered by sudden member spike',
+            details: { joinsInLastMinute: recent.length },
+          });
+        }
+        return {
+          blocked: false,
+          requireApproval: true,
+          reason: 'Join protection is active due to rapid joins. Your request was queued for review.',
+        };
+      }
+    }
+
+    return { blocked: false, requireApproval: false };
+  }
+
+  async function dispatchWelcomeTemplate(
+    supabase: SupabaseClient,
+    groupRow: Record<string, any>,
+    joinedProfileId: string,
+    joinedDisplayName: string
+  ) {
+    try {
+      if (groupRow.system_welcome_messages === false) return;
+      const dedupKey = `${groupRow.id}:${joinedProfileId}`;
+      const prevTs = welcomeSentDedup.get(dedupKey) ?? 0;
+      if (Date.now() - prevTs < 30_000) return;
+      welcomeSentDedup.set(dedupKey, Date.now());
+
+      const templates = Array.isArray(groupRow.welcome_templates)
+        ? (groupRow.welcome_templates as unknown[])
+            .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        : [];
+      let rawTemplate = '';
+      if (groupRow.welcome_random_enabled && templates.length > 0) {
+        rawTemplate = templates[Math.floor(Math.random() * templates.length)]!;
+      } else if (typeof groupRow.welcome_message === 'string' && groupRow.welcome_message.trim()) {
+        rawTemplate = groupRow.welcome_message.trim();
+      } else {
+        rawTemplate = 'Welcome {username} to {group_name}!';
+      }
+
+      const content = rawTemplate
+        .replace(/\{username\}/gi, joinedDisplayName || 'Member')
+        .replace(/\{group_name\}/gi, String(groupRow.name || 'this community'))
+        .slice(0, 500);
+
+      let targetChannelId =
+        typeof groupRow.system_channel_id === 'string' && groupRow.system_channel_id
+          ? groupRow.system_channel_id
+          : null;
+      if (!targetChannelId) {
+        const { data: fallbackCh } = await supabase
+          .from('group_channels')
+          .select('id, slug')
+          .eq('conversation_id', groupRow.id)
+          .in('slug', ['welcome', 'general'])
+          .limit(2);
+        const list = (fallbackCh ?? []) as Array<{ id: string; slug: string }>;
+        targetChannelId =
+          list.find((c) => c.slug === 'welcome')?.id ?? list[0]?.id ?? null;
+      }
+
+      await supabase.from('messages').insert({
+        conversation_id: groupRow.id,
+        sender_id: joinedProfileId,
+        content,
+        message_type: 'system',
+        ...(targetChannelId ? { channel_id: targetChannelId } : {}),
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
   async function fetchProfilesMap(supabase: SupabaseClient, ids: string[]) {
     const unique = Array.from(new Set(ids.filter(Boolean)));
     if (unique.length === 0) return new Map<string, Record<string, unknown>>();
@@ -1448,14 +1640,23 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         return;
       }
 
-      if (!inviteRow && (groupRow.require_approval || groupRow.privacy_level === 'approval')) {
+      const secGate = await checkJoinSecurityGate(supabase, groupRow, caller, req.firebaseUser);
+      if (secGate.blocked) {
+        res.status(403).json({ error: secGate.reason || 'Verification requirements not met for this community.' });
+        return;
+      }
+
+      if (
+        (!inviteRow && (groupRow.require_approval || groupRow.privacy_level === 'approval')) ||
+        secGate.requireApproval
+      ) {
         const reqUpsert = await supabase
           .from('group_join_requests')
           .upsert(
             {
               conversation_id: groupRow.id,
               user_id: caller.id,
-              message: requestMessage || 'Requested to join from Community Discovery',
+              message: requestMessage || secGate.reason || 'Requested to join community',
               status: 'pending',
             },
             { onConflict: 'conversation_id,user_id' }
@@ -1475,7 +1676,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
           status: 'pending_approval',
           conversationId: groupRow.id,
           request: reqUpsert.data,
-          message: 'Join request sent! A group moderator or admin will review your request.',
+          message: secGate.reason || 'Join request sent! A group moderator or admin will review your request.',
         });
         return;
       }
@@ -1506,6 +1707,8 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         .eq('type', 'group_invite')
         .eq('entity_id', groupRow.id)
         .then(() => undefined, () => undefined);
+
+      await dispatchWelcomeTemplate(supabase, groupRow, caller.id, caller.display_name);
 
       await recordAudit(supabase, {
         conversationId: groupRow.id,
@@ -1809,6 +2012,12 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         return;
       }
 
+      const secGate = await checkJoinSecurityGate(supabase, groupRow, caller, req.firebaseUser);
+      if (secGate.blocked) {
+        res.status(403).json({ error: secGate.reason || 'Verification requirements not met for this server.' });
+        return;
+      }
+
       const { error: joinErr } = await supabase.from('conversation_members').insert({
         conversation_id: groupRow.id,
         user_id: caller.id,
@@ -1834,6 +2043,8 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         .eq('type', 'group_invite')
         .eq('entity_id', groupRow.id)
         .then(() => undefined, () => undefined);
+
+      await dispatchWelcomeTemplate(supabase, groupRow, caller.id, caller.display_name);
 
       await recordAudit(supabase, {
         conversationId: groupRow.id,
@@ -2223,6 +2434,22 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       const migration028Applied = !overridesRes.error || !isMissingMigration028Error(overridesRes.error);
       const permissionOverrides = overridesRes.error ? [] : (overridesRes.data ?? []);
 
+      const alertsRes =
+        ctx.permissions.manage_security || ctx.permissions.view_audit_log
+          ? await supabase
+              .from('group_security_alerts')
+              .select('*')
+              .eq('conversation_id', groupId)
+              .order('created_at', { ascending: false })
+              .limit(60)
+          : { data: [], error: null };
+      const securityAlerts = alertsRes.error
+        ? []
+        : ((alertsRes.data ?? []) as Array<Record<string, any>>).map((al) => ({
+            ...al,
+            user: al.user_id ? profileMap.get(String(al.user_id)) : undefined,
+          }));
+
       const roleMemberCounts = computeRealRoleMemberCounts(
         ctx.roles.map((r) => ({
           id: String(r.id),
@@ -2261,7 +2488,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
           totalMessages: msgCountRes.count ?? 0,
           messagesLast24h: msg24Res.count ?? 0,
           pendingJoinRequests: joinRequests.filter((j) => j.status === 'pending').length,
-          openReportsCount: reports.filter((r) => r.status === 'open').length,
+          openReportsCount: reports.filter((r) => ['open', 'pending', 'under_review'].includes(String(r.status))).length,
           activeInvitesCount: invites.filter(
             (i) => !i.is_revoked && (!i.expires_at || new Date(i.expires_at).getTime() > Date.now())
           ).length,
@@ -2279,6 +2506,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         bans,
         joinRequests,
         reports,
+        securityAlerts,
         auditLogs,
         permissionOverrides,
         migration009Applied,
@@ -2346,6 +2574,8 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       'slowmode_seconds',
       'member_visibility',
       'welcome_message',
+      'welcome_templates',
+      'welcome_random_enabled',
       'member_rules',
       'allow_direct_messages',
       'allow_message_requests',
@@ -2354,17 +2584,21 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       'community_enabled',
       'inactive_channel_id',
       'inactive_timeout_seconds',
+      'inactive_warning_seconds',
+      'inactive_auto_archive',
       'system_channel_id',
       'system_welcome_messages',
       'system_welcome_stickers',
       'system_boost_messages',
       'system_setup_tips',
       'show_boost_progress_bar',
+      'speech_alerts_config',
     ]);
     const automodKeys = new Set([
       'automod_enabled',
       'automod_blocked_words',
       'automod_anti_spam',
+      'automod_config',
     ]);
     const securityKeys = new Set([
       'security_verification_level',
@@ -2625,17 +2859,31 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     if ('member_visibility' in body) {
       if (
         body.member_visibility !== 'all' &&
+        body.member_visibility !== 'members' &&
+        body.member_visibility !== 'public' &&
+        body.member_visibility !== 'staff' &&
         body.member_visibility !== 'admins' &&
         body.member_visibility !== 'hidden'
       ) {
         res.status(400).json({ error: 'Invalid member_visibility value.' });
         return;
       }
-      updatePayload.member_visibility = body.member_visibility;
+      updatePayload.member_visibility =
+        body.member_visibility === 'all' ? 'members' : body.member_visibility === 'admins' || body.member_visibility === 'hidden' ? 'staff' : body.member_visibility;
     }
     if ('welcome_message' in body) {
       updatePayload.welcome_message =
         typeof body.welcome_message === 'string' ? body.welcome_message.trim().slice(0, 500) : '';
+    }
+    if ('welcome_templates' in body) {
+      if (!Array.isArray(body.welcome_templates)) {
+        res.status(400).json({ error: 'welcome_templates must be an array.' });
+        return;
+      }
+      updatePayload.welcome_templates = body.welcome_templates
+        .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        .map((t) => t.trim().slice(0, 500))
+        .slice(0, 12);
     }
     if ('member_rules' in body) {
       updatePayload.member_rules =
@@ -2656,6 +2904,8 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       'system_boost_messages',
       'system_setup_tips',
       'show_boost_progress_bar',
+      'welcome_random_enabled',
+      'inactive_auto_archive',
     ] as const) {
       if (boolKey in body) {
         if (typeof body[boolKey] !== 'boolean') {
@@ -2685,6 +2935,14 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       }
       updatePayload.inactive_timeout_seconds = Math.round(n);
     }
+    if ('inactive_warning_seconds' in body) {
+      const n = Number(body.inactive_warning_seconds);
+      if (!Number.isFinite(n) || n < 60 || n > 86400) {
+        res.status(400).json({ error: 'inactive_warning_seconds must be between 60 and 86400.' });
+        return;
+      }
+      updatePayload.inactive_warning_seconds = Math.round(n);
+    }
     if ('automod_blocked_words' in body) {
       if (!Array.isArray(body.automod_blocked_words)) {
         res.status(400).json({ error: 'automod_blocked_words must be an array.' });
@@ -2695,8 +2953,27 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         .map((w) => w.trim().slice(0, 40))
         .slice(0, 100);
     }
+    if ('automod_config' in body && body.automod_config && typeof body.automod_config === 'object') {
+      const cfg = body.automod_config as Record<string, unknown>;
+      updatePayload.automod_config = {
+        block_links: Boolean(cfg.block_links),
+        max_mentions: Math.max(1, Math.min(25, Number(cfg.max_mentions) || 5)),
+        duplicate_window_seconds: Math.max(5, Math.min(600, Number(cfg.duplicate_window_seconds) || 45)),
+        spam_burst_limit: Math.max(3, Math.min(20, Number(cfg.spam_burst_limit) || 6)),
+        spam_window_seconds: Math.max(5, Math.min(120, Number(cfg.spam_window_seconds) || 12)),
+      };
+    }
+    if ('speech_alerts_config' in body && body.speech_alerts_config && typeof body.speech_alerts_config === 'object') {
+      const scfg = body.speech_alerts_config as Record<string, unknown>;
+      updatePayload.speech_alerts_config = {
+        enabled: scfg.enabled !== false,
+        threshold_seconds: Math.max(2, Math.min(60, Number(scfg.threshold_seconds) || 5)),
+        notify_in_app: scfg.notify_in_app !== false,
+        notify_sound: Boolean(scfg.notify_sound),
+      };
+    }
     if ('security_verification_level' in body) {
-      const levels = new Set(['none', 'low', 'medium', 'high']);
+      const levels = new Set(['none', 'low', 'medium', 'high', 'highest']);
       if (
         typeof body.security_verification_level !== 'string' ||
         !levels.has(body.security_verification_level)
@@ -2714,6 +2991,28 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         .eq('id', groupId)
         .select('*')
         .single();
+
+      if (updateRes.error && isMissingMigration041Error(updateRes.error)) {
+        const m041Keys = [
+          'welcome_templates',
+          'welcome_random_enabled',
+          'inactive_warning_seconds',
+          'inactive_auto_archive',
+          'automod_config',
+          'speech_alerts_config',
+        ];
+        const fallbackPayload = { ...updatePayload };
+        for (const k of m041Keys) delete fallbackPayload[k];
+        if (fallbackPayload.security_verification_level === 'highest') {
+          fallbackPayload.security_verification_level = 'high';
+        }
+        updateRes = await supabase
+          .from('conversations')
+          .update(fallbackPayload)
+          .eq('id', groupId)
+          .select('*')
+          .single();
+      }
 
       if (updateRes.error && isMissingMigration029Error(updateRes.error)) {
         const m029Keys = [
@@ -3026,8 +3325,10 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       typeof req.body?.color === 'string' && /^#[0-9A-Fa-f]{6}$/.test(req.body.color)
         ? req.body.color
         : '#FFFFFF';
+    const description =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 300) : '';
     const iconEmoji =
-      typeof req.body?.icon_emoji === 'string' ? req.body.icon_emoji.trim().slice(0, 8) || null : null;
+      typeof req.body?.icon_emoji === 'string' ? req.body.icon_emoji.trim().slice(0, 300) || null : null;
     const displaySeparately = Boolean(req.body?.display_separately);
     const allowMention = req.body?.allow_mention !== false;
     const positionVal =
@@ -3036,11 +3337,17 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         : 20;
     const slug = `${slugify(name).slice(0, 24)}-${crypto.randomBytes(2).toString('hex')}`;
     const permissions = normalizePermissions(req.body?.permissions, 'member');
+    const isCallerOwnerOrAdmin =
+      ctx.member?.role === 'owner' || ctx.group?.created_by === caller.id || Boolean(ctx.permissions.administrator);
+    if (!isCallerOwnerOrAdmin) {
+      permissions.administrator = false;
+    }
 
     const roleInsert: Record<string, unknown> = {
       conversation_id: groupId,
       name,
       slug,
+      description,
       color,
       position: positionVal,
       is_system: false,
@@ -3056,10 +3363,11 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       .select('*')
       .single();
 
-    if (error && (isMissingMigration028Error(error) || isMissingMigration029Error(error))) {
+    if (error && (isMissingMigration028Error(error) || isMissingMigration029Error(error) || isMissingMigration041Error(error))) {
       delete roleInsert.icon_emoji;
       delete roleInsert.display_separately;
       delete roleInsert.allow_mention;
+      delete roleInsert.description;
       const retry = await supabase.from('group_roles').insert(roleInsert).select('*').single();
       data = retry.data;
       error = retry.error;
@@ -3116,21 +3424,43 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       res.status(403).json({ error: 'Owner role permissions are immutable.' });
       return;
     }
-    if (targetRole.slug === 'admin' && ctx.member?.role !== 'owner') {
+    if (targetRole.slug === 'admin' && ctx.member?.role !== 'owner' && ctx.group?.created_by !== caller.id) {
       res.status(403).json({ error: 'Only the group owner can modify Admin permissions.' });
       return;
+    }
+
+    const callerAuthority = computeEffectiveAuthorityScore(
+      {
+        user_id: caller.id,
+        role: ctx.member?.role,
+        custom_role_id: ctx.member?.custom_role_id,
+        additional_role_ids: ctx.member?.additional_role_ids,
+      },
+      ctx.roles as any,
+      ctx.group?.created_by ?? null
+    );
+    const isCallerOwner = ctx.member?.role === 'owner' || ctx.group?.created_by === caller.id;
+    if (!isCallerOwner && !targetRole.is_system) {
+      const targetRoleRankScore = 2000 + Math.max(0, 1000 - Number(targetRole.position ?? 50));
+      if (callerAuthority < targetRoleRankScore && !ctx.permissions.administrator) {
+        res.status(403).json({ error: 'Cannot edit a role positioned above your own authority.' });
+        return;
+      }
     }
 
     const updatePayload: Record<string, unknown> = {};
     if (!targetRole.is_system && typeof req.body?.name === 'string' && req.body.name.trim().length >= 2) {
       updatePayload.name = req.body.name.trim().slice(0, 32);
     }
+    if (typeof req.body?.description === 'string') {
+      updatePayload.description = req.body.description.trim().slice(0, 300);
+    }
     if (typeof req.body?.color === 'string' && /^#[0-9A-Fa-f]{6}$/.test(req.body.color)) {
       updatePayload.color = req.body.color;
     }
     if ('icon_emoji' in (req.body ?? {})) {
       updatePayload.icon_emoji =
-        typeof req.body.icon_emoji === 'string' ? req.body.icon_emoji.trim().slice(0, 8) || null : null;
+        typeof req.body.icon_emoji === 'string' ? req.body.icon_emoji.trim().slice(0, 300) || null : null;
     }
     if (typeof req.body?.display_separately === 'boolean') {
       updatePayload.display_separately = req.body.display_separately;
@@ -3142,7 +3472,11 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       updatePayload.position = Math.max(0, Math.round(req.body.position));
     }
     if (req.body?.permissions && typeof req.body.permissions === 'object') {
-      updatePayload.permissions = normalizePermissions(req.body.permissions, 'member');
+      const nextPerms = normalizePermissions(req.body.permissions, 'member');
+      if (!isCallerOwner && !ctx.permissions.administrator) {
+        nextPerms.administrator = Boolean((targetRole.permissions as Record<string, unknown> | undefined)?.administrator);
+      }
+      updatePayload.permissions = nextPerms;
     }
 
     let { data, error } = await supabase
@@ -3152,10 +3486,11 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       .select('*')
       .single();
 
-    if (error && (isMissingMigration028Error(error) || isMissingMigration029Error(error))) {
+    if (error && (isMissingMigration028Error(error) || isMissingMigration029Error(error) || isMissingMigration041Error(error))) {
       delete updatePayload.icon_emoji;
       delete updatePayload.display_separately;
       delete updatePayload.allow_mention;
+      delete updatePayload.description;
       const retry = await supabase.from('group_roles').update(updatePayload).eq('id', roleId).select('*').single();
       data = retry.data;
       error = retry.error;
@@ -3176,6 +3511,199 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     });
 
     res.json({ role: data });
+  });
+
+  // 10a. Batch Assign Members to a Role (Assign Members screen after Create Role & Edit Role)
+  router.post('/:groupId/roles/:roleId/members', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const { groupId, roleId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group || !ctx.member || !ctx.permissions.manage_roles) {
+      res.status(403).json({ error: 'Missing manage_roles permission.' });
+      return;
+    }
+
+    const targetRole = ctx.roles.find((r) => String(r.id) === roleId);
+    if (!targetRole) {
+      res.status(404).json({ error: 'Role not found in this group.' });
+      return;
+    }
+    const roleSlug = String(targetRole.slug ?? '').toLowerCase();
+    const isCallerOwner = ctx.member.role === 'owner' || ctx.group.created_by === caller.id;
+    if (roleSlug === 'owner') {
+      res.status(403).json({ error: 'Owner role can only be assigned via Transfer Ownership.' });
+      return;
+    }
+    if (roleSlug === 'admin' && !isCallerOwner) {
+      res.status(403).json({ error: 'Only the group owner can assign the Admin role.' });
+      return;
+    }
+    if (isEveryoneRole(targetRole as { slug?: string; name?: string })) {
+      res.status(400).json({ error: 'All members already hold the @everyone role.' });
+      return;
+    }
+
+    const memberIds = Array.isArray(req.body?.memberIds)
+      ? Array.from(
+          new Set(
+            req.body.memberIds
+              .filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+              .map((id: string) => id.trim())
+          )
+        )
+      : [];
+
+    if (memberIds.length === 0) {
+      res.json({ assignedCount: 0, memberIds: [] });
+      return;
+    }
+
+    const { data: rows, error: fetchErr } = await supabase
+      .from('conversation_members')
+      .select('user_id, role, custom_role_id, additional_role_ids')
+      .eq('conversation_id', groupId)
+      .in('user_id', memberIds);
+
+    if (fetchErr) {
+      res.status(400).json({ error: fetchErr.message });
+      return;
+    }
+
+    const existingRows = (rows ?? []) as Array<Record<string, any>>;
+    const updatedUserIds: string[] = [];
+
+    for (const mem of existingRows) {
+      if (targetRole.is_system && VALID_ROLES.has(roleSlug as GroupRole)) {
+        if (mem.user_id === ctx.group.created_by || mem.role === 'owner') continue;
+        const { error: upErr } = await supabase
+          .from('conversation_members')
+          .update({ role: roleSlug })
+          .eq('conversation_id', groupId)
+          .eq('user_id', mem.user_id);
+        if (!upErr) updatedUserIds.push(String(mem.user_id));
+      } else {
+        const curAdditional = Array.isArray(mem.additional_role_ids)
+          ? (mem.additional_role_ids as string[])
+          : [];
+        if (mem.custom_role_id === roleId || curAdditional.includes(roleId)) {
+          updatedUserIds.push(String(mem.user_id));
+          continue;
+        }
+        const nextAdditional = Array.from(new Set([...curAdditional, roleId]));
+        const updateFields: Record<string, unknown> = {
+          additional_role_ids: nextAdditional,
+          ...(mem.custom_role_id ? {} : { custom_role_id: roleId }),
+        };
+        const { error: upErr } = await supabase
+          .from('conversation_members')
+          .update(updateFields)
+          .eq('conversation_id', groupId)
+          .eq('user_id', mem.user_id);
+        if (upErr && String(upErr.message ?? '').toLowerCase().includes('additional_role_ids')) {
+          await supabase
+            .from('conversation_members')
+            .update({ custom_role_id: roleId })
+            .eq('conversation_id', groupId)
+            .eq('user_id', mem.user_id);
+        }
+        updatedUserIds.push(String(mem.user_id));
+      }
+    }
+
+    await recordAudit(supabase, {
+      conversationId: groupId,
+      actorId: caller.id,
+      action: 'role_members_assigned',
+      targetType: 'role',
+      targetId: roleId,
+      details: { roleName: targetRole.name, count: updatedUserIds.length },
+    });
+
+    res.json({ assignedCount: updatedUserIds.length, memberIds: updatedUserIds });
+  });
+
+  router.delete('/:groupId/roles/:roleId/members/:userId', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const { groupId, roleId, userId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group || !ctx.member || !ctx.permissions.manage_roles) {
+      res.status(403).json({ error: 'Missing manage_roles permission.' });
+      return;
+    }
+
+    const targetRole = ctx.roles.find((r) => String(r.id) === roleId);
+    if (!targetRole) {
+      res.status(404).json({ error: 'Role not found.' });
+      return;
+    }
+    const roleSlug = String(targetRole.slug ?? '').toLowerCase();
+    if (roleSlug === 'owner') {
+      res.status(403).json({ error: 'Owner role cannot be removed directly.' });
+      return;
+    }
+
+    const { data: targetMem } = await supabase
+      .from('conversation_members')
+      .select('user_id, role, custom_role_id, additional_role_ids')
+      .eq('conversation_id', groupId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (!targetMem) {
+      res.status(404).json({ error: 'Member not found.' });
+      return;
+    }
+
+    if (targetRole.is_system && String(targetMem.role).toLowerCase() === roleSlug) {
+      await supabase
+        .from('conversation_members')
+        .update({ role: 'member' })
+        .eq('conversation_id', groupId)
+        .eq('user_id', userId);
+    } else {
+      const nextAdditional = (Array.isArray(targetMem.additional_role_ids) ? (targetMem.additional_role_ids as string[]) : []).filter(
+        (id) => id !== roleId
+      );
+      await supabase
+        .from('conversation_members')
+        .update({
+          custom_role_id: targetMem.custom_role_id === roleId ? nextAdditional[0] ?? null : targetMem.custom_role_id,
+          additional_role_ids: nextAdditional,
+        })
+        .eq('conversation_id', groupId)
+        .eq('user_id', userId);
+    }
+
+    await recordAudit(supabase, {
+      conversationId: groupId,
+      actorId: caller.id,
+      action: 'role_member_removed',
+      targetType: 'role',
+      targetId: roleId,
+      details: { userId, roleName: targetRole.name },
+    });
+
+    res.json({ removed: true });
   });
 
   router.delete('/:groupId/roles/:roleId', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
@@ -3354,6 +3882,12 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         });
         return;
       }
+      if (ctx.member.is_restricted) {
+        res.status(403).json({
+          error: 'Your messaging privileges in this group are currently restricted by security moderation.',
+        });
+        return;
+      }
 
       const { data: channelRow } = await supabase
         .from('group_channels')
@@ -3364,6 +3898,10 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
       if (!channelRow) {
         res.status(404).json({ error: 'Channel not found.' });
+        return;
+      }
+      if (channelRow.is_archived) {
+        res.status(403).json({ error: 'This channel is archived. Restore it in Server Settings to post.' });
         return;
       }
 
@@ -3394,6 +3932,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       ];
 
       const isOwner = ctx.member.role === 'owner' || ctx.group.created_by === caller.id;
+      const isModOrAdmin = isOwner || Boolean(ctx.permissions.administrator) || Boolean(ctx.permissions.manage_messages);
       const evaluated = resolveChannelPermissions({
         isOwner,
         userId: caller.id,
@@ -3438,7 +3977,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         return;
       }
       if (
-        content.includes('@everyone') &&
+        (content.includes('@everyone') || content.includes('@here')) &&
         !isOwner &&
         !ctx.permissions.administrator &&
         !ctx.permissions.mention_everyone
@@ -3446,6 +3985,112 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         res.status(403).json({ error: "You don't have permission to mention @everyone in this channel." });
         return;
       }
+
+      // Enforce per-role allow_mention
+      if (content && !isOwner && !ctx.permissions.administrator && !ctx.permissions.mention_everyone) {
+        const contentLower = content.toLowerCase();
+        const disallowedMention = ctx.roles.find((r) => {
+          if (r.allow_mention !== false || isEveryoneRole(r as { slug?: string; name?: string })) return false;
+          const rName = String(r.name ?? '').toLowerCase().trim();
+          const rSlug = String(r.slug ?? '').toLowerCase().trim();
+          return (
+            (rName && contentLower.includes(`@${rName}`)) ||
+            (rSlug && contentLower.includes(`@${rSlug}`))
+          );
+        });
+        if (disallowedMention) {
+          res.status(403).json({
+            error: `Mentioning the "${disallowedMention.name}" role is disabled.`,
+          });
+          return;
+        }
+      }
+
+      // AutoMod Enforcement (blocked words, links, mention limits, anti-spam burst & duplicate detection)
+      if (ctx.group.automod_enabled && !isModOrAdmin && content) {
+        const contentLower = content.toLowerCase();
+        const automodCfg = (ctx.group.automod_config ?? {}) as Record<string, unknown>;
+        const blockedWords = Array.isArray(ctx.group.automod_blocked_words)
+          ? (ctx.group.automod_blocked_words as string[])
+          : [];
+        const hitWord = blockedWords.find((w) => w && contentLower.includes(w.toLowerCase()));
+        if (hitWord) {
+          await recordSecurityAlert(supabase, {
+            conversationId: groupId,
+            userId: caller.id,
+            alertType: 'automod_blocked_word',
+            severity: 'low',
+            title: `AutoMod blocked restricted term from ${caller.display_name || 'member'}`,
+            details: { channelId, word: hitWord },
+          });
+          res.status(400).json({ error: `AutoMod blocked this message due to restricted word "${hitWord}".` });
+          return;
+        }
+
+        if (automodCfg.block_links && /https?:\/\/|www\./i.test(content)) {
+          await recordSecurityAlert(supabase, {
+            conversationId: groupId,
+            userId: caller.id,
+            alertType: 'automod_link_blocked',
+            severity: 'low',
+            title: `AutoMod blocked unauthorized link from ${caller.display_name || 'member'}`,
+            details: { channelId },
+          });
+          res.status(400).json({ error: 'AutoMod blocked external links in this server.' });
+          return;
+        }
+
+        const maxMentions = Number(automodCfg.max_mentions) || 6;
+        const mentionMatches = content.match(/@[a-zA-Z0-9_.-]+/g) ?? [];
+        if (mentionMatches.length > maxMentions) {
+          await recordSecurityAlert(supabase, {
+            conversationId: groupId,
+            userId: caller.id,
+            alertType: 'automod_mention_spam',
+            severity: 'medium',
+            title: `Mention abuse blocked (${mentionMatches.length} mentions)`,
+            details: { channelId, count: mentionMatches.length },
+          });
+          res.status(400).json({ error: `AutoMod limit: max ${maxMentions} mentions per message.` });
+          return;
+        }
+
+        if (ctx.group.automod_anti_spam) {
+          const burstLimit = Math.max(3, Number(automodCfg.spam_burst_limit) || 6);
+          const burstWindowMs = Math.max(5000, (Number(automodCfg.spam_window_seconds) || 12) * 1000);
+          const spamRate = checkSlidingRateLimit(`automod_spam:${groupId}:${caller.id}`, burstLimit, burstWindowMs);
+          if (!spamRate.allowed) {
+            await recordSecurityAlert(supabase, {
+              conversationId: groupId,
+              userId: caller.id,
+              alertType: 'automod_spam_burst',
+              severity: 'medium',
+              title: `AutoMod rate-limited spam burst by ${caller.display_name || 'member'}`,
+              details: { channelId, retryAfterSec: spamRate.retryAfterSec },
+            });
+            res.status(429).json({
+              error: `AutoMod anti-spam: slow down and retry in ${spamRate.retryAfterSec}s.`,
+            });
+            return;
+          }
+
+          const { data: recentSame } = await supabase
+            .from('messages')
+            .select('id, created_at')
+            .eq('conversation_id', groupId)
+            .eq('sender_id', caller.id)
+            .eq('content', content)
+            .is('deleted_at', null)
+            .gte('created_at', new Date(Date.now() - 30_000).toISOString())
+            .limit(2);
+
+          if (Array.isArray(recentSame) && recentSame.length >= 2) {
+            res.status(400).json({ error: 'AutoMod blocked duplicate message spam.' });
+            return;
+          }
+        }
+      }
+
       if (!content && !attachmentUrl) {
         res.status(400).json({ error: 'Message content or attachment is required.' });
         return;
@@ -3502,6 +4147,78 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         return;
       }
 
+      // Touch channel activity timestamp (safe fallback if pre-041)
+      supabase
+        .from('group_channels')
+        .update({ last_activity_at: new Date().toISOString() })
+        .eq('id', channelId)
+        .then(() => undefined, () => undefined);
+
+      // Dispatch push alerts respecting per-user group & channel notification settings
+      (async () => {
+        try {
+          const [{ data: mems }, { data: chPrefs }] = await Promise.all([
+            supabase
+              .from('conversation_members')
+              .select('user_id, muted, notify_level')
+              .eq('conversation_id', groupId)
+              .neq('user_id', caller.id),
+            supabase
+              .from('channel_notification_prefs')
+              .select('user_id, notify_level')
+              .eq('channel_id', channelId),
+          ]);
+          const chPrefMap = new Map<string, string>(
+            ((chPrefs ?? []) as Array<{ user_id: string; notify_level: string }>).map((p) => [
+              p.user_id,
+              p.notify_level,
+            ])
+          );
+          const contentLower = content.toLowerCase();
+          const hasEveryoneMention = contentLower.includes('@everyone') || contentLower.includes('@here');
+          const memList = (mems ?? []) as Array<{ user_id: string; muted?: boolean; notify_level?: string }>;
+          if (memList.length === 0) return;
+          const profMap = await fetchProfilesMap(
+            supabase,
+            memList.map((m) => m.user_id)
+          );
+          for (const rec of memList) {
+            const grpLevel = rec.muted ? 'mute' : String(rec.notify_level || 'all');
+            if (grpLevel === 'mute' || grpLevel === 'nothing') continue;
+            const effLevel = chPrefMap.get(rec.user_id) ?? grpLevel;
+            if (effLevel === 'mute' || effLevel === 'nothing') continue;
+            const prof = profMap.get(rec.user_id) as Record<string, any> | undefined;
+            const dName = String(prof?.display_name ?? '').toLowerCase();
+            const uName = String(prof?.username ?? '').toLowerCase();
+            const mentioned =
+              hasEveryoneMention ||
+              (dName && contentLower.includes(`@${dName}`)) ||
+              (uName && contentLower.includes(`@${uName}`));
+            if (effLevel === 'mentions' && !mentioned) continue;
+            await sendPushToUser(
+              supabase,
+              {
+                recipientId: rec.user_id,
+                actorId: caller.id,
+                category: 'system',
+                title: `${ctx.group?.name || 'Group'} • #${channelRow.name || 'channel'}`,
+                body: `${caller.display_name || 'Member'}: ${content || 'Sent an attachment'}`.slice(0, 140),
+                channelId: 'flick_messages',
+                tag: `grp_${groupId}_${channelId}`,
+                data: {
+                  conversationId: groupId,
+                  channelId,
+                  messageId: String(created.id),
+                },
+              },
+              { hasFirebaseAdminCredential: deps.hasFirebaseAdminCredential?.() }
+            );
+          }
+        } catch {
+          // Non-fatal push error
+        }
+      })();
+
       res.status(201).json({ message: created });
     }
   );
@@ -3541,13 +4258,40 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const updatePayload: Record<string, unknown> = {};
 
-    if (body.notify_level === 'all' || body.notify_level === 'mentions' || body.notify_level === 'mute') {
+    if (
+      body.notify_level === 'all' ||
+      body.notify_level === 'mentions' ||
+      body.notify_level === 'nothing' ||
+      body.notify_level === 'mute' ||
+      body.action === 'unmute'
+    ) {
       if (userId !== caller.id) {
         res.status(403).json({ error: 'Only members can change their own notification preferences.' });
         return;
       }
-      updatePayload.notify_level = body.notify_level;
-      updatePayload.muted = body.notify_level === 'mute';
+      if (body.action === 'unmute') {
+        const prev =
+          typeof targetMem.previous_notify_level === 'string' &&
+          ['all', 'mentions', 'nothing'].includes(targetMem.previous_notify_level)
+            ? targetMem.previous_notify_level
+            : 'all';
+        updatePayload.notify_level = prev;
+        updatePayload.muted = false;
+        updatePayload.previous_notify_level = null;
+      } else {
+        const nextLvl = String(body.notify_level);
+        if (nextLvl === 'mute') {
+          const curLvl = typeof targetMem.notify_level === 'string' ? targetMem.notify_level : 'all';
+          if (curLvl !== 'mute') {
+            updatePayload.previous_notify_level = curLvl;
+          }
+          updatePayload.muted = true;
+        } else {
+          updatePayload.muted = false;
+          updatePayload.previous_notify_level = null;
+        }
+        updatePayload.notify_level = nextLvl;
+      }
     }
     if (typeof body.hide_muted_channels === 'boolean') {
       if (userId !== caller.id) {
@@ -3556,10 +4300,97 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       }
       updatePayload.hide_muted_channels = body.hide_muted_channels;
     }
+    if (typeof body.speech_alerts_enabled === 'boolean') {
+      if (userId !== caller.id) {
+        res.status(403).json({ error: 'Only members can change their own speech alert preferences.' });
+        return;
+      }
+      updatePayload.speech_alerts_enabled = body.speech_alerts_enabled;
+    }
 
-    if ('role' in body || 'custom_role_id' in body) {
-      const callerRole = ctx.member.role as GroupRole;
-      if (callerRole !== 'owner' && !ctx.permissions.manage_roles) {
+    const callerRole = ctx.member.role as GroupRole;
+    const targetRole = (userId === ctx.group.created_by ? 'owner' : targetMem.role) as GroupRole;
+    const callerAuthority = computeEffectiveAuthorityScore(
+      {
+        role: callerRole,
+        custom_role_id: ctx.member.custom_role_id ?? null,
+        additional_role_ids: Array.isArray(ctx.member.additional_role_ids) ? ctx.member.additional_role_ids : [],
+      },
+      ctx.roles as any[]
+    );
+    const targetAuthority = computeEffectiveAuthorityScore(
+      {
+        role: targetRole,
+        custom_role_id: targetMem.custom_role_id ?? null,
+        additional_role_ids: Array.isArray(targetMem.additional_role_ids) ? targetMem.additional_role_ids : [],
+      },
+      ctx.roles as any[]
+    );
+    const callerOutranksTarget = callerRole === 'owner' || callerAuthority > targetAuthority;
+
+    if ('nickname' in body) {
+      const isSelf = userId === caller.id;
+      const canEditSelf =
+        isSelf &&
+        (callerRole === 'owner' ||
+          ctx.permissions.administrator ||
+          ctx.permissions.change_nicknames ||
+          ctx.permissions.manage_members);
+      const canEditOther =
+        !isSelf &&
+        (callerRole === 'owner' ||
+          ((ctx.permissions.administrator || ctx.permissions.manage_members || ctx.permissions.change_nicknames) &&
+            callerOutranksTarget));
+      if (!canEditSelf && !canEditOther) {
+        res.status(403).json({ error: 'Forbidden: insufficient permission to change this member nickname.' });
+        return;
+      }
+      const rawNick = typeof body.nickname === 'string' ? body.nickname.trim() : '';
+      if (rawNick.length > 32) {
+        res.status(400).json({ error: 'Nickname must be 32 characters or fewer.' });
+        return;
+      }
+      updatePayload.nickname = rawNick.length > 0 ? rawNick : null;
+    }
+
+    if ('is_verified' in body) {
+      if (typeof body.is_verified !== 'boolean') {
+        res.status(400).json({ error: 'is_verified must be a boolean.' });
+        return;
+      }
+      if (
+        callerRole !== 'owner' &&
+        ((!ctx.permissions.manage_members && !ctx.permissions.administrator) ||
+          targetRole === 'owner' ||
+          !callerOutranksTarget)
+      ) {
+        res.status(403).json({ error: 'Forbidden: insufficient permission or rank to verify this member.' });
+        return;
+      }
+      updatePayload.is_verified = body.is_verified;
+      updatePayload.verified_by = body.is_verified ? caller.id : null;
+      updatePayload.verified_at = body.is_verified ? new Date().toISOString() : null;
+    }
+
+    if ('is_restricted' in body) {
+      if (typeof body.is_restricted !== 'boolean') {
+        res.status(400).json({ error: 'is_restricted must be a boolean.' });
+        return;
+      }
+      if (
+        callerRole !== 'owner' &&
+        ((!ctx.permissions.manage_members && !ctx.permissions.mute_members && !ctx.permissions.administrator) ||
+          targetRole === 'owner' ||
+          !callerOutranksTarget)
+      ) {
+        res.status(403).json({ error: 'Forbidden: insufficient permission or rank to restrict this member.' });
+        return;
+      }
+      updatePayload.is_restricted = body.is_restricted;
+    }
+
+    if ('role' in body || 'custom_role_id' in body || 'additional_role_ids' in body) {
+      if (callerRole !== 'owner' && !ctx.permissions.manage_roles && !ctx.permissions.administrator) {
         res.status(403).json({ error: 'Forbidden: missing manage_roles permission.' });
         return;
       }
@@ -3567,22 +4398,89 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         res.status(403).json({ error: 'Owner role can only be changed via Transfer Ownership.' });
         return;
       }
+      if (callerRole !== 'owner' && !callerOutranksTarget) {
+        res.status(403).json({ error: 'Forbidden: cannot modify roles for a member with equal or higher rank.' });
+        return;
+      }
       if (typeof body.role === 'string') {
         if (!VALID_ROLES.has(body.role as GroupRole) || body.role === 'owner') {
           res.status(400).json({ error: 'Invalid assignable role.' });
           return;
         }
-        if (callerRole !== 'owner' && (targetMem.role === 'admin' || body.role === 'admin')) {
-          res.status(403).json({ error: 'Only the group owner can assign or revoke Admin role.' });
+        const candidateBaseScore = computeEffectiveAuthorityScore({ role: body.role }, ctx.roles as any[]);
+        if (callerRole !== 'owner' && (targetRole === 'admin' || body.role === 'admin' || candidateBaseScore >= callerAuthority)) {
+          res.status(403).json({ error: 'Cannot assign a role equal to or higher than your own rank.' });
           return;
         }
         updatePayload.role = body.role;
       }
       if ('custom_role_id' in body) {
-        updatePayload.custom_role_id =
+        const rawCustomId =
           typeof body.custom_role_id === 'string' && body.custom_role_id.trim()
             ? body.custom_role_id.trim()
             : null;
+        if (rawCustomId) {
+          const matchedRole = ctx.roles.find((r) => String(r.id) === rawCustomId);
+          if (!matchedRole) {
+            res.status(400).json({ error: 'Selected role does not belong to this group.' });
+            return;
+          }
+          if (String(matchedRole.slug).toLowerCase() === 'owner') {
+            res.status(403).json({ error: 'Owner role can only be assigned via Transfer Ownership.' });
+            return;
+          }
+          if (callerRole !== 'owner' && String(matchedRole.slug).toLowerCase() === 'admin') {
+            res.status(403).json({ error: 'Only the group owner can assign Admin role.' });
+            return;
+          }
+          if (
+            callerRole !== 'owner' &&
+            Boolean((matchedRole.permissions as Record<string, unknown> | undefined)?.administrator)
+          ) {
+            res.status(403).json({ error: 'Only the group owner can assign an Administrator role.' });
+            return;
+          }
+        }
+        updatePayload.custom_role_id = rawCustomId;
+      }
+      if ('additional_role_ids' in body) {
+        if (!Array.isArray(body.additional_role_ids)) {
+          res.status(400).json({ error: 'additional_role_ids must be an array.' });
+          return;
+        }
+        const uniqueIds = Array.from(
+          new Set(
+            body.additional_role_ids
+              .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+              .map((id) => id.trim())
+          )
+        );
+        const validIds: string[] = [];
+        for (const rid of uniqueIds) {
+          const matched = ctx.roles.find((r) => String(r.id) === rid);
+          if (!matched) {
+            res.status(400).json({ error: 'One or more selected roles do not belong to this group.' });
+            return;
+          }
+          const slug = String(matched.slug ?? '').toLowerCase();
+          if (slug === 'owner') {
+            res.status(403).json({ error: 'Owner role can only be assigned via Transfer Ownership.' });
+            return;
+          }
+          if (callerRole !== 'owner' && slug === 'admin') {
+            res.status(403).json({ error: 'Only the group owner can assign Admin role.' });
+            return;
+          }
+          if (
+            callerRole !== 'owner' &&
+            Boolean((matched.permissions as Record<string, unknown> | undefined)?.administrator)
+          ) {
+            res.status(403).json({ error: 'Only the group owner can assign an Administrator role.' });
+            return;
+          }
+          validIds.push(rid);
+        }
+        updatePayload.additional_role_ids = validIds;
       }
     }
 
@@ -3591,7 +4489,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       return;
     }
 
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('conversation_members')
       .update(updatePayload)
       .eq('conversation_id', groupId)
@@ -3599,19 +4497,80 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       .select('*')
       .single();
 
+    if (error && isMissingMigration041Error(error)) {
+      const fallbackPayload = { ...updatePayload };
+      delete fallbackPayload.previous_notify_level;
+      delete fallbackPayload.speech_alerts_enabled;
+      delete fallbackPayload.is_restricted;
+      if (fallbackPayload.notify_level === 'nothing') fallbackPayload.notify_level = 'mute';
+      const retry = await supabase
+        .from('conversation_members')
+        .update(fallbackPayload)
+        .eq('conversation_id', groupId)
+        .eq('user_id', userId)
+        .select('*')
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
+
     if (error) {
+      const msg = String(error.message ?? '').toLowerCase();
+      if (
+        msg.includes('nickname') ||
+        msg.includes('is_verified') ||
+        msg.includes('verified_by') ||
+        msg.includes('additional_role_ids')
+      ) {
+        res.status(503).json({
+          error: 'Apply supabase/migrations/040_channel_details_member_management.sql to enable nicknames, verification, and multi-role assignment.',
+        });
+        return;
+      }
       res.status(400).json({ error: error.message });
       return;
     }
 
-    if ('role' in updatePayload || 'custom_role_id' in updatePayload) {
+    if ('role' in updatePayload || 'custom_role_id' in updatePayload || 'additional_role_ids' in updatePayload) {
       await recordAudit(supabase, {
         conversationId: groupId,
         actorId: caller.id,
         action: 'member_role_updated',
         targetType: 'member',
         targetId: userId,
-        details: updatePayload,
+        details: {
+          role: updatePayload.role,
+          custom_role_id: updatePayload.custom_role_id,
+          additional_role_ids: updatePayload.additional_role_ids,
+        },
+      });
+    }
+    if ('is_verified' in updatePayload) {
+      await recordAudit(supabase, {
+        conversationId: groupId,
+        actorId: caller.id,
+        action: updatePayload.is_verified ? 'member_verified' : 'member_unverified',
+        targetType: 'member',
+        targetId: userId,
+      });
+    }
+    if ('is_restricted' in updatePayload) {
+      await recordAudit(supabase, {
+        conversationId: groupId,
+        actorId: caller.id,
+        action: updatePayload.is_restricted ? 'member_restricted' : 'member_unrestricted',
+        targetType: 'member',
+        targetId: userId,
+      });
+    }
+    if ('nickname' in updatePayload) {
+      await recordAudit(supabase, {
+        conversationId: groupId,
+        actorId: caller.id,
+        action: 'member_nickname_updated',
+        targetType: 'member',
+        targetId: userId,
+        details: { nickname: updatePayload.nickname },
       });
     }
 
@@ -3646,7 +4605,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
     const { data: targetMem } = await supabase
       .from('conversation_members')
-      .select('role')
+      .select('role, custom_role_id, additional_role_ids')
       .eq('conversation_id', groupId)
       .eq('user_id', userId)
       .maybeSingle();
@@ -3656,7 +4615,23 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       return;
     }
     const targetRole = (userId === ctx.group?.created_by ? 'owner' : targetMem.role) as GroupRole;
-    if (targetRole === 'owner' || ROLE_RANK[targetRole] >= ROLE_RANK[ctx.member!.role as GroupRole]) {
+    const callerAuthority = computeEffectiveAuthorityScore(
+      {
+        role: ctx.member!.role,
+        custom_role_id: ctx.member!.custom_role_id ?? null,
+        additional_role_ids: Array.isArray(ctx.member!.additional_role_ids) ? ctx.member!.additional_role_ids : [],
+      },
+      ctx.roles as any[]
+    );
+    const targetAuthority = computeEffectiveAuthorityScore(
+      {
+        role: targetRole,
+        custom_role_id: targetMem.custom_role_id ?? null,
+        additional_role_ids: Array.isArray(targetMem.additional_role_ids) ? targetMem.additional_role_ids : [],
+      },
+      ctx.roles as any[]
+    );
+    if (ctx.member!.role !== 'owner' && (targetRole === 'owner' || targetAuthority >= callerAuthority)) {
       res.status(403).json({ error: 'Cannot mute a member with equal or higher rank.' });
       return;
     }
@@ -3716,7 +4691,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
     const { data: targetMem } = await supabase
       .from('conversation_members')
-      .select('role')
+      .select('role, custom_role_id, additional_role_ids')
       .eq('conversation_id', groupId)
       .eq('user_id', userId)
       .maybeSingle();
@@ -3726,7 +4701,23 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       return;
     }
     const targetRole = (userId === ctx.group?.created_by ? 'owner' : targetMem.role) as GroupRole;
-    if (targetRole === 'owner' || ROLE_RANK[targetRole] >= ROLE_RANK[ctx.member!.role as GroupRole]) {
+    const callerAuthority = computeEffectiveAuthorityScore(
+      {
+        role: ctx.member!.role,
+        custom_role_id: ctx.member!.custom_role_id ?? null,
+        additional_role_ids: Array.isArray(ctx.member!.additional_role_ids) ? ctx.member!.additional_role_ids : [],
+      },
+      ctx.roles as any[]
+    );
+    const targetAuthority = computeEffectiveAuthorityScore(
+      {
+        role: targetRole,
+        custom_role_id: targetMem.custom_role_id ?? null,
+        additional_role_ids: Array.isArray(targetMem.additional_role_ids) ? targetMem.additional_role_ids : [],
+      },
+      ctx.roles as any[]
+    );
+    if (targetRole === 'owner' || (ctx.member!.role !== 'owner' && targetAuthority >= callerAuthority)) {
       res.status(403).json({ error: 'Cannot kick a member with equal or higher rank.' });
       return;
     }
@@ -3781,14 +4772,33 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
     const { data: targetMem } = await supabase
       .from('conversation_members')
-      .select('role')
+      .select('role, custom_role_id, additional_role_ids')
       .eq('conversation_id', groupId)
       .eq('user_id', userId)
       .maybeSingle();
 
-    if (targetMem && (targetMem.role === 'owner' || ROLE_RANK[targetMem.role as GroupRole] >= ROLE_RANK[ctx.member!.role as GroupRole])) {
-      res.status(403).json({ error: 'Cannot ban the group owner or equal/higher ranked members.' });
-      return;
+    if (targetMem) {
+      const targetRole = (userId === ctx.group?.created_by ? 'owner' : targetMem.role) as GroupRole;
+      const callerAuthority = computeEffectiveAuthorityScore(
+        {
+          role: ctx.member!.role,
+          custom_role_id: ctx.member!.custom_role_id ?? null,
+          additional_role_ids: Array.isArray(ctx.member!.additional_role_ids) ? ctx.member!.additional_role_ids : [],
+        },
+        ctx.roles as any[]
+      );
+      const targetAuthority = computeEffectiveAuthorityScore(
+        {
+          role: targetRole,
+          custom_role_id: targetMem.custom_role_id ?? null,
+          additional_role_ids: Array.isArray(targetMem.additional_role_ids) ? targetMem.additional_role_ids : [],
+        },
+        ctx.roles as any[]
+      );
+      if (targetRole === 'owner' || (ctx.member!.role !== 'owner' && targetAuthority >= callerAuthority)) {
+        res.status(403).json({ error: 'Cannot ban the group owner or equal/higher ranked members.' });
+        return;
+      }
     }
 
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 300) : '';
@@ -3898,6 +4908,19 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       await supabase
         .from('conversation_members')
         .upsert({ conversation_id: groupId, user_id: jr.user_id, role: 'member' }, { onConflict: 'conversation_id,user_id' });
+      const { data: joinedProf } = await supabase
+        .from('profiles')
+        .select('display_name')
+        .eq('id', jr.user_id)
+        .maybeSingle();
+      if (ctx.group) {
+        await dispatchWelcomeTemplate(
+          supabase,
+          ctx.group,
+          String(jr.user_id),
+          String(joinedProf?.display_name ?? 'Member')
+        );
+      }
       await supabase.from('notifications').insert({
         user_id: jr.user_id,
         actor_id: caller.id,
@@ -4700,7 +5723,331 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     res.status(201).json({ channel: created });
   });
 
-  // 16. Reports Resolution & Message Pin / Forward
+  // Archive / unarchive inactive channels without deleting messages
+  router.post('/:groupId/channels/:channelId/archive', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const { groupId, channelId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.permissions.manage_channels && !ctx.permissions.administrator) {
+      res.status(403).json({ error: 'Forbidden: missing manage_channels permission.' });
+      return;
+    }
+
+    const archived = typeof req.body?.is_archived === 'boolean' ? req.body.is_archived : true;
+    const { data, error } = await supabase
+      .from('group_channels')
+      .update({
+        is_archived: archived,
+        archived_at: archived ? new Date().toISOString() : null,
+      })
+      .eq('id', channelId)
+      .eq('conversation_id', groupId)
+      .select('*')
+      .single();
+
+    if (error) {
+      res.status(isMissingMigration041Error(error) ? 503 : 400).json({ error: error.message });
+      return;
+    }
+
+    await recordAudit(supabase, {
+      conversationId: groupId,
+      actorId: caller.id,
+      action: archived ? 'channel_archived' : 'channel_unarchived',
+      targetType: 'channel',
+      targetId: channelId,
+    });
+
+    res.json({ channel: data });
+  });
+
+  // Group-level notification preference (All | Mentions | Nothing | Mute + Unmute restoring previous level)
+  router.put('/:groupId/notifications', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const { groupId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group || !ctx.member || ctx.isBanned) {
+      res.status(403).json({ error: 'You are not a member of this group.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const updatePayload: Record<string, unknown> = {};
+
+    if (body.action === 'unmute') {
+      const prev =
+        typeof ctx.member.previous_notify_level === 'string' &&
+        ['all', 'mentions', 'nothing'].includes(ctx.member.previous_notify_level)
+          ? ctx.member.previous_notify_level
+          : 'all';
+      updatePayload.notify_level = prev;
+      updatePayload.muted = false;
+      updatePayload.previous_notify_level = null;
+    } else if (
+      body.notify_level === 'all' ||
+      body.notify_level === 'mentions' ||
+      body.notify_level === 'nothing' ||
+      body.notify_level === 'mute'
+    ) {
+      const nextLvl = String(body.notify_level);
+      if (nextLvl === 'mute') {
+        const curLvl = typeof ctx.member.notify_level === 'string' ? ctx.member.notify_level : 'all';
+        if (curLvl !== 'mute') updatePayload.previous_notify_level = curLvl;
+        updatePayload.muted = true;
+      } else {
+        updatePayload.muted = false;
+        updatePayload.previous_notify_level = null;
+      }
+      updatePayload.notify_level = nextLvl;
+    }
+
+    if (typeof body.hide_muted_channels === 'boolean') {
+      updatePayload.hide_muted_channels = body.hide_muted_channels;
+    }
+    if (typeof body.speech_alerts_enabled === 'boolean') {
+      updatePayload.speech_alerts_enabled = body.speech_alerts_enabled;
+    }
+
+    if (Object.keys(updatePayload).length === 0) {
+      res.status(400).json({ error: 'No valid notification preferences supplied.' });
+      return;
+    }
+
+    let { data, error } = await supabase
+      .from('conversation_members')
+      .update(updatePayload)
+      .eq('conversation_id', groupId)
+      .eq('user_id', caller.id)
+      .select('*')
+      .single();
+
+    if (error && isMissingMigration041Error(error)) {
+      const fallback = { ...updatePayload };
+      delete fallback.previous_notify_level;
+      delete fallback.speech_alerts_enabled;
+      if (fallback.notify_level === 'nothing') fallback.notify_level = 'mute';
+      const retry = await supabase
+        .from('conversation_members')
+        .update(fallback)
+        .eq('conversation_id', groupId)
+        .eq('user_id', caller.id)
+        .select('*')
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
+
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    res.json({ member: data });
+  });
+
+  // 16. Reports Submission, Listing, Resolution & Message Pin / Forward
+  router.get('/:groupId/reports', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const { groupId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (
+      !ctx.permissions.manage_messages &&
+      !ctx.permissions.manage_members &&
+      !ctx.permissions.manage_security &&
+      !ctx.permissions.administrator
+    ) {
+      res.status(403).json({ error: 'Forbidden: moderator permission required to view reports.' });
+      return;
+    }
+
+    const { data, error } = await supabase
+      .from('reports')
+      .select('*')
+      .eq('conversation_id', groupId)
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    const rows = (data ?? []) as Array<Record<string, any>>;
+    const profileIds = Array.from(
+      new Set(
+        rows
+          .flatMap((r) => [r.reporter_id, r.target_user_id, r.resolved_by])
+          .filter((x): x is string => typeof x === 'string' && x.length > 0)
+      )
+    );
+    const profMap = await fetchProfilesMap(supabase, profileIds);
+    const enriched = rows.map((r) => ({
+      ...r,
+      reporter: r.reporter_id ? profMap.get(String(r.reporter_id)) : undefined,
+      target_user: r.target_user_id ? profMap.get(String(r.target_user_id)) : undefined,
+      resolver: r.resolved_by ? profMap.get(String(r.resolved_by)) : undefined,
+    }));
+
+    res.json({ reports: enriched });
+  });
+
+  router.post('/:groupId/reports', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const rate = checkSlidingRateLimit(`report:${caller.id}`, 8, 60_000);
+    if (!rate.allowed) {
+      res.status(429).json({ error: `Please wait ${rate.retryAfterSec}s before submitting another report.` });
+      return;
+    }
+
+    const { groupId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group || !ctx.member || ctx.isBanned) {
+      res.status(403).json({ error: 'Only group members can submit reports.' });
+      return;
+    }
+
+    const rawType = String(req.body?.target_type ?? 'group').toLowerCase();
+    const targetType =
+      rawType === 'user' || rawType === 'message' || rawType === 'channel' || rawType === 'group'
+        ? rawType
+        : null;
+    if (!targetType) {
+      res.status(400).json({ error: 'target_type must be user, message, channel, or group.' });
+      return;
+    }
+
+    const targetUserId =
+      typeof req.body?.target_user_id === 'string' && req.body.target_user_id.trim()
+        ? req.body.target_user_id.trim()
+        : null;
+    const targetMessageId =
+      typeof req.body?.target_message_id === 'string' && req.body.target_message_id.trim()
+        ? req.body.target_message_id.trim()
+        : null;
+    const targetChannelId =
+      typeof req.body?.target_channel_id === 'string' && req.body.target_channel_id.trim()
+        ? req.body.target_channel_id.trim()
+        : null;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 120) : '';
+    const description =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 800) : '';
+    const evidenceUrl = req.body?.evidence_url ? isSafeHttpUrl(req.body.evidence_url) : null;
+
+    if (!reason) {
+      res.status(400).json({ error: 'Please select or enter a report reason.' });
+      return;
+    }
+    if (req.body?.evidence_url && !evidenceUrl) {
+      res.status(400).json({ error: 'Evidence screenshot URL must be a valid HTTP/HTTPS URL.' });
+      return;
+    }
+
+    // Duplicate open report check
+    let dupQuery = supabase
+      .from('reports')
+      .select('id, status')
+      .eq('conversation_id', groupId)
+      .eq('reporter_id', caller.id)
+      .in('status', ['open', 'pending', 'under_review']);
+    if (targetMessageId) dupQuery = dupQuery.eq('target_message_id', targetMessageId);
+    else if (targetUserId) dupQuery = dupQuery.eq('target_user_id', targetUserId);
+    else if (targetChannelId) dupQuery = dupQuery.eq('target_channel_id', targetChannelId);
+
+    const { data: existingDup } = await dupQuery.limit(1).maybeSingle();
+    if (existingDup) {
+      res.status(409).json({ error: 'You already have an active report for this target under review.' });
+      return;
+    }
+
+    const insertPayload: Record<string, unknown> = {
+      conversation_id: groupId,
+      reporter_id: caller.id,
+      target_user_id: targetUserId,
+      target_message_id: targetMessageId,
+      target_channel_id: targetChannelId,
+      target_type: targetType,
+      reason: description ? `${reason} — ${description}`.slice(0, 400) : reason,
+      description,
+      evidence_url: evidenceUrl,
+      status: 'pending',
+    };
+
+    let { data, error } = await supabase.from('reports').insert(insertPayload).select('*').single();
+    if (error && (String(error.message).toLowerCase().includes('target_type') || String(error.message).toLowerCase().includes('target_channel_id') || String(error.code) === '23514')) {
+      const legacyPayload = {
+        conversation_id: groupId,
+        reporter_id: caller.id,
+        target_user_id: targetUserId,
+        target_message_id: targetMessageId,
+        reason: description ? `${reason}: ${description}`.slice(0, 300) : reason,
+        status: 'open',
+      };
+      const retry = await supabase.from('reports').insert(legacyPayload).select('*').single();
+      data = retry.data;
+      error = retry.error;
+    }
+
+    if (error) {
+      if (String(error.code) === '23505') {
+        res.status(409).json({ error: 'You already have an active report for this target.' });
+        return;
+      }
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    await recordAudit(supabase, {
+      conversationId: groupId,
+      actorId: caller.id,
+      action: 'report_submitted',
+      targetType,
+      targetId: targetMessageId || targetUserId || targetChannelId || groupId,
+      details: { reason },
+    });
+
+    res.status(201).json({ report: data });
+  });
+
   router.post('/:groupId/reports/:reportId/resolve', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
@@ -4715,15 +6062,22 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
     const { groupId, reportId } = req.params;
     const ctx = await getGroupContext(supabase, groupId, caller.id);
-    if (!ctx.permissions.manage_messages) {
-      res.status(403).json({ error: 'Forbidden: missing manage_messages permission.' });
+    if (
+      !ctx.permissions.manage_messages &&
+      !ctx.permissions.manage_members &&
+      !ctx.permissions.manage_security &&
+      !ctx.permissions.administrator
+    ) {
+      res.status(403).json({ error: 'Forbidden: moderator permission required to manage reports.' });
       return;
     }
 
-    const status = req.body?.status === 'reviewed' ? 'reviewed' : 'resolved';
+    const allowedStatuses = new Set(['pending', 'under_review', 'reviewed', 'resolved', 'rejected', 'dismissed']);
+    const rawStatus = String(req.body?.status ?? 'resolved').toLowerCase();
+    const status = allowedStatuses.has(rawStatus) ? rawStatus : 'resolved';
     const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 300) : null;
 
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('reports')
       .update({
         status,
@@ -4736,6 +6090,24 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       .select('*')
       .single();
 
+    if (error && String(error.code) === '23514') {
+      const legacyStatus = status === 'rejected' || status === 'dismissed' ? 'reviewed' : 'resolved';
+      const retry = await supabase
+        .from('reports')
+        .update({
+          status: legacyStatus,
+          resolution_note: note,
+          resolved_by: caller.id,
+          resolved_at: new Date().toISOString(),
+        })
+        .eq('id', reportId)
+        .eq('conversation_id', groupId)
+        .select('*')
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
+
     if (error) {
       res.status(400).json({ error: error.message });
       return;
@@ -4744,7 +6116,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     await recordAudit(supabase, {
       conversationId: groupId,
       actorId: caller.id,
-      action: 'report_resolved',
+      action: 'report_updated',
       targetType: 'report',
       targetId: reportId,
       details: { status },
@@ -6233,6 +7605,187 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     res.status(201).json({ expression: { ...data, media_url: data.url } });
   });
 
+  // Upload custom group emoji / sticker / icon directly from device image
+  router.post('/:groupId/expressions/upload', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.permissions.manage_community && !ctx.permissions.edit_group_info && !ctx.permissions.administrator) {
+      res.status(403).json({ error: 'Forbidden: missing manage_community permission.' });
+      return;
+    }
+
+    const kind =
+      req.body?.kind === 'sticker' || req.body?.kind === 'icon' ? req.body.kind : 'emoji';
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const cleanName = rawName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
+    const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+
+    if (!cleanName || !dataUrl.startsWith('data:image/')) {
+      res.status(400).json({ error: 'Valid name and image file data are required.' });
+      return;
+    }
+
+    const match = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+    if (!match) {
+      res.status(400).json({ error: 'Only PNG, JPG, WEBP, or GIF images are allowed.' });
+      return;
+    }
+    const mimeType = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
+    const fileBuf = Buffer.from(match[2], 'base64');
+    const maxBytes = kind === 'sticker' ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+    if (fileBuf.length <= 0 || fileBuf.length > maxBytes) {
+      res.status(413).json({ error: `Image must be ${kind === 'sticker' ? '4 MB' : '2 MB'} or smaller.` });
+      return;
+    }
+
+    const ext = mimeType === 'image/gif' ? 'gif' : mimeType === 'image/webp' ? 'webp' : mimeType === 'image/png' ? 'png' : 'jpg';
+    const objectPath = `group-expressions/${groupId}/${kind}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    const bucket = supabase.storage.from('chat-media');
+    const uploadRes = await bucket.upload(objectPath, fileBuf, {
+      contentType: mimeType,
+      cacheControl: '86400',
+      upsert: false,
+    });
+
+    if (uploadRes.error) {
+      res.status(500).json({ error: uploadRes.error.message || 'Failed to upload image.' });
+      return;
+    }
+
+    let finalUrl = bucket.getPublicUrl(objectPath)?.data?.publicUrl || '';
+    if (!finalUrl) {
+      const signed = await bucket.createSignedUrl(objectPath, 31536000);
+      finalUrl = signed.data?.signedUrl || '';
+    }
+    if (!finalUrl) {
+      res.status(500).json({ error: 'Unable to resolve uploaded expression URL.' });
+      return;
+    }
+
+    const { data, error } = await supabase
+      .from('community_expressions')
+      .insert({
+        conversation_id: groupId,
+        kind,
+        name: cleanName,
+        url: finalUrl,
+        created_by: caller.id,
+      })
+      .select('*')
+      .single();
+
+    if (error) {
+      await bucket.remove([objectPath]).catch(() => {});
+      res.status(isMissingMigration027Error(error) ? 503 : 400).json({ error: error.message });
+      return;
+    }
+
+    await recordAudit(supabase, {
+      conversationId: groupId,
+      actorId: caller.id,
+      action: 'expression_uploaded',
+      targetType: 'expression',
+      targetId: String(data.id),
+      details: { kind, name: cleanName },
+    });
+
+    res.status(201).json({ expression: { ...data, media_url: data.url } });
+  });
+
+  // Security alerts log & resolution
+  router.get('/:groupId/security-alerts', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const { groupId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.permissions.manage_security && !ctx.permissions.manage_group_settings && !ctx.permissions.administrator) {
+      res.status(403).json({ error: 'Forbidden: missing manage_security permission.' });
+      return;
+    }
+
+    const { data, error } = await supabase
+      .from('group_security_alerts')
+      .select('*')
+      .eq('conversation_id', groupId)
+      .order('created_at', { ascending: false })
+      .limit(80);
+
+    if (error) {
+      if (isMissingMigration041Error(error) || isMissingMigration009TableError(error)) {
+        res.json({ alerts: [] });
+        return;
+      }
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    res.json({ alerts: data ?? [] });
+  });
+
+  router.patch('/:groupId/security-alerts/:alertId', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const { groupId, alertId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.permissions.manage_security && !ctx.permissions.manage_group_settings && !ctx.permissions.administrator) {
+      res.status(403).json({ error: 'Forbidden: missing manage_security permission.' });
+      return;
+    }
+
+    const status =
+      req.body?.status === 'acknowledged' || req.body?.status === 'resolved' || req.body?.status === 'open'
+        ? req.body.status
+        : 'resolved';
+
+    const { data, error } = await supabase
+      .from('group_security_alerts')
+      .update({
+        status,
+        resolved_by: status === 'open' ? null : caller.id,
+        resolved_at: status === 'open' ? null : new Date().toISOString(),
+      })
+      .eq('id', alertId)
+      .eq('conversation_id', groupId)
+      .select('*')
+      .single();
+
+    if (error) {
+      res.status(isMissingMigration041Error(error) ? 503 : 400).json({ error: error.message });
+      return;
+    }
+
+    res.json({ alert: data });
+  });
+
   router.delete('/:groupId/expressions/:exprId', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
@@ -6521,6 +8074,932 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
     res.status(400).json({ error: `Unknown command "/${cmd}". Try /help.` });
   });
+
+  // --------------------------------------------------------------------------
+  // CHANNEL DETAILS, THREADS, CHANNEL NOTIFICATIONS & MEMBER PROFILE PANEL
+  // --------------------------------------------------------------------------
+
+  function buildAssignedRolesForMember(
+    mem: Record<string, any>,
+    roles: Array<Record<string, any>>,
+    groupCreatedBy: string | null
+  ): Array<Record<string, any>> {
+    const isOwner = mem.user_id === groupCreatedBy || mem.role === 'owner';
+    const memberRoleSlug = (isOwner ? 'owner' : String(mem.role || 'member')).toLowerCase();
+    const additionalIds = new Set<string>(
+      Array.isArray(mem.additional_role_ids) ? (mem.additional_role_ids as string[]) : []
+    );
+    const matched = roles.filter((r) => {
+      const slug = String(r.slug ?? '').toLowerCase();
+      if (isEveryoneRole(r as { slug?: string; name?: string })) return false;
+      if (r.is_system && slug === memberRoleSlug) return true;
+      if (mem.custom_role_id && String(r.id) === String(mem.custom_role_id)) return true;
+      if (additionalIds.has(String(r.id))) return true;
+      return false;
+    });
+    matched.sort((a, b) => Number(a.position ?? 99) - Number(b.position ?? 99));
+    return matched;
+  }
+
+  function extractSafeUrlsFromText(text: string): Array<{ url: string; hostname: string }> {
+    const out: Array<{ url: string; hostname: string }> = [];
+    const seen = new Set<string>();
+    const matches = text.match(/https?:\/\/[^\s<>()"']+/gi) ?? [];
+    for (const raw of matches) {
+      const cleaned = raw.replace(/[.,;:!?)\]]+$/, '');
+      const safe = isSafeHttpUrl(cleaned);
+      if (!safe || seen.has(safe)) continue;
+      seen.add(safe);
+      try {
+        const parsed = new URL(safe);
+        out.push({ url: safe, hostname: parsed.hostname.replace(/^www\./, '') });
+      } catch {
+        // skip invalid URL
+      }
+    }
+    return out;
+  }
+
+  // Lazy-loaded Channel Details endpoint (overview + 6 functional tabs)
+  router.get(
+    '/:groupId/channels/:channelId/details',
+    deps.authMiddleware,
+    async (req: GroupsAuthenticatedRequest, res) => {
+      const supabase = deps.resolveSupabaseAdmin();
+      if (!supabase) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const caller = await resolveCallerProfile(req, supabase);
+      if (!caller) {
+        res.status(401).json({ error: 'Authenticated profile not found.' });
+        return;
+      }
+
+      const { groupId, channelId } = req.params;
+      const tab = String(req.query.tab ?? 'overview').toLowerCase();
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      const limit = Math.max(1, Math.min(60, Number.parseInt(String(req.query.limit ?? '30'), 10) || 30));
+      const offset = Math.max(0, Number.parseInt(String(req.query.offset ?? '0'), 10) || 0);
+
+      const ctx = await getGroupContext(supabase, groupId, caller.id);
+      if (!ctx.group || !ctx.member || ctx.isBanned) {
+        res.status(403).json({ error: 'You do not have access to this group.' });
+        return;
+      }
+
+      const { data: channel } = await supabase
+        .from('group_channels')
+        .select('*')
+        .eq('id', channelId)
+        .eq('conversation_id', groupId)
+        .maybeSingle();
+
+      if (!channel) {
+        res.status(404).json({ error: 'Channel not found.' });
+        return;
+      }
+
+      // Enforce private channel access
+      const allowedRoles = Array.isArray(channel.allowed_roles) ? (channel.allowed_roles as string[]) : [];
+      const canBypassPrivate =
+        ctx.member.role === 'owner' ||
+        ctx.member.role === 'admin' ||
+        Boolean(ctx.permissions.administrator) ||
+        Boolean(ctx.permissions.manage_channels);
+      if (channel.is_private && !canBypassPrivate && !allowedRoles.includes(String(ctx.member.role))) {
+        res.status(403).json({ error: 'You do not have permission to view this private channel.' });
+        return;
+      }
+
+      try {
+        if (tab === 'overview') {
+          const [catRes, memCountRes, mediaCountRes, pinCountRes, fileCountRes, threadCountRes, prefRes] =
+            await Promise.all([
+              channel.category_id
+                ? supabase.from('group_categories').select('*').eq('id', channel.category_id).maybeSingle()
+                : Promise.resolve({ data: null, error: null }),
+              supabase
+                .from('conversation_members')
+                .select('user_id', { count: 'exact', head: true })
+                .eq('conversation_id', groupId),
+              supabase
+                .from('messages')
+                .select('id', { count: 'exact', head: true })
+                .eq('conversation_id', groupId)
+                .eq('channel_id', channelId)
+                .is('deleted_at', null)
+                .in('message_type', ['image', 'video']),
+              supabase
+                .from('messages')
+                .select('id', { count: 'exact', head: true })
+                .eq('conversation_id', groupId)
+                .eq('channel_id', channelId)
+                .is('deleted_at', null)
+                .not('pinned_at', 'is', null),
+              supabase
+                .from('messages')
+                .select('id', { count: 'exact', head: true })
+                .eq('conversation_id', groupId)
+                .eq('channel_id', channelId)
+                .is('deleted_at', null)
+                .in('message_type', ['file', 'voice']),
+              supabase
+                .from('channel_threads')
+                .select('id', { count: 'exact', head: true })
+                .eq('conversation_id', groupId)
+                .eq('channel_id', channelId),
+              supabase
+                .from('channel_notification_prefs')
+                .select('notify_level')
+                .eq('channel_id', channelId)
+                .eq('user_id', caller.id)
+                .maybeSingle(),
+            ]);
+
+          const fallbackNotify =
+            ctx.member.notify_level === 'mentions' || ctx.member.notify_level === 'mute'
+              ? ctx.member.notify_level
+              : channel.notify_default === 'mentions'
+              ? 'mentions'
+              : channel.notify_default === 'none'
+              ? 'mute'
+              : 'all';
+
+          res.json({
+            tab: 'overview',
+            overview: {
+              channel,
+              category: catRes.data ?? null,
+              member_count: memCountRes.count ?? 0,
+              my_notify_level: prefRes.error || !prefRes.data ? fallbackNotify : prefRes.data.notify_level,
+              can_manage_channel: Boolean(ctx.member.role === 'owner' || ctx.permissions.manage_channels),
+              can_pin_messages: Boolean(ctx.member.role === 'owner' || ctx.permissions.pin_messages || ctx.permissions.manage_messages),
+              counts: {
+                members: memCountRes.count ?? 0,
+                media: mediaCountRes.count ?? 0,
+                pins: pinCountRes.count ?? 0,
+                threads: threadCountRes.error ? 0 : threadCountRes.count ?? 0,
+                files: fileCountRes.count ?? 0,
+              },
+            },
+            roles: ctx.roles,
+            total: 1,
+            hasMore: false,
+          });
+          return;
+        }
+
+        if (tab === 'members') {
+          const { data: memRows, error: memErr } = await supabase
+            .from('conversation_members')
+            .select('*')
+            .eq('conversation_id', groupId)
+            .order('joined_at', { ascending: true });
+
+          if (memErr) throw memErr;
+          const allMembers = (memRows ?? []) as Array<Record<string, any>>;
+          const profMap = await fetchProfilesMap(
+            supabase,
+            allMembers.map((m) => String(m.user_id))
+          );
+
+          const enriched = allMembers
+            .map((m) => {
+              const profile = profMap.get(String(m.user_id));
+              const isOwner = m.user_id === ctx.group?.created_by || m.role === 'owner';
+              const role = (isOwner ? 'owner' : String(m.role || 'member')) as GroupRole;
+              const assignedRoles = buildAssignedRolesForMember(m, ctx.roles, ctx.group?.created_by ?? null);
+              return {
+                user_id: String(m.user_id),
+                role,
+                nickname: typeof m.nickname === 'string' ? m.nickname : null,
+                is_verified: Boolean(m.is_verified),
+                is_restricted: Boolean(m.is_restricted),
+                verified_at: m.verified_at ?? null,
+                custom_role_id: m.custom_role_id ?? null,
+                additional_role_ids: Array.isArray(m.additional_role_ids) ? m.additional_role_ids : [],
+                joined_at: String(m.joined_at),
+                muted_until: m.muted_until ?? null,
+                muted_reason: m.muted_reason ?? null,
+                profile,
+                assigned_roles: assignedRoles,
+              };
+            })
+            .filter((item) => {
+              if (!q) return true;
+              const p = item.profile as Record<string, any> | undefined;
+              const hay = `${p?.display_name || ''} ${p?.username || ''} ${p?.flick_id || ''} ${item.nickname || ''} ${item.role}`.toLowerCase();
+              return hay.includes(q);
+            })
+            .sort((a, b) => {
+              const authDiff =
+                computeEffectiveAuthorityScore(b, ctx.roles as any[]) -
+                computeEffectiveAuthorityScore(a, ctx.roles as any[]);
+              if (authDiff !== 0) return authDiff;
+              const nameA = String((a.profile as Record<string, any> | undefined)?.display_name || '');
+              const nameB = String((b.profile as Record<string, any> | undefined)?.display_name || '');
+              return nameA.localeCompare(nameB);
+            });
+
+          const slice = enriched.slice(offset, offset + limit);
+          res.json({
+            tab: 'members',
+            members: slice,
+            roles: ctx.roles,
+            total: enriched.length,
+            hasMore: offset + slice.length < enriched.length,
+          });
+          return;
+        }
+
+        if (tab === 'media') {
+          const { data: rows, error, count } = await supabase
+            .from('messages')
+            .select('*', { count: 'exact' })
+            .eq('conversation_id', groupId)
+            .eq('channel_id', channelId)
+            .is('deleted_at', null)
+            .in('message_type', ['image', 'video'])
+            .order('created_at', { ascending: false })
+            .range(offset, offset + limit - 1);
+
+          if (error) throw error;
+          const items = (rows ?? []) as Array<Record<string, any>>;
+          const profMap = await fetchProfilesMap(supabase, items.map((m) => String(m.sender_id)));
+          const filtered = items
+            .map((m): Record<string, any> => ({ ...m, sender: profMap.get(String(m.sender_id)) }))
+            .filter((m) => !q || `${m.attachment_name || ''} ${m.content || ''}`.toLowerCase().includes(q));
+
+          res.json({
+            tab: 'media',
+            media: filtered,
+            total: count ?? filtered.length,
+            hasMore: offset + items.length < (count ?? 0),
+          });
+          return;
+        }
+
+        if (tab === 'pins') {
+          const { data: rows, error, count } = await supabase
+            .from('messages')
+            .select('*', { count: 'exact' })
+            .eq('conversation_id', groupId)
+            .eq('channel_id', channelId)
+            .is('deleted_at', null)
+            .not('pinned_at', 'is', null)
+            .order('pinned_at', { ascending: false })
+            .range(offset, offset + limit - 1);
+
+          if (error) throw error;
+          const items = (rows ?? []) as Array<Record<string, any>>;
+          const profMap = await fetchProfilesMap(supabase, items.map((m) => String(m.sender_id)));
+          const filtered = items
+            .map((m): Record<string, any> => ({ ...m, sender: profMap.get(String(m.sender_id)) }))
+            .filter((m) => !q || `${m.content || ''} ${(m.sender as Record<string, any> | undefined)?.display_name || ''}`.toLowerCase().includes(q));
+
+          res.json({
+            tab: 'pins',
+            pins: filtered,
+            total: count ?? filtered.length,
+            hasMore: offset + items.length < (count ?? 0),
+          });
+          return;
+        }
+
+        if (tab === 'threads') {
+          const [explicitRes, repliesRes] = await Promise.all([
+            supabase
+              .from('channel_threads')
+              .select('*')
+              .eq('conversation_id', groupId)
+              .eq('channel_id', channelId)
+              .order('last_message_at', { ascending: false })
+              .limit(60),
+            supabase
+              .from('messages')
+              .select('id, sender_id, reply_to_id, content, created_at')
+              .eq('conversation_id', groupId)
+              .eq('channel_id', channelId)
+              .is('deleted_at', null)
+              .not('reply_to_id', 'is', null)
+              .order('created_at', { ascending: false })
+              .limit(200),
+          ]);
+
+          const explicitRows = explicitRes.error ? [] : ((explicitRes.data ?? []) as Array<Record<string, any>>);
+          const replyRows = repliesRes.error ? [] : ((repliesRes.data ?? []) as Array<Record<string, any>>);
+          const starterMsgIds = Array.from(
+            new Set(
+              replyRows
+                .map((r) => String(r.reply_to_id))
+                .filter((id) => !explicitRows.some((t) => t.starter_message_id === id))
+            )
+          );
+
+          const starterMap = new Map<string, Record<string, any>>();
+          if (starterMsgIds.length > 0) {
+            const { data: starters } = await supabase
+              .from('messages')
+              .select('id, sender_id, content, created_at')
+              .in('id', starterMsgIds.slice(0, 40));
+            for (const s of (starters ?? []) as Array<Record<string, any>>) {
+              starterMap.set(String(s.id), s);
+            }
+          }
+
+          const derivedGroups = new Map<string, { count: number; lastAt: string }>();
+          for (const r of replyRows) {
+            const pid = String(r.reply_to_id);
+            if (explicitRows.some((t) => t.starter_message_id === pid)) continue;
+            const cur = derivedGroups.get(pid);
+            const ts = String(r.created_at);
+            if (!cur) derivedGroups.set(pid, { count: 1, lastAt: ts });
+            else {
+              cur.count += 1;
+              if (ts > cur.lastAt) cur.lastAt = ts;
+            }
+          }
+
+          const creatorIds = [
+            ...explicitRows.map((t) => String(t.created_by ?? '')),
+            ...Array.from(starterMap.values()).map((s) => String(s.sender_id ?? '')),
+          ];
+          const profMap = await fetchProfilesMap(supabase, creatorIds);
+
+          const combined = [
+            ...explicitRows.map((t) => ({
+              id: String(t.id),
+              conversation_id: groupId,
+              channel_id: channelId,
+              starter_message_id: t.starter_message_id ?? null,
+              title: String(t.title),
+              reply_count: Number(t.reply_count ?? 0),
+              last_message_at: String(t.last_message_at ?? t.created_at),
+              created_at: String(t.created_at),
+              created_by: t.created_by ?? null,
+              creator: t.created_by ? profMap.get(String(t.created_by)) : undefined,
+              is_derived: false,
+            })),
+            ...Array.from(derivedGroups.entries()).map(([starterId, agg]) => {
+              const s = starterMap.get(starterId);
+              const preview = String(s?.content ?? 'Message thread').trim().slice(0, 80) || 'Message thread';
+              return {
+                id: `reply-${starterId}`,
+                conversation_id: groupId,
+                channel_id: channelId,
+                starter_message_id: starterId,
+                title: preview,
+                reply_count: agg.count,
+                last_message_at: agg.lastAt,
+                created_at: String(s?.created_at ?? agg.lastAt),
+                created_by: s?.sender_id ? String(s.sender_id) : null,
+                creator: s?.sender_id ? profMap.get(String(s.sender_id)) : undefined,
+                is_derived: true,
+              };
+            }),
+          ]
+            .filter((t) => !q || t.title.toLowerCase().includes(q))
+            .sort((a, b) => (b.last_message_at > a.last_message_at ? 1 : -1));
+
+          const slice = combined.slice(offset, offset + limit);
+          res.json({
+            tab: 'threads',
+            threads: slice,
+            total: combined.length,
+            hasMore: offset + slice.length < combined.length,
+          });
+          return;
+        }
+
+        if (tab === 'links') {
+          const { data: rows, error } = await supabase
+            .from('messages')
+            .select('id, sender_id, content, created_at')
+            .eq('conversation_id', groupId)
+            .eq('channel_id', channelId)
+            .is('deleted_at', null)
+            .ilike('content', '%http%')
+            .order('created_at', { ascending: false })
+            .limit(200);
+
+          if (error) throw error;
+          const items = (rows ?? []) as Array<Record<string, any>>;
+          const profMap = await fetchProfilesMap(supabase, items.map((m) => String(m.sender_id)));
+
+          const links: Array<Record<string, any>> = [];
+          for (const msg of items) {
+            const urls = extractSafeUrlsFromText(String(msg.content ?? ''));
+            for (const entry of urls) {
+              const ctxText = String(msg.content ?? '').replace(entry.url, '').trim().slice(0, 140);
+              if (q && !`${entry.url} ${entry.hostname} ${ctxText}`.toLowerCase().includes(q)) continue;
+              links.push({
+                id: `${msg.id}:${entry.url}`,
+                message_id: String(msg.id),
+                url: entry.url,
+                hostname: entry.hostname,
+                context: ctxText,
+                created_at: String(msg.created_at),
+                sender: profMap.get(String(msg.sender_id)),
+              });
+            }
+          }
+
+          const slice = links.slice(offset, offset + limit);
+          res.json({
+            tab: 'links',
+            links: slice,
+            total: links.length,
+            hasMore: offset + slice.length < links.length,
+          });
+          return;
+        }
+
+        if (tab === 'files') {
+          const { data: rows, error, count } = await supabase
+            .from('messages')
+            .select('*', { count: 'exact' })
+            .eq('conversation_id', groupId)
+            .eq('channel_id', channelId)
+            .is('deleted_at', null)
+            .in('message_type', ['file', 'voice'])
+            .order('created_at', { ascending: false })
+            .range(offset, offset + limit - 1);
+
+          if (error) throw error;
+          const items = (rows ?? []) as Array<Record<string, any>>;
+          const profMap = await fetchProfilesMap(supabase, items.map((m) => String(m.sender_id)));
+          const filtered = items
+            .map((m): Record<string, any> => ({ ...m, sender: profMap.get(String(m.sender_id)) }))
+            .filter((m) => !q || `${m.attachment_name || ''} ${m.attachment_mime || ''}`.toLowerCase().includes(q));
+
+          res.json({
+            tab: 'files',
+            files: filtered,
+            total: count ?? filtered.length,
+            hasMore: offset + items.length < (count ?? 0),
+          });
+          return;
+        }
+
+        res.status(400).json({ error: 'Invalid channel details tab.' });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to load channel details.',
+        });
+      }
+    }
+  );
+
+  // Per-user channel notification preference
+  router.put(
+    '/:groupId/channels/:channelId/notifications',
+    deps.authMiddleware,
+    async (req: GroupsAuthenticatedRequest, res) => {
+      const supabase = deps.resolveSupabaseAdmin();
+      if (!supabase) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const caller = await resolveCallerProfile(req, supabase);
+      if (!caller) {
+        res.status(401).json({ error: 'Authenticated profile not found.' });
+        return;
+      }
+
+      const { groupId, channelId } = req.params;
+      const ctx = await getGroupContext(supabase, groupId, caller.id);
+      if (!ctx.group || !ctx.member || ctx.isBanned) {
+        res.status(403).json({ error: 'You are not a member of this group.' });
+        return;
+      }
+
+      const rawAction = String(req.body?.action ?? '');
+      const rawLevel = String(req.body?.notify_level ?? '');
+      if (
+        rawAction !== 'unmute' &&
+        rawLevel !== 'all' &&
+        rawLevel !== 'mentions' &&
+        rawLevel !== 'nothing' &&
+        rawLevel !== 'mute'
+      ) {
+        res.status(400).json({ error: 'notify_level must be all, mentions, nothing, or mute.' });
+        return;
+      }
+
+      const { data: channel } = await supabase
+        .from('group_channels')
+        .select('id')
+        .eq('id', channelId)
+        .eq('conversation_id', groupId)
+        .maybeSingle();
+      if (!channel) {
+        res.status(404).json({ error: 'Channel not found.' });
+        return;
+      }
+
+      const { data: existingPref } = await supabase
+        .from('channel_notification_prefs')
+        .select('notify_level, previous_notify_level')
+        .eq('channel_id', channelId)
+        .eq('user_id', caller.id)
+        .maybeSingle();
+
+      let nextLevel = rawLevel;
+      let prevLevelToSave: string | null = null;
+      if (rawAction === 'unmute') {
+        const storedPrev = existingPref?.previous_notify_level;
+        nextLevel =
+          typeof storedPrev === 'string' && ['all', 'mentions', 'nothing'].includes(storedPrev)
+            ? storedPrev
+            : 'all';
+        prevLevelToSave = null;
+      } else if (rawLevel === 'mute') {
+        const cur = existingPref?.notify_level;
+        prevLevelToSave =
+          typeof cur === 'string' && cur !== 'mute' ? cur : existingPref?.previous_notify_level ?? 'all';
+      }
+
+      let { error } = await supabase.from('channel_notification_prefs').upsert(
+        {
+          channel_id: channelId,
+          user_id: caller.id,
+          notify_level: nextLevel,
+          previous_notify_level: prevLevelToSave,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'channel_id,user_id' }
+      );
+
+      if (error && (isMissingMigration041Error(error) || String(error.code) === '23514')) {
+        const retryLevel = nextLevel === 'nothing' ? 'mute' : nextLevel;
+        const retry = await supabase.from('channel_notification_prefs').upsert(
+          {
+            channel_id: channelId,
+            user_id: caller.id,
+            notify_level: retryLevel,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'channel_id,user_id' }
+        );
+        error = retry.error;
+      }
+
+      if (error) {
+        // Fallback: save group-level notification preference if Migration 040 is not yet applied
+        if (isMissingMigration009TableError(error)) {
+          await supabase
+            .from('conversation_members')
+            .update({ notify_level: nextLevel === 'nothing' ? 'mute' : nextLevel, muted: nextLevel === 'mute' })
+            .eq('conversation_id', groupId)
+            .eq('user_id', caller.id);
+          res.json({ notify_level: nextLevel, scope: 'group_fallback' });
+          return;
+        }
+        res.status(400).json({ error: error.message });
+        return;
+      }
+
+      res.json({ notify_level: nextLevel, scope: 'channel' });
+    }
+  );
+
+  // Create a thread inside a group channel
+  router.post(
+    '/:groupId/channels/:channelId/threads',
+    deps.authMiddleware,
+    async (req: GroupsAuthenticatedRequest, res) => {
+      const supabase = deps.resolveSupabaseAdmin();
+      if (!supabase) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const caller = await resolveCallerProfile(req, supabase);
+      if (!caller) {
+        res.status(401).json({ error: 'Authenticated profile not found.' });
+        return;
+      }
+
+      const { groupId, channelId } = req.params;
+      const ctx = await getGroupContext(supabase, groupId, caller.id);
+      if (!ctx.group || !ctx.member || ctx.isBanned) {
+        res.status(403).json({ error: 'You are not a member of this group.' });
+        return;
+      }
+
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 100) : '';
+      const starterMessageId =
+        typeof req.body?.starterMessageId === 'string' && req.body.starterMessageId.trim()
+          ? req.body.starterMessageId.trim()
+          : null;
+      if (!title) {
+        res.status(400).json({ error: 'Thread title is required.' });
+        return;
+      }
+
+      const { data: channel } = await supabase
+        .from('group_channels')
+        .select('id, is_readonly, is_private, allowed_roles')
+        .eq('id', channelId)
+        .eq('conversation_id', groupId)
+        .maybeSingle();
+      if (!channel) {
+        res.status(404).json({ error: 'Channel not found.' });
+        return;
+      }
+      const allowedRoles = Array.isArray(channel.allowed_roles) ? (channel.allowed_roles as string[]) : [];
+      const canBypass =
+        ctx.member.role === 'owner' ||
+        ctx.member.role === 'admin' ||
+        Boolean(ctx.permissions.administrator) ||
+        Boolean(ctx.permissions.manage_channels);
+      if (channel.is_private && !canBypass && !allowedRoles.includes(String(ctx.member.role))) {
+        res.status(403).json({ error: 'You do not have permission to access this channel.' });
+        return;
+      }
+      if (
+        channel.is_readonly &&
+        !canBypass &&
+        !ctx.permissions.manage_announcements &&
+        ctx.member.role !== 'moderator'
+      ) {
+        res.status(403).json({ error: 'Only authorized staff can create threads in this read-only channel.' });
+        return;
+      }
+
+      let resolvedStarterId = starterMessageId;
+      if (!resolvedStarterId) {
+        const msgRes = await supabase
+          .from('messages')
+          .insert({
+            conversation_id: groupId,
+            channel_id: channelId,
+            sender_id: caller.id,
+            content: `Thread: ${title}`,
+            message_type: 'text',
+          })
+          .select('id')
+          .single();
+        if (msgRes.error) {
+          res.status(400).json({ error: msgRes.error.message });
+          return;
+        }
+        resolvedStarterId = String(msgRes.data.id);
+      }
+
+      const insertRes = await supabase
+        .from('channel_threads')
+        .insert({
+          conversation_id: groupId,
+          channel_id: channelId,
+          starter_message_id: resolvedStarterId,
+          created_by: caller.id,
+          title,
+          reply_count: 0,
+          last_message_at: new Date().toISOString(),
+        })
+        .select('*')
+        .single();
+
+      if (insertRes.error) {
+        if (isMissingMigration009TableError(insertRes.error)) {
+          res.status(503).json({
+            error: 'Apply supabase/migrations/040_channel_details_member_management.sql to create dedicated threads.',
+          });
+          return;
+        }
+        res.status(400).json({ error: insertRes.error.message });
+        return;
+      }
+
+      await recordAudit(supabase, {
+        conversationId: groupId,
+        actorId: caller.id,
+        action: 'thread_created',
+        targetType: 'channel',
+        targetId: channelId,
+        details: { threadId: insertRes.data.id, title },
+      });
+
+      res.status(201).json({
+        thread: {
+          ...insertRes.data,
+          creator: {
+            id: caller.id,
+            display_name: caller.display_name,
+            username: caller.username ?? null,
+            avatar_url: caller.avatar_url ?? null,
+          },
+        },
+      });
+    }
+  );
+
+  // Rich Member Profile Panel endpoint (safe fields only, mutual groups, friendship status, caller permissions)
+  router.get(
+    '/:groupId/members/:userId/profile',
+    deps.authMiddleware,
+    async (req: GroupsAuthenticatedRequest, res) => {
+      const supabase = deps.resolveSupabaseAdmin();
+      if (!supabase) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const caller = await resolveCallerProfile(req, supabase);
+      if (!caller) {
+        res.status(401).json({ error: 'Authenticated profile not found.' });
+        return;
+      }
+
+      const { groupId, userId } = req.params;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) {
+        res.status(400).json({ error: 'Invalid member ID.' });
+        return;
+      }
+      const ctx = await getGroupContext(supabase, groupId, caller.id);
+      if (!ctx.group || !ctx.member || ctx.isBanned) {
+        res.status(403).json({ error: 'You are not a member of this group.' });
+        return;
+      }
+
+      const { data: targetMem } = await supabase
+        .from('conversation_members')
+        .select('*')
+        .eq('conversation_id', groupId)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (!targetMem) {
+        res.status(404).json({ error: 'Member not found in this group.' });
+        return;
+      }
+
+      try {
+        const [profMap, myConvsRes, targetConvsRes, frRes] = await Promise.all([
+          fetchProfilesMap(supabase, [userId]),
+          supabase.from('conversation_members').select('conversation_id').eq('user_id', caller.id),
+          supabase.from('conversation_members').select('conversation_id').eq('user_id', userId),
+          userId === caller.id
+            ? Promise.resolve({ data: null, error: null })
+            : supabase
+                .from('friendships')
+                .select('id, requester_id, addressee_id, status')
+                .or(
+                  `and(requester_id.eq.${caller.id},addressee_id.eq.${userId}),and(requester_id.eq.${userId},addressee_id.eq.${caller.id})`
+                )
+                .maybeSingle(),
+        ]);
+
+        const myConvSet = new Set(
+          ((myConvsRes.data ?? []) as Array<{ conversation_id: string }>).map((r) => r.conversation_id)
+        );
+        const mutualIds = ((targetConvsRes.data ?? []) as Array<{ conversation_id: string }>)
+          .map((r) => r.conversation_id)
+          .filter((cid) => myConvSet.has(cid));
+
+        let mutualGroups: Array<{ id: string; name: string; icon_url: string | null; member_count: number }> = [];
+        if (mutualIds.length > 0) {
+          const { data: mConvs } = await supabase
+            .from('conversations')
+            .select('id, name, icon_url')
+            .eq('type', 'group')
+            .in('id', mutualIds.slice(0, 12));
+          const groupIds = ((mConvs ?? []) as Array<{ id: string }>).map((g) => g.id);
+          const countMap = new Map<string, number>();
+          if (groupIds.length > 0) {
+            const { data: cRows } = await supabase
+              .from('conversation_members')
+              .select('conversation_id')
+              .in('conversation_id', groupIds);
+            for (const row of (cRows ?? []) as Array<{ conversation_id: string }>) {
+              countMap.set(row.conversation_id, (countMap.get(row.conversation_id) ?? 0) + 1);
+            }
+          }
+          mutualGroups = ((mConvs ?? []) as Array<{ id: string; name: string | null; icon_url: string | null }>).map(
+            (g) => ({
+              id: g.id,
+              name: g.name || 'Community',
+              icon_url: g.icon_url,
+              member_count: countMap.get(g.id) ?? 0,
+            })
+          );
+        }
+
+        let friendshipStatus: 'none' | 'pending_outgoing' | 'pending_incoming' | 'accepted' | 'blocked' = 'none';
+        let friendshipId: string | null = null;
+        if (frRes.data) {
+          const fr = frRes.data as { id: string; requester_id: string; status: string };
+          friendshipId = fr.id;
+          if (fr.status === 'accepted') friendshipStatus = 'accepted';
+          else if (fr.status === 'blocked') friendshipStatus = 'blocked';
+          else if (fr.status === 'pending') {
+            friendshipStatus = fr.requester_id === caller.id ? 'pending_outgoing' : 'pending_incoming';
+          }
+        }
+
+        const callerRole = ctx.member.role as GroupRole;
+        const targetRole = (userId === ctx.group.created_by ? 'owner' : targetMem.role) as GroupRole;
+        const callerRank = computeEffectiveAuthorityScore(
+          {
+            role: callerRole,
+            custom_role_id: ctx.member.custom_role_id ?? null,
+            additional_role_ids: Array.isArray(ctx.member.additional_role_ids) ? ctx.member.additional_role_ids : [],
+          },
+          ctx.roles as any[]
+        );
+        const targetRank = computeEffectiveAuthorityScore(
+          {
+            role: targetRole,
+            custom_role_id: targetMem.custom_role_id ?? null,
+            additional_role_ids: Array.isArray(targetMem.additional_role_ids) ? targetMem.additional_role_ids : [],
+          },
+          ctx.roles as any[]
+        );
+        const isSelf = userId === caller.id;
+        const outranks = callerRole === 'owner' || callerRank > targetRank;
+
+        const assignedRoles = buildAssignedRolesForMember(
+          targetMem,
+          ctx.roles,
+          ctx.group.created_by ?? null
+        );
+
+        res.json({
+          member: {
+            user_id: userId,
+            role: targetRole,
+            nickname: typeof targetMem.nickname === 'string' ? targetMem.nickname : null,
+            is_verified: Boolean(targetMem.is_verified),
+            is_restricted: Boolean(targetMem.is_restricted),
+            verified_at: targetMem.verified_at ?? null,
+            custom_role_id: targetMem.custom_role_id ?? null,
+            additional_role_ids: Array.isArray(targetMem.additional_role_ids) ? targetMem.additional_role_ids : [],
+            joined_at: String(targetMem.joined_at),
+            muted_until: targetMem.muted_until ?? null,
+            muted_reason: targetMem.muted_reason ?? null,
+            profile: profMap.get(userId),
+            assigned_roles: assignedRoles,
+          },
+          mutualGroups,
+          friendshipStatus,
+          friendshipId,
+          availableRoles: ctx.roles,
+          permissions: {
+            canManage:
+              !isSelf &&
+              targetRole !== 'owner' &&
+              outranks &&
+              Boolean(
+                callerRole === 'owner' ||
+                  ctx.permissions.administrator ||
+                  ctx.permissions.manage_members ||
+                  ctx.permissions.manage_roles ||
+                  ctx.permissions.kick_members ||
+                  ctx.permissions.ban_members ||
+                  ctx.permissions.mute_members ||
+                  ctx.permissions.change_nicknames
+              ),
+            canChangeNickname:
+              (isSelf && Boolean(callerRole === 'owner' || ctx.permissions.administrator || ctx.permissions.change_nicknames || ctx.permissions.manage_members)) ||
+              (!isSelf && outranks && Boolean(callerRole === 'owner' || ctx.permissions.administrator || ctx.permissions.change_nicknames || ctx.permissions.manage_members)),
+            canManageRoles:
+              !isSelf &&
+              targetRole !== 'owner' &&
+              outranks &&
+              Boolean(callerRole === 'owner' || ctx.permissions.administrator || ctx.permissions.manage_roles),
+            canVerify:
+              !isSelf &&
+              targetRole !== 'owner' &&
+              outranks &&
+              Boolean(callerRole === 'owner' || ctx.permissions.administrator || ctx.permissions.manage_members),
+            canTimeout:
+              !isSelf &&
+              targetRole !== 'owner' &&
+              outranks &&
+              Boolean(callerRole === 'owner' || ctx.permissions.administrator || ctx.permissions.mute_members),
+            canKick:
+              !isSelf &&
+              targetRole !== 'owner' &&
+              outranks &&
+              Boolean(callerRole === 'owner' || ctx.permissions.administrator || ctx.permissions.kick_members),
+            canBan:
+              !isSelf &&
+              targetRole !== 'owner' &&
+              outranks &&
+              Boolean(callerRole === 'owner' || ctx.permissions.administrator || ctx.permissions.ban_members),
+            canTransferOwnership: !isSelf && callerRole === 'owner',
+            callerRank,
+            targetRank,
+            callerRole,
+          },
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to load member profile.',
+        });
+      }
+    }
+  );
 
   return router;
 }

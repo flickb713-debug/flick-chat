@@ -25,19 +25,18 @@ export const StreakFlameBadge: React.FC<StreakFlameBadgeProps> = ({
   const isPurple = count >= 100 || Boolean(streak?.isPurple);
   const isActive = count > 0;
 
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={`Chat streak ${count} days${isPurple ? ' (Purple Milestone)' : ''}`}
-      className={`relative min-h-[40px] px-3 rounded-2xl border flex items-center gap-1.5 font-mono-tabular text-xs font-bold cursor-pointer press-scale transition-colors shrink-0 ${
-        isPurple
-          ? 'bg-purple-950/60 border-purple-400/75 text-purple-200 shadow-[0_0_20px_-4px_rgba(168,85,247,0.75)]'
-          : isActive
-          ? 'bg-orange-950/45 border-orange-400/65 text-orange-200 shadow-[0_0_16px_-5px_rgba(249,115,22,0.65)]'
-          : 'bg-[#121216] border-white/15 text-[#9E9EA8] hover:border-white/40 hover:text-white'
-      }`}
-    >
+  const badgeClasses = `relative min-h-[40px] px-3 rounded-2xl border flex items-center gap-1.5 font-mono-tabular text-xs font-bold transition-colors shrink-0 ${
+    onClick ? 'cursor-pointer press-scale ' : ''
+  }${
+    isPurple
+      ? 'bg-purple-950/60 border-purple-400/75 text-purple-200 shadow-[0_0_20px_-4px_rgba(168,85,247,0.75)]'
+      : isActive
+      ? 'bg-orange-950/45 border-orange-400/65 text-orange-200 shadow-[0_0_16px_-5px_rgba(249,115,22,0.65)]'
+      : `bg-[#121216] border-white/15 text-[#9E9EA8]${onClick ? ' hover:border-white/40 hover:text-white' : ''}`
+  }`;
+
+  const content = (
+    <>
       <motion.span
         aria-hidden="true"
         animate={
@@ -75,7 +74,28 @@ export const StreakFlameBadge: React.FC<StreakFlameBadgeProps> = ({
           {count}
         </motion.span>
       </AnimatePresence>
-    </button>
+    </>
+  );
+
+  const label = `Chat streak ${count} days${isPurple ? ' (Purple Milestone)' : ''}`;
+
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        aria-label={label}
+        className={badgeClasses}
+      >
+        {content}
+      </button>
+    );
+  }
+
+  return (
+    <span aria-label={label} className={badgeClasses}>
+      {content}
+    </span>
   );
 };
 

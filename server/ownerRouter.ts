@@ -35,6 +35,11 @@ const DEFAULT_OWNER_EMAIL = 'flickblaze7@gmail.com';
 export const OWNER_MODULES = [
   'dashboard',
   'users',
+  'give_coins',
+  'give_shards',
+  'shard_plans',
+  'transactions',
+  'audit',
   'roles',
   'panels',
   'app_mgmt',
@@ -47,7 +52,6 @@ export const OWNER_MODULES = [
   'notifications',
   'app_logs',
   'security_logs',
-  'audit',
   'health',
   'feature_flags',
   'api_status',
@@ -55,6 +59,14 @@ export const OWNER_MODULES = [
   'backup',
   'owner_settings',
 ] as const;
+
+export const OWNER_ONLY_MODULES = new Set<string>([
+  'give_coins',
+  'give_shards',
+  'shard_plans',
+  'transactions',
+  'owner_settings',
+]);
 
 export type OwnerModuleId = (typeof OWNER_MODULES)[number];
 
@@ -64,7 +76,7 @@ export const PERMISSION_CATALOG: Record<string, string[]> = {
   Access: ['roles.view', 'roles.manage', 'panels.view', 'panels.manage'],
   Application: ['app_mgmt.view', 'app_mgmt.manage', 'feature_flags.manage', 'owner_settings.manage'],
   Communities: ['groups.view', 'groups.manage', 'reports.view', 'reports.manage'],
-  Monetization: ['shop.view', 'shop.manage', 'economy.view', 'subscriptions.view'],
+  Monetization: ['shop.view', 'shop.manage', 'economy.view', 'economy.grant', 'shard_plans.manage', 'transactions.view', 'subscriptions.view'],
   Messaging: ['announcements.view', 'announcements.manage', 'notifications.send'],
   Logs: ['logs.view', 'logs.export', 'security_logs.view', 'audit.view'],
 };
@@ -74,6 +86,10 @@ const ALL_PERMISSION_KEYS = Object.values(PERMISSION_CATALOG).flat();
 const MODULE_PERMISSION_MAP: Record<OwnerModuleId, string> = {
   dashboard: 'dashboard.view',
   users: 'users.view',
+  give_coins: 'economy.grant',
+  give_shards: 'economy.grant',
+  shard_plans: 'shard_plans.manage',
+  transactions: 'transactions.view',
   roles: 'roles.view',
   panels: 'panels.view',
   app_mgmt: 'app_mgmt.view',
@@ -173,6 +189,52 @@ function csvCell(val: unknown): string {
   const safe = sanitizeDiagnosticText(val).replace(/\r?\n/g, ' ');
   if (/[",]/.test(safe)) return `"${safe.replace(/"/g, '""')}"`;
   return safe;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:_-]{8,128}$/;
+
+function isValidUuid(raw: unknown): raw is string {
+  return typeof raw === 'string' && UUID_RE.test(raw.trim());
+}
+
+function escapePostgrestLike(raw: string): string {
+  return raw.replace(/[,()*%\\]/g, '').trim();
+}
+
+function isMissingRpcError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; message?: unknown };
+  const code = typeof e.code === 'string' ? e.code : '';
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+  return (
+    code === '42883' ||
+    code === 'PGRST202' ||
+    msg.includes('could not find the function') ||
+    msg.includes('function public.owner_adjust_user_')
+  );
+}
+
+function parsePositiveInt(raw: unknown, max: number): number | null {
+  if (typeof raw !== 'number' && typeof raw !== 'string') return null;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 1 || num > max) return null;
+  return num;
+}
+
+function parseNonNegativeInt(raw: unknown, max: number): number | null {
+  if (raw === undefined || raw === null || raw === '') return 0;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 0 || num > max) return null;
+  return num;
+}
+
+function resolveIdempotencyKey(raw: unknown, fallbackPrefix: string): string | null {
+  if (typeof raw === 'string' && raw.trim()) {
+    const trimmed = raw.trim();
+    return IDEMPOTENCY_KEY_RE.test(trimmed) ? trimmed : null;
+  }
+  return `${fallbackPrefix}_${crypto.randomUUID()}`;
 }
 
 export interface ResolvedOwnerAccess {
@@ -290,10 +352,14 @@ async function resolveOwnerAccessForRequest(
     }
   }
 
-  // Derive modules permitted by explicit permission grants
+  // Derive modules permitted by explicit permission grants, stripping owner-only modules
   for (const mod of OWNER_MODULES) {
+    if (OWNER_ONLY_MODULES.has(mod)) continue;
     const reqPerm = MODULE_PERMISSION_MAP[mod];
     if (permissions[reqPerm]) moduleSet.add(mod);
+  }
+  for (const lockedMod of OWNER_ONLY_MODULES) {
+    moduleSet.delete(lockedMod);
   }
 
   const isPanelAdmin = roles.length > 0 && moduleSet.size > 0;
@@ -548,11 +614,57 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     });
   });
 
-  // 2. USER MANAGEMENT (strictly public/moderation fields — never passwords, tokens, private messages/media)
-  const SAFE_USER_SELECT =
-    'id, username, display_name, avatar_url, status, app_role, country, country_code, coins, privacy_profile, created_at, updated_at, account_status, suspended_at, suspended_reason, moderation_restrictions';
-  const SAFE_USER_SELECT_FALLBACK =
-    'id, username, display_name, avatar_url, status, app_role, country, country_code, coins, privacy_profile, created_at, updated_at';
+  // 2. USER MANAGEMENT (strictly safe fields; email returned ONLY to verified owner)
+  const buildUserSelect = (includeOwnerEmail: boolean, withModerationCols: boolean) => {
+    const cols = [
+      'id',
+      'username',
+      'display_name',
+      ...(includeOwnerEmail ? ['email'] : []),
+      'avatar_url',
+      'status',
+      'app_role',
+      'country',
+      'country_code',
+      'coins',
+      'shards',
+      'privacy_profile',
+      'last_seen_at',
+      'created_at',
+      'updated_at',
+    ];
+    if (withModerationCols) {
+      cols.push('account_status', 'suspended_at', 'suspended_reason', 'moderation_restrictions');
+    }
+    return cols.join(', ');
+  };
+
+  function stripSensitiveUserFields(row: Record<string, any>, isOwner: boolean): Record<string, any> {
+    const clean: Record<string, any> = {
+      id: row.id,
+      username: row.username ?? null,
+      display_name: row.display_name ?? null,
+      avatar_url: row.avatar_url ?? null,
+      status: row.status ?? 'offline',
+      app_role: row.app_role ?? 'user',
+      country: row.country ?? null,
+      country_code: row.country_code ?? null,
+      coins: Number.isFinite(Number(row.coins)) ? Math.max(0, Number(row.coins)) : 0,
+      shards: Number.isFinite(Number(row.shards)) ? Math.max(0, Number(row.shards)) : 0,
+      privacy_profile: row.privacy_profile ?? 'public',
+      last_seen_at: row.last_seen_at ?? null,
+      created_at: row.created_at ?? null,
+      updated_at: row.updated_at ?? null,
+      account_status: row.account_status ?? 'active',
+      suspended_at: row.suspended_at ?? null,
+      suspended_reason: row.suspended_reason ?? null,
+      moderation_restrictions: row.moderation_restrictions ?? {},
+    };
+    if (isOwner) {
+      clean.email = row.email ?? null;
+    }
+    return clean;
+  }
 
   router.get('/users', requireAccess('users.view'), async (req: OwnerAuthenticatedRequest, res: Response) => {
     const supabase = deps.resolveSupabaseAdmin();
@@ -560,31 +672,42 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       res.status(503).json({ error: 'Database service unavailable.' });
       return;
     }
-    const q = typeof req.query.q === 'string' ? req.query.q.trim().replace(/^@+/, '').slice(0, 64) : '';
-    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 25));
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
+    const rawQ = typeof req.query.q === 'string' ? req.query.q.trim().replace(/^@+/, '').slice(0, 128) : '';
+    const safeQ = escapePostgrestLike(rawQ);
+    const exactId = isValidUuid(rawQ) ? rawQ : null;
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'all';
+    const page = Math.max(1, Math.min(1000, Number(req.query.page) || 1));
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
+    const from = (page - 1) * limit;
+    const to = from + limit - 1;
 
-    let query = supabase
-      .from('profiles')
-      .select(SAFE_USER_SELECT)
-      .order('created_at', { ascending: false })
-      .limit(limit);
-    if (q) {
-      query = query.or(`username.ilike.%${q}%,display_name.ilike.%${q}%`);
-    }
+    const runQuery = (withModerationCols: boolean) => {
+      let query = supabase
+        .from('profiles')
+        .select(buildUserSelect(access.isOwner, withModerationCols), { count: 'exact' });
 
-    let { data, error } = await query;
+      if (withModerationCols && ['active', 'restricted', 'suspended'].includes(statusFilter)) {
+        query = query.eq('account_status', statusFilter);
+      }
+      if (exactId) {
+        query = query.eq('id', exactId);
+      } else if (safeQ) {
+        const clauses = [`username.ilike.%${safeQ}%`, `display_name.ilike.%${safeQ}%`];
+        if (access.isOwner) clauses.push(`email.ilike.%${safeQ}%`);
+        query = query.or(clauses.join(','));
+      }
+      return query.order('created_at', { ascending: false }).range(from, to);
+    };
+
+    let { data, error, count } = await runQuery(true);
     let migration033Applied = true;
     if (error && isMissingTableOrColumnError(error)) {
       migration033Applied = false;
-      let fbQuery = supabase
-        .from('profiles')
-        .select(SAFE_USER_SELECT_FALLBACK)
-        .order('created_at', { ascending: false })
-        .limit(limit);
-      if (q) fbQuery = fbQuery.or(`username.ilike.%${q}%,display_name.ilike.%${q}%`);
-      const fb = await fbQuery;
+      const fb = await runQuery(false);
       data = fb.data as any;
       error = fb.error;
+      count = fb.count;
     }
 
     if (error) {
@@ -592,7 +715,15 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       return;
     }
 
-    res.json({ users: data ?? [], migration033Applied });
+    const total = typeof count === 'number' ? count : (data?.length ?? 0);
+    res.json({
+      users: (data ?? []).map((row: any) => stripSensitiveUserFields(row, access.isOwner)),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      migration033Applied,
+    });
   });
 
   router.get('/users/:id', requireAccess('users.view'), async (req: OwnerAuthenticatedRequest, res: Response) => {
@@ -601,21 +732,22 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       res.status(503).json({ error: 'Database service unavailable.' });
       return;
     }
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
     const userId = String(req.params.id || '').trim();
-    if (!userId) {
-      res.status(400).json({ error: 'User ID required.' });
+    if (!isValidUuid(userId)) {
+      res.status(400).json({ error: 'Valid user UUID is required.' });
       return;
     }
 
     let { data: user, error } = await supabase
       .from('profiles')
-      .select(SAFE_USER_SELECT)
+      .select(buildUserSelect(access.isOwner, true))
       .eq('id', userId)
       .maybeSingle();
     if (error && isMissingTableOrColumnError(error)) {
       const fb = await supabase
         .from('profiles')
-        .select(SAFE_USER_SELECT_FALLBACK)
+        .select(buildUserSelect(access.isOwner, false))
         .eq('id', userId)
         .maybeSingle();
       user = fb.data as any;
@@ -630,15 +762,67 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       return;
     }
 
-    const [modRes, reportRes] = await Promise.all([
+    const [modRes, reportRes, msgCount, groupCount, coinTxRes, shardTxRes] = await Promise.all([
       supabase.from('user_moderation_events').select('id, action, reason, restrictions, created_at, actor_user_id').eq('user_id', userId).order('created_at', { ascending: false }).limit(20),
-      supabase.from('group_reports').select('id, reason, status, created_at').eq('reported_user_id', userId).order('created_at', { ascending: false }).limit(20),
+      supabase.from('reports').select('id, reason, status, created_at').eq('target_user_id', userId).order('created_at', { ascending: false }).limit(20),
+      safeCount(supabase, 'messages', (q) => q.eq('sender_id', userId)),
+      safeCount(supabase, 'conversation_members', (q) => q.eq('user_id', userId)),
+      access.isOwner
+        ? supabase.from('coin_transactions').select('id, amount, balance_before, balance_after, tx_type, source_type, source_id, metadata, created_at').eq('user_id', userId).order('created_at', { ascending: false }).limit(25)
+        : Promise.resolve({ data: [], error: null } as any),
+      access.isOwner
+        ? supabase.from('shard_transactions').select('id, amount, balance_before, balance_after, tx_type, source_type, plan_id, reason, admin_uid, status, created_at').eq('user_id', userId).order('created_at', { ascending: false }).limit(25)
+        : Promise.resolve({ data: [], error: null } as any),
     ]);
 
+    const combinedTransactions = access.isOwner
+      ? [
+          ...(!coinTxRes.error && Array.isArray(coinTxRes.data)
+            ? coinTxRes.data.map((tx: any) => ({
+                id: `coin:${tx.id}`,
+                rawId: tx.id,
+                currency: 'coins',
+                txType: tx.tx_type,
+                coinAmount: Number(tx.amount),
+                shardAmount: 0,
+                balanceBefore: tx.balance_before,
+                balanceAfter: tx.balance_after,
+                reason: typeof tx.metadata?.reason === 'string' ? tx.metadata.reason : tx.source_type,
+                adminUid: tx.metadata?.admin_uid ?? tx.source_id ?? null,
+                status: tx.metadata?.status ?? 'completed',
+                createdAt: tx.created_at,
+              }))
+            : []),
+          ...(!shardTxRes.error && Array.isArray(shardTxRes.data)
+            ? shardTxRes.data.map((tx: any) => ({
+                id: `shard:${tx.id}`,
+                rawId: tx.id,
+                currency: 'shards',
+                txType: tx.tx_type,
+                coinAmount: 0,
+                shardAmount: Number(tx.amount),
+                balanceBefore: tx.balance_before,
+                balanceAfter: tx.balance_after,
+                reason: tx.reason || tx.source_type,
+                adminUid: tx.admin_uid ?? null,
+                status: tx.status ?? 'completed',
+                planId: tx.plan_id ?? null,
+                createdAt: tx.created_at,
+              }))
+            : []),
+        ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).slice(0, 40)
+      : [];
+
     res.json({
-      user,
+      user: stripSensitiveUserFields(user as Record<string, any>, access.isOwner),
       moderationHistory: !modRes.error ? modRes.data ?? [] : [],
       reports: !reportRes.error ? reportRes.data ?? [] : [],
+      transactions: combinedTransactions,
+      activity: {
+        messageCount: msgCount.available ? msgCount.count : null,
+        groupCount: groupCount.available ? groupCount.count : null,
+        lastSeenAt: (user as Record<string, any>).last_seen_at ?? null,
+      },
     });
   });
 
@@ -987,7 +1171,12 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     const slug = slugify(req.body?.slug || name);
     const roleId = typeof req.body?.roleId === 'string' && req.body.roleId.trim() ? req.body.roleId.trim() : null;
     const permittedModules = Array.isArray(req.body?.permittedModules)
-      ? req.body.permittedModules.filter((m: unknown) => typeof m === 'string' && (OWNER_MODULES as readonly string[]).includes(m))
+      ? req.body.permittedModules.filter(
+          (m: unknown) =>
+            typeof m === 'string' &&
+            (OWNER_MODULES as readonly string[]).includes(m) &&
+            !OWNER_ONLY_MODULES.has(m)
+        )
       : [];
     if (!name || !slug) {
       res.status(400).json({ error: 'Panel name is required.' });
@@ -1040,7 +1229,10 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     if (typeof req.body?.isEnabled === 'boolean') patch.is_enabled = req.body.isEnabled;
     if (Array.isArray(req.body?.permittedModules)) {
       patch.permitted_modules = req.body.permittedModules.filter(
-        (m: unknown) => typeof m === 'string' && (OWNER_MODULES as readonly string[]).includes(m)
+        (m: unknown) =>
+          typeof m === 'string' &&
+          (OWNER_MODULES as readonly string[]).includes(m) &&
+          !OWNER_ONLY_MODULES.has(m)
       );
     }
     if (typeof req.body?.roleId === 'string') patch.role_id = req.body.roleId.trim() || null;
@@ -1153,7 +1345,7 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     }
     const { data, error } = await supabase
       .from('conversations')
-      .select('id, name, description, avatar_url, is_public, created_by, created_at, updated_at')
+      .select('id, name, description, icon_url, is_public, created_by, created_at, updated_at')
       .eq('type', 'group')
       .order('created_at', { ascending: false })
       .limit(100);
@@ -1197,7 +1389,7 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     res.json({ group: data });
   });
 
-  // 7. REPORTS & MODERATION
+  // 7. REPORTS & MODERATION (canonical tables: public.reports & public.support_requests)
   router.get('/reports', requireAccess('reports.view'), async (_req: OwnerAuthenticatedRequest, res: Response) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
@@ -1205,8 +1397,8 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       return;
     }
     const [groupRepRes, supportRes] = await Promise.all([
-      supabase.from('group_reports').select('id, conversation_id, reason, status, created_at').order('created_at', { ascending: false }).limit(50),
-      supabase.from('support_tickets').select('id, category, subject, status, created_at').order('created_at', { ascending: false }).limit(50),
+      supabase.from('reports').select('id, reporter_id, target_user_id, target_message_id, reason, status, created_at').order('created_at', { ascending: false }).limit(50),
+      supabase.from('support_requests').select('id, user_id, category, subject, status, created_at').order('created_at', { ascending: false }).limit(50),
     ]);
     res.json({
       groupReports: !groupRepRes.error ? groupRepRes.data ?? [] : [],
@@ -1221,19 +1413,29 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       return;
     }
     const reportId = String(req.params.id || '').trim();
-    const kind = req.body?.kind === 'support' ? 'support_tickets' : 'group_reports';
-    const nextStatus = typeof req.body?.status === 'string' ? req.body.status.trim() : 'resolved';
-    const { error } = await supabase.from(kind).update({ status: nextStatus }).eq('id', reportId);
+    if (!isValidUuid(reportId)) {
+      res.status(400).json({ error: 'Valid report UUID is required.' });
+      return;
+    }
+    const isSupport = req.body?.kind === 'support';
+    const table = isSupport ? 'support_requests' : 'reports';
+    const allowedStatuses = isSupport ? ['open', 'in_review', 'resolved'] : ['open', 'reviewed', 'resolved'];
+    const rawStatus = typeof req.body?.status === 'string' ? req.body.status.trim().toLowerCase() : 'resolved';
+    if (!allowedStatuses.includes(rawStatus)) {
+      res.status(400).json({ error: `Invalid status. Allowed: ${allowedStatuses.join(', ')}` });
+      return;
+    }
+    const { error } = await supabase.from(table).update({ status: rawStatus }).eq('id', reportId);
     if (error) {
       res.status(400).json({ error: sanitizeDiagnosticText(error.message) });
       return;
     }
     await writeAuditLog(supabase, (req as any).ownerAccess, req.firebaseUser!, {
       action: 'report.status_updated',
-      targetType: kind,
+      targetType: table,
       targetId: reportId,
       category: 'moderation',
-      details: { status: nextStatus },
+      details: { status: rawStatus },
       requestId: (req as any).requestId,
     });
     res.json({ ok: true });
@@ -1253,27 +1455,671 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     });
   });
 
-  // 9. COINS & ECONOMY
+  // 9. COINS, SHARDS & ECONOMY
   router.get('/economy', requireAccess('economy.view'), async (_req: OwnerAuthenticatedRequest, res: Response) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
       res.status(503).json({ error: 'Database service unavailable.' });
       return;
     }
-    const [txRes, balRes] = await Promise.all([
-      supabase.from('coin_transactions').select('id, amount, tx_type, source_type, created_at').order('created_at', { ascending: false }).limit(25),
-      supabase.from('profiles').select('coins').limit(500),
+    const [txRes, shardTxRes, balRes] = await Promise.all([
+      supabase.from('coin_transactions').select('id, user_id, amount, tx_type, source_type, created_at').order('created_at', { ascending: false }).limit(25),
+      supabase.from('shard_transactions').select('id, user_id, amount, tx_type, source_type, created_at').order('created_at', { ascending: false }).limit(25),
+      supabase.from('profiles').select('coins, shards').limit(500),
     ]);
     const rows = Array.isArray(balRes.data) ? balRes.data : [];
     const totalCoinsSampled = rows.reduce((sum, r: any) => sum + (Number.isFinite(Number(r.coins)) ? Math.max(0, Number(r.coins)) : 0), 0);
+    const totalShardsSampled = rows.reduce((sum, r: any) => sum + (Number.isFinite(Number(r.shards)) ? Math.max(0, Number(r.shards)) : 0), 0);
     res.json({
       sampledAccounts: rows.length,
       totalCoinsSampled,
+      totalShardsSampled,
       recentTransactions: !txRes.error ? txRes.data ?? [] : [],
+      recentShardTransactions: !shardTxRes.error ? shardTxRes.data ?? [] : [],
     });
   });
 
-  // 10. SUBSCRIPTIONS
+  // 9A. GIVE COINS (OWNER ONLY — atomic RPC + idempotency + audit log)
+  router.post('/economy/coins/grant', requireAccess('economy.grant', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
+    const userId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const amount = parsePositiveInt(req.body?.amount, 10_000_000);
+    const reason = typeof req.body?.reason === 'string' ? sanitizeDiagnosticText(req.body.reason.trim()).slice(0, 300) : '';
+    const idempotencyKey = resolveIdempotencyKey(req.body?.idempotencyKey, 'owner_coin');
+
+    if (!isValidUuid(userId)) {
+      res.status(400).json({ error: 'Valid target user ID is required.' });
+      return;
+    }
+    if (!amount) {
+      res.status(400).json({ error: 'Amount must be a positive whole number between 1 and 10,000,000.' });
+      return;
+    }
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'Invalid idempotency key format.' });
+      return;
+    }
+
+    const { data, error } = await supabase.rpc('owner_adjust_user_coins', {
+      p_target_user_id: userId,
+      p_amount: amount,
+      p_reason: reason || 'Granted by verified owner',
+      p_admin_user_id: access.profileId,
+      p_admin_uid: req.firebaseUser!.uid,
+      p_idempotency_key: idempotencyKey,
+    });
+
+    if (error) {
+      if (isMissingRpcError(error) || isMissingTableOrColumnError(error)) {
+        res.status(503).json({
+          error: 'Apply supabase/migrations/038_owner_economy_and_shard_plans.sql in Supabase SQL Editor to enable atomic coin grants.',
+          migration038Missing: true,
+        });
+        return;
+      }
+      const msg = error.message || '';
+      if (msg.includes('USER_NOT_FOUND')) {
+        res.status(404).json({ error: 'Target user account not found.' });
+        return;
+      }
+      if (msg.includes('NEGATIVE_BALANCE_NOT_ALLOWED')) {
+        res.status(400).json({ error: 'Transaction rejected: balance cannot become negative.' });
+        return;
+      }
+      res.status(400).json({ error: sanitizeDiagnosticText(msg) });
+      return;
+    }
+
+    const result = (data ?? {}) as Record<string, any>;
+    const replayed = Boolean(result.alreadyProcessed);
+
+    if (!replayed) {
+      try {
+        await supabase.from('notifications').insert({
+          user_id: userId,
+          actor_id: access.profileId,
+          type: 'system',
+          title: `Received ${amount.toLocaleString()} Coins`,
+          body: reason || 'The FLICK CHAT team credited coins to your account.',
+        });
+      } catch {
+        // Non-blocking user notification
+      }
+    }
+
+    res.status(replayed ? 200 : 201).json({
+      ok: true,
+      replayed,
+      transaction: {
+        id: result.transactionId,
+        userId: result.userId ?? userId,
+        currency: 'coins',
+        amount: Number(result.amount ?? amount),
+        balanceBefore: Number(result.balanceBefore ?? 0),
+        balanceAfter: Number(result.balanceAfter ?? 0),
+        status: result.status ?? 'completed',
+        reason: reason || 'Granted by verified owner',
+        createdAt: result.createdAt ?? new Date().toISOString(),
+      },
+    });
+  });
+
+  // 9B. GIVE SHARDS (OWNER ONLY — atomic RPC + idempotency + audit log)
+  router.post('/economy/shards/grant', requireAccess('economy.grant', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
+    const userId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const amount = parsePositiveInt(req.body?.amount, 10_000_000);
+    const reason = typeof req.body?.reason === 'string' ? sanitizeDiagnosticText(req.body.reason.trim()).slice(0, 300) : '';
+    const idempotencyKey = resolveIdempotencyKey(req.body?.idempotencyKey, 'owner_shard');
+
+    if (!isValidUuid(userId)) {
+      res.status(400).json({ error: 'Valid target user ID is required.' });
+      return;
+    }
+    if (!amount) {
+      res.status(400).json({ error: 'Shard amount must be a positive whole number between 1 and 10,000,000.' });
+      return;
+    }
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'Invalid idempotency key format.' });
+      return;
+    }
+
+    const { data, error } = await supabase.rpc('owner_adjust_user_shards', {
+      p_target_user_id: userId,
+      p_amount: amount,
+      p_reason: reason || 'Granted by verified owner',
+      p_admin_user_id: access.profileId,
+      p_admin_uid: req.firebaseUser!.uid,
+      p_idempotency_key: idempotencyKey,
+      p_tx_type: 'admin_adjustment',
+      p_plan_id: null,
+      p_source_type: 'owner_panel',
+    });
+
+    if (error) {
+      if (isMissingRpcError(error) || isMissingTableOrColumnError(error)) {
+        res.status(503).json({
+          error: 'Apply supabase/migrations/038_owner_economy_and_shard_plans.sql in Supabase SQL Editor to enable atomic shard grants.',
+          migration038Missing: true,
+        });
+        return;
+      }
+      const msg = error.message || '';
+      if (msg.includes('USER_NOT_FOUND')) {
+        res.status(404).json({ error: 'Target user account not found.' });
+        return;
+      }
+      if (msg.includes('NEGATIVE_BALANCE_NOT_ALLOWED')) {
+        res.status(400).json({ error: 'Transaction rejected: balance cannot become negative.' });
+        return;
+      }
+      res.status(400).json({ error: sanitizeDiagnosticText(msg) });
+      return;
+    }
+
+    const result = (data ?? {}) as Record<string, any>;
+    const replayed = Boolean(result.alreadyProcessed);
+
+    if (!replayed) {
+      try {
+        await supabase.from('notifications').insert({
+          user_id: userId,
+          actor_id: access.profileId,
+          type: 'system',
+          title: `Received ${amount.toLocaleString()} Shards`,
+          body: reason || 'The FLICK CHAT team credited shards to your account.',
+        });
+      } catch {
+        // Non-blocking user notification
+      }
+    }
+
+    res.status(replayed ? 200 : 201).json({
+      ok: true,
+      replayed,
+      transaction: {
+        id: result.transactionId,
+        userId: result.userId ?? userId,
+        currency: 'shards',
+        amount: Number(result.amount ?? amount),
+        balanceBefore: Number(result.balanceBefore ?? 0),
+        balanceAfter: Number(result.balanceAfter ?? 0),
+        status: result.status ?? 'completed',
+        reason: reason || 'Granted by verified owner',
+        createdAt: result.createdAt ?? new Date().toISOString(),
+      },
+    });
+  });
+
+  // 9C. SHARDS REWARD PLANS MANAGEMENT (OWNER ONLY)
+  router.get('/shard-plans', requireAccess('shard_plans.manage', true), async (_req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const { data, error } = await supabase
+      .from('shard_reward_plans')
+      .select('id, name, description, shards_amount, bonus_shards, display_order, is_active, created_by, created_at, updated_at')
+      .order('display_order', { ascending: true })
+      .order('created_at', { ascending: false });
+    if (error) {
+      if (isMissingTableOrColumnError(error)) {
+        res.json({ plans: [], migration038Applied: false });
+        return;
+      }
+      res.status(500).json({ error: sanitizeDiagnosticText(error.message) });
+      return;
+    }
+    res.json({ plans: data ?? [], migration038Applied: true });
+  });
+
+  router.post('/shard-plans', requireAccess('shard_plans.manage', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+    const description = typeof req.body?.description === 'string' ? sanitizeDiagnosticText(req.body.description.trim()).slice(0, 400) : '';
+    const shardsAmount = parsePositiveInt(req.body?.shards_amount ?? req.body?.shardsAmount, 10_000_000);
+    const bonusShards = parseNonNegativeInt(req.body?.bonus_shards ?? req.body?.bonusShards, 10_000_000);
+    const displayOrder = Number.isInteger(Number(req.body?.display_order ?? req.body?.displayOrder))
+      ? Number(req.body?.display_order ?? req.body?.displayOrder)
+      : 0;
+    const isActive = typeof (req.body?.is_active ?? req.body?.isActive) === 'boolean'
+      ? Boolean(req.body?.is_active ?? req.body?.isActive)
+      : true;
+
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Plan name must be at least 2 characters.' });
+      return;
+    }
+    if (!shardsAmount) {
+      res.status(400).json({ error: 'Shard quantity must be a positive whole number.' });
+      return;
+    }
+    if (bonusShards === null) {
+      res.status(400).json({ error: 'Bonus shards must be a non-negative whole number.' });
+      return;
+    }
+
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
+    const { data, error } = await supabase
+      .from('shard_reward_plans')
+      .insert({
+        name,
+        description,
+        shards_amount: shardsAmount,
+        bonus_shards: bonusShards,
+        display_order: displayOrder,
+        is_active: isActive,
+        created_by: access.profileId,
+      })
+      .select('id, name, description, shards_amount, bonus_shards, display_order, is_active, created_by, created_at, updated_at')
+      .single();
+
+    if (error) {
+      res.status(isMissingTableOrColumnError(error) ? 503 : 400).json({
+        error: isMissingTableOrColumnError(error)
+          ? 'Apply supabase/migrations/038_owner_economy_and_shard_plans.sql in Supabase SQL Editor first.'
+          : sanitizeDiagnosticText(error.message),
+        migration038Missing: isMissingTableOrColumnError(error),
+      });
+      return;
+    }
+
+    await writeAuditLog(supabase, access, req.firebaseUser!, {
+      action: 'shard_plan.created',
+      targetType: 'shard_reward_plan',
+      targetId: String(data.id),
+      category: 'economy',
+      details: { name, shards_amount: shardsAmount, bonus_shards: bonusShards, display_order: displayOrder, is_active: isActive },
+      requestId: (req as any).requestId,
+    });
+
+    res.status(201).json({ plan: data });
+  });
+
+  router.patch('/shard-plans/:id', requireAccess('shard_plans.manage', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const planId = String(req.params.id || '').trim();
+    if (!isValidUuid(planId)) {
+      res.status(400).json({ error: 'Valid plan UUID is required.' });
+      return;
+    }
+    const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (typeof req.body?.name === 'string') {
+      const n = req.body.name.trim().slice(0, 80);
+      if (n.length < 2) {
+        res.status(400).json({ error: 'Plan name must be at least 2 characters.' });
+        return;
+      }
+      patch.name = n;
+    }
+    if (typeof req.body?.description === 'string') {
+      patch.description = sanitizeDiagnosticText(req.body.description.trim()).slice(0, 400);
+    }
+    if (req.body?.shards_amount !== undefined || req.body?.shardsAmount !== undefined) {
+      const amt = parsePositiveInt(req.body?.shards_amount ?? req.body?.shardsAmount, 10_000_000);
+      if (!amt) {
+        res.status(400).json({ error: 'Shard quantity must be a positive whole number.' });
+        return;
+      }
+      patch.shards_amount = amt;
+    }
+    if (req.body?.bonus_shards !== undefined || req.body?.bonusShards !== undefined) {
+      const bonus = parseNonNegativeInt(req.body?.bonus_shards ?? req.body?.bonusShards, 10_000_000);
+      if (bonus === null) {
+        res.status(400).json({ error: 'Bonus shards must be a non-negative whole number.' });
+        return;
+      }
+      patch.bonus_shards = bonus;
+    }
+    if (req.body?.display_order !== undefined || req.body?.displayOrder !== undefined) {
+      const ord = Number(req.body?.display_order ?? req.body?.displayOrder);
+      if (!Number.isInteger(ord)) {
+        res.status(400).json({ error: 'Display order must be a whole number.' });
+        return;
+      }
+      patch.display_order = ord;
+    }
+    if (typeof (req.body?.is_active ?? req.body?.isActive) === 'boolean') {
+      patch.is_active = Boolean(req.body?.is_active ?? req.body?.isActive);
+    }
+
+    const { data, error } = await supabase
+      .from('shard_reward_plans')
+      .update(patch)
+      .eq('id', planId)
+      .select('id, name, description, shards_amount, bonus_shards, display_order, is_active, created_by, created_at, updated_at')
+      .single();
+
+    if (error) {
+      res.status(isMissingTableOrColumnError(error) ? 503 : 400).json({ error: sanitizeDiagnosticText(error.message) });
+      return;
+    }
+
+    await writeAuditLog(supabase, (req as any).ownerAccess, req.firebaseUser!, {
+      action: 'shard_plan.updated',
+      targetType: 'shard_reward_plan',
+      targetId: planId,
+      category: 'economy',
+      details: patch,
+      requestId: (req as any).requestId,
+    });
+
+    res.json({ plan: data });
+  });
+
+  router.delete('/shard-plans/:id', requireAccess('shard_plans.manage', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const planId = String(req.params.id || '').trim();
+    if (!isValidUuid(planId)) {
+      res.status(400).json({ error: 'Valid plan UUID is required.' });
+      return;
+    }
+    const { error } = await supabase.from('shard_reward_plans').delete().eq('id', planId);
+    if (error) {
+      res.status(isMissingTableOrColumnError(error) ? 503 : 400).json({ error: sanitizeDiagnosticText(error.message) });
+      return;
+    }
+    await writeAuditLog(supabase, (req as any).ownerAccess, req.firebaseUser!, {
+      action: 'shard_plan.deleted',
+      targetType: 'shard_reward_plan',
+      targetId: planId,
+      category: 'economy',
+      details: {},
+      requestId: (req as any).requestId,
+    });
+    res.json({ ok: true });
+  });
+
+  router.post('/shard-plans/:id/assign', requireAccess('shard_plans.manage', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
+    const planId = String(req.params.id || '').trim();
+    const userId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const customReason = typeof req.body?.reason === 'string' ? sanitizeDiagnosticText(req.body.reason.trim()).slice(0, 260) : '';
+    const idempotencyKey = resolveIdempotencyKey(req.body?.idempotencyKey, 'shard_plan');
+
+    if (!isValidUuid(planId) || !isValidUuid(userId)) {
+      res.status(400).json({ error: 'Valid plan ID and target user ID are required.' });
+      return;
+    }
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'Invalid idempotency key format.' });
+      return;
+    }
+
+    const { data: plan, error: planErr } = await supabase
+      .from('shard_reward_plans')
+      .select('id, name, shards_amount, bonus_shards, is_active')
+      .eq('id', planId)
+      .maybeSingle();
+
+    if (planErr) {
+      res.status(isMissingTableOrColumnError(planErr) ? 503 : 500).json({
+        error: isMissingTableOrColumnError(planErr)
+          ? 'Apply supabase/migrations/038_owner_economy_and_shard_plans.sql in Supabase SQL Editor first.'
+          : sanitizeDiagnosticText(planErr.message),
+      });
+      return;
+    }
+    if (!plan) {
+      res.status(404).json({ error: 'Shard plan not found.' });
+      return;
+    }
+    const totalShards = Math.max(0, Number(plan.shards_amount)) + Math.max(0, Number(plan.bonus_shards));
+    if (totalShards < 1) {
+      res.status(400).json({ error: 'Shard plan reward amount must be greater than zero.' });
+      return;
+    }
+
+    const effectiveReason = customReason || `Assigned shard plan: ${plan.name}`;
+    const { data, error } = await supabase.rpc('owner_adjust_user_shards', {
+      p_target_user_id: userId,
+      p_amount: totalShards,
+      p_reason: effectiveReason,
+      p_admin_user_id: access.profileId,
+      p_admin_uid: req.firebaseUser!.uid,
+      p_idempotency_key: idempotencyKey,
+      p_tx_type: 'plan_reward',
+      p_plan_id: plan.id,
+      p_source_type: 'shard_plan',
+    });
+
+    if (error) {
+      if (isMissingRpcError(error) || isMissingTableOrColumnError(error)) {
+        res.status(503).json({
+          error: 'Apply supabase/migrations/038_owner_economy_and_shard_plans.sql in Supabase SQL Editor first.',
+          migration038Missing: true,
+        });
+        return;
+      }
+      if ((error.message || '').includes('USER_NOT_FOUND')) {
+        res.status(404).json({ error: 'Target user account not found.' });
+        return;
+      }
+      res.status(400).json({ error: sanitizeDiagnosticText(error.message) });
+      return;
+    }
+
+    const result = (data ?? {}) as Record<string, any>;
+    const replayed = Boolean(result.alreadyProcessed);
+
+    if (!replayed) {
+      try {
+        await supabase.from('notifications').insert({
+          user_id: userId,
+          actor_id: access.profileId,
+          type: 'system',
+          title: `Received Shard Plan: ${plan.name}`,
+          body: `${totalShards.toLocaleString()} shards (${Number(plan.shards_amount).toLocaleString()} base + ${Number(plan.bonus_shards).toLocaleString()} bonus) were credited to your account.`,
+        });
+      } catch {
+        // Non-blocking notification
+      }
+    }
+
+    res.status(replayed ? 200 : 201).json({
+      ok: true,
+      replayed,
+      plan: { id: plan.id, name: plan.name, shards_amount: plan.shards_amount, bonus_shards: plan.bonus_shards, totalShards },
+      transaction: {
+        id: result.transactionId,
+        userId: result.userId ?? userId,
+        currency: 'shards',
+        amount: Number(result.amount ?? totalShards),
+        balanceBefore: Number(result.balanceBefore ?? 0),
+        balanceAfter: Number(result.balanceAfter ?? 0),
+        status: result.status ?? 'completed',
+        reason: effectiveReason,
+        createdAt: result.createdAt ?? new Date().toISOString(),
+      },
+    });
+  });
+
+  // 9D. UNIFIED TRANSACTION HISTORY (OWNER ONLY — coins + shards with filters)
+  router.get('/transactions', requireAccess('transactions.view', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const typeFilter = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : 'all';
+    const userQ = typeof req.query.user === 'string' ? req.query.user.trim().replace(/^@+/, '').slice(0, 128) : '';
+    const fromDate = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : '';
+    const toDate = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim() : '';
+    const page = Math.max(1, Math.min(500, Number(req.query.page) || 1));
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+
+    let filterUserIds: string[] | null = null;
+    if (userQ) {
+      if (isValidUuid(userQ)) {
+        filterUserIds = [userQ];
+      } else {
+        const safeUserQ = escapePostgrestLike(userQ);
+        if (safeUserQ) {
+          const { data: matchedUsers } = await supabase
+            .from('profiles')
+            .select('id')
+            .or(`username.ilike.%${safeUserQ}%,display_name.ilike.%${safeUserQ}%,email.ilike.%${safeUserQ}%`)
+            .limit(50);
+          filterUserIds = (matchedUsers ?? []).map((u: any) => String(u.id));
+          if (filterUserIds.length === 0) {
+            res.json({ transactions: [], total: 0, page, limit, totalPages: 1 });
+            return;
+          }
+        }
+      }
+    }
+
+    const fetchCap = Math.min(500, page * limit + limit);
+    const includeCoins = typeFilter === 'all' || typeFilter === 'coins';
+    const includeShards = typeFilter === 'all' || typeFilter === 'shards';
+
+    const applyFilters = (q: any) => {
+      let next = q;
+      if (filterUserIds && filterUserIds.length > 0) next = next.in('user_id', filterUserIds);
+      if (fromDate) next = next.gte('created_at', `${fromDate}T00:00:00.000Z`);
+      if (toDate) next = next.lte('created_at', `${toDate}T23:59:59.999Z`);
+      return next;
+    };
+
+    const [coinRes, shardRes] = await Promise.all([
+      includeCoins
+        ? applyFilters(
+            supabase
+              .from('coin_transactions')
+              .select('id, user_id, amount, balance_before, balance_after, tx_type, source_type, source_id, metadata, created_at')
+          )
+            .order('created_at', { ascending: false })
+            .limit(fetchCap)
+        : Promise.resolve({ data: [], error: null }),
+      includeShards
+        ? applyFilters(
+            supabase
+              .from('shard_transactions')
+              .select('id, user_id, amount, balance_before, balance_after, tx_type, source_type, plan_id, reason, admin_user_id, admin_uid, status, created_at')
+          )
+            .order('created_at', { ascending: false })
+            .limit(fetchCap)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    const migration038Applied = !(includeShards && shardRes.error && isMissingTableOrColumnError(shardRes.error));
+
+    const merged: Array<Record<string, any>> = [];
+    if (!coinRes.error && Array.isArray(coinRes.data)) {
+      for (const tx of coinRes.data as any[]) {
+        merged.push({
+          id: `coin:${tx.id}`,
+          rawId: tx.id,
+          userId: tx.user_id,
+          currency: 'coins',
+          txType: tx.tx_type,
+          coinAmount: Number(tx.amount),
+          shardAmount: 0,
+          balanceBefore: Number(tx.balance_before ?? 0),
+          balanceAfter: Number(tx.balance_after ?? 0),
+          reason: typeof tx.metadata?.reason === 'string' && tx.metadata.reason.trim()
+            ? tx.metadata.reason
+            : tx.source_type,
+          adminUid: tx.metadata?.admin_uid ?? (tx.tx_type === 'admin_adjustment' ? tx.source_id : null),
+          adminUserId: tx.metadata?.admin_user_id ?? null,
+          status: tx.metadata?.status ?? 'completed',
+          createdAt: tx.created_at,
+        });
+      }
+    }
+    if (!shardRes.error && Array.isArray(shardRes.data)) {
+      for (const tx of shardRes.data as any[]) {
+        merged.push({
+          id: `shard:${tx.id}`,
+          rawId: tx.id,
+          userId: tx.user_id,
+          currency: 'shards',
+          txType: tx.tx_type,
+          coinAmount: 0,
+          shardAmount: Number(tx.amount),
+          balanceBefore: Number(tx.balance_before ?? 0),
+          balanceAfter: Number(tx.balance_after ?? 0),
+          reason: tx.reason || tx.source_type,
+          adminUid: tx.admin_uid ?? null,
+          adminUserId: tx.admin_user_id ?? null,
+          planId: tx.plan_id ?? null,
+          status: tx.status ?? 'completed',
+          createdAt: tx.created_at,
+        });
+      }
+    }
+
+    merged.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const total = merged.length;
+    const start = (page - 1) * limit;
+    const slice = merged.slice(start, start + limit);
+
+    // Resolve user & admin usernames safely (never expose passwords/tokens)
+    const userIds = Array.from(new Set(
+      slice.flatMap((t) => [t.userId, t.adminUserId]).filter((id): id is string => isValidUuid(id))
+    ));
+    const userMap = new Map<string, { username: string | null; display_name: string | null }>();
+    if (userIds.length > 0) {
+      const { data: profiles } = await supabase
+        .from('profiles')
+        .select('id, username, display_name')
+        .in('id', userIds);
+      for (const p of (profiles ?? []) as any[]) {
+        userMap.set(String(p.id), { username: p.username ?? null, display_name: p.display_name ?? null });
+      }
+    }
+
+    const enriched = slice.map((t) => {
+      const u = userMap.get(String(t.userId));
+      const a = t.adminUserId ? userMap.get(String(t.adminUserId)) : null;
+      return {
+        ...t,
+        userDisplayName: u?.display_name || null,
+        userUsername: u?.username || null,
+        adminLabel: a?.username ? `@${a.username}` : t.adminUid ? `UID ${String(t.adminUid).slice(0, 10)}...` : 'System',
+      };
+    });
+
+    res.json({
+      transactions: enriched,
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      migration038Applied,
+    });
+  });
+
+  // 10. SUBSCRIPTIONS (canonical columns: started_at, expires_at, updated_at — no created_at column)
   router.get('/subscriptions', requireAccess('subscriptions.view'), async (_req: OwnerAuthenticatedRequest, res: Response) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
@@ -1282,8 +2128,8 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     }
     const { data, error } = await supabase
       .from('user_subscriptions')
-      .select('id, user_id, plan_id, tier, status, expires_at, created_at')
-      .order('created_at', { ascending: false })
+      .select('id, user_id, plan_id, tier, status, started_at, expires_at, updated_at')
+      .order('updated_at', { ascending: false })
       .limit(50);
     if (error) {
       res.json({ subscriptions: [], available: !isMissingTableOrColumnError(error) });
@@ -1587,6 +2433,11 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       'notifications',
       'user_decorations',
       'coin_transactions',
+      'shard_transactions',
+      'shard_reward_plans',
+      'user_subscriptions',
+      'reports',
+      'support_requests',
       'daily_tasks',
       'chat_streaks',
       'admin_roles',

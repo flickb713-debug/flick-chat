@@ -415,3 +415,167 @@ export function computeRealRoleMemberCounts(
 
   return counts;
 }
+
+const BASE_ROLE_AUTHORITY: Record<string, number> = {
+  owner: 10000,
+  admin: 8000,
+  moderator: 6000,
+  staff: 4000,
+  member: 100,
+};
+
+/**
+ * Computes effective numeric authority rank for a member across BOTH base roles
+ * (`conversation_members.role`) AND assigned custom roles (`custom_role_id`, `additional_role_ids`),
+ * ensuring moderators/managers assigned via custom roles properly outrank regular members.
+ */
+export function computeEffectiveAuthorityScore(
+  member: {
+    user_id?: string | null;
+    role?: string | null;
+    custom_role_id?: string | null;
+    additional_role_ids?: string[] | null;
+  },
+  roles: Array<{
+    id: string;
+    slug?: string | null;
+    name?: string | null;
+    position?: number;
+    permissions?: Record<string, boolean> | null;
+  }>,
+  groupCreatedBy?: string | null
+): number {
+  if (groupCreatedBy && member.user_id && member.user_id === groupCreatedBy) {
+    return 10000;
+  }
+  const baseRole = String(member.role ?? 'member').toLowerCase().trim();
+  if (baseRole === 'owner') {
+    return 10000;
+  }
+  let score = BASE_ROLE_AUTHORITY[baseRole] ?? 100;
+
+  const assignedIds = new Set<string>();
+  if (member.custom_role_id) assignedIds.add(member.custom_role_id);
+  if (Array.isArray(member.additional_role_ids)) {
+    for (const rid of member.additional_role_ids) {
+      if (rid) assignedIds.add(rid);
+    }
+  }
+
+  for (const r of roles) {
+    const isMatch = assignedIds.has(r.id) || (r.slug && r.slug.toLowerCase() === baseRole);
+    if (!isMatch || isEveryoneRole(r)) continue;
+    const perms = (r.permissions || {}) as Record<string, boolean>;
+    if (perms.administrator) {
+      score = Math.max(score, 8000);
+    }
+    const pos = typeof r.position === 'number' ? r.position : 50;
+    const customBonus = 2000 + Math.max(0, 1000 - pos);
+    score = Math.max(score, customBonus);
+    if (perms.ban_members || perms.kick_members || perms.manage_roles || perms.manage_members) {
+      score = Math.max(score, 5500 + Math.max(0, 500 - pos));
+    }
+  }
+
+  return score;
+}
+
+export interface GroupedMemberBucket<TMember> {
+  id: string;
+  label: string;
+  color: string;
+  iconEmoji?: string | null;
+  isHoistedRole: boolean;
+  members: TMember[];
+}
+
+/**
+ * Groups members by `display_separately = true` roles (hoisted roles, sorted by position),
+ * followed by "Online Members" and "Members" / "Offline".
+ */
+export function groupMembersByDisplayRole<
+  TMember extends {
+    user_id: string;
+    role?: string | null;
+    custom_role_id?: string | null;
+    additional_role_ids?: string[] | null;
+    assigned_roles?: Array<{
+      id: string;
+      name: string;
+      slug: string;
+      color: string;
+      icon_emoji?: string | null;
+      display_separately?: boolean;
+      position?: number;
+    }>;
+    profile?: { status?: string | null; display_name?: string | null } | null;
+  },
+  TRole extends {
+    id: string;
+    name: string;
+    slug: string;
+    color: string;
+    icon_emoji?: string | null;
+    display_separately?: boolean;
+    position?: number;
+  }
+>(members: TMember[], roles: TRole[]): Array<GroupedMemberBucket<TMember>> {
+  const hoistedRoles = [...roles]
+    .filter((r) => Boolean(r.display_separately) && !isEveryoneRole(r))
+    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+
+  const assignedToHoist = new Set<string>();
+  const buckets: Array<GroupedMemberBucket<TMember>> = [];
+
+  for (const hr of hoistedRoles) {
+    const matched = members.filter((m) => {
+      if (assignedToHoist.has(m.user_id)) return false;
+      const baseMatch = String(m.role ?? '').toLowerCase() === String(hr.slug ?? '').toLowerCase();
+      const primaryMatch = m.custom_role_id === hr.id;
+      const additionalMatch =
+        Array.isArray(m.additional_role_ids) && m.additional_role_ids.includes(hr.id);
+      const assignedMatch =
+        Array.isArray(m.assigned_roles) && m.assigned_roles.some((ar) => ar.id === hr.id);
+      return baseMatch || primaryMatch || additionalMatch || assignedMatch;
+    });
+
+    if (matched.length > 0) {
+      matched.forEach((m) => assignedToHoist.add(m.user_id));
+      buckets.push({
+        id: `role:${hr.id}`,
+        label: hr.name,
+        color: hr.color || '#FFFFFF',
+        iconEmoji: hr.icon_emoji || null,
+        isHoistedRole: true,
+        members: matched,
+      });
+    }
+  }
+
+  const remaining = members.filter((m) => !assignedToHoist.has(m.user_id));
+  const onlineRemaining = remaining.filter((m) => m.profile?.status !== 'offline');
+  const offlineRemaining = remaining.filter((m) => m.profile?.status === 'offline');
+
+  if (onlineRemaining.length > 0) {
+    buckets.push({
+      id: 'online',
+      label: 'Online',
+      color: '#22C55E',
+      isHoistedRole: false,
+      members: onlineRemaining,
+    });
+  }
+
+  if (offlineRemaining.length > 0) {
+    buckets.push({
+      id: 'offline',
+      label: 'Members / Offline',
+      color: '#737373',
+      isHoistedRole: false,
+      members: offlineRemaining,
+    });
+  }
+
+  return buckets;
+}
+

@@ -12,6 +12,15 @@ import type {
   UserProfileEffect,
 } from '../src/types/flick.ts';
 
+import {
+  DAILY_LOGIN_REWARD_COINS,
+  INITIAL_STARTER_COINS as SHARED_INITIAL_STARTER_COINS,
+  buildDailyLoginIdempotencyKey,
+  evaluateDailyLoginStatus,
+  getNextUtcMidnightIso,
+  getUtcDateKey,
+} from '../src/lib/dailyLoginReward.ts';
+
 export interface ShopVerifiedUser {
   uid: string;
   email: string | null;
@@ -25,9 +34,8 @@ export interface ShopAuthenticatedRequest extends Request {
   firebaseUser?: ShopVerifiedUser;
 }
 
-const DAILY_COIN_REWARD = 250;
-const CLAIM_COOLDOWN_MS = 12 * 60 * 60 * 1000;
-const INITIAL_STARTER_COINS = 1000;
+const DAILY_COIN_REWARD = DAILY_LOGIN_REWARD_COINS; // 50 Coins per UTC day
+const INITIAL_STARTER_COINS = SHARED_INITIAL_STARTER_COINS; // 0 Coins for new accounts
 const ALLOWED_DECORATION_IDS = new Set(DEFAULT_AVATAR_DECORATIONS.map((d) => d.id));
 const ALLOWED_PROFILE_EFFECT_IDS = new Set([
   '1481391006199971951',
@@ -149,12 +157,8 @@ function readFallbackShopBlob(prefs: unknown): FallbackShopBlob {
 }
 
 function computeNextClaimIso(lastClaimAt: string | null): string | null {
-  if (!lastClaimAt) return null;
-  const ms = new Date(lastClaimAt).getTime();
-  if (!Number.isFinite(ms)) return null;
-  const nextMs = ms + CLAIM_COOLDOWN_MS;
-  if (nextMs <= Date.now()) return null;
-  return new Date(nextMs).toISOString();
+  const status = evaluateDailyLoginStatus(lastClaimAt);
+  return status.claimedToday ? status.nextClaimAt : null;
 }
 
 export function createShopRouter(deps: {
@@ -1306,9 +1310,67 @@ export function createShopRouter(deps: {
       }
 
       const userId = profileRow.id;
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const utcDate = getUtcDateKey(nowMs);
+      const nextResetIso = getNextUtcMidnightIso(nowMs);
+      const idempotencyKey = buildDailyLoginIdempotencyKey(userId, utcDate);
 
       if (hasMigrationColumns) {
+        // 1. Preferred atomic database transaction via SECURITY DEFINER RPC (migration 039)
+        if (typeof supabaseAdmin.rpc === 'function') {
+          const rpcRes = await supabaseAdmin.rpc('claim_daily_coins_for_user', {
+            p_user_id: userId,
+          });
+          if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+            const payload = rpcRes.data as {
+              coins?: number;
+              added?: number;
+              awarded?: number;
+              transaction_id?: string | null;
+              last_coin_claim_at?: string;
+              next_claim_at?: string;
+              utc_date?: string;
+            };
+            res.json({
+              ok: true,
+              coins: Number(payload.coins ?? 0),
+              awarded: Number(payload.awarded ?? payload.added ?? DAILY_COIN_REWARD),
+              transactionId: payload.transaction_id ?? null,
+              lastCoinClaimAt: payload.last_coin_claim_at || nowIso,
+              nextClaimAt: payload.next_claim_at || nextResetIso,
+              utcDate: payload.utc_date || utcDate,
+            });
+            return;
+          }
+          if (rpcRes.error) {
+            const rpcCode = String((rpcRes.error as { code?: unknown }).code || '');
+            const rpcMsg = String(rpcRes.error.message || '');
+            const isMissingRpc =
+              rpcCode === '42883' ||
+              rpcCode === 'PGRST202' ||
+              rpcMsg.toLowerCase().includes('could not find the function') ||
+              rpcMsg.toLowerCase().includes('does not exist');
+            if (
+              !isMissingRpc &&
+              (rpcCode === 'P0001' ||
+                rpcCode === '23505' ||
+                rpcMsg.toLowerCase().includes('already claimed'))
+            ) {
+              res.status(429).json({
+                error: 'Daily login reward already claimed today. Next claim resets at 00:00 UTC.',
+                nextCoinClaimAt: nextResetIso,
+                utcDate,
+              });
+              return;
+            }
+            if (!isMissingRpc) {
+              throw rpcRes.error;
+            }
+          }
+        }
+
+        // 2. Fallback CAS update when migration 039 RPC is not yet installed (preserves 00:00 UTC rule & ledger)
         const lastClaim =
           typeof profileRow.last_coin_claim_at === 'string'
             ? profileRow.last_coin_claim_at
@@ -1316,17 +1378,19 @@ export function createShopRouter(deps: {
         const nextClaimAt = computeNextClaimIso(lastClaim);
         if (nextClaimAt) {
           res.status(429).json({
-            error: 'Daily coin reward already claimed. Come back later for more coins.',
+            error: 'Daily login reward already claimed today. Next claim resets at 00:00 UTC.',
             nextCoinClaimAt: nextClaimAt,
+            utcDate,
           });
           return;
         }
 
         const currentCoins =
           typeof profileRow.coins === 'number' && Number.isFinite(profileRow.coins)
-            ? profileRow.coins
+            ? Math.max(0, Math.floor(profileRow.coins))
             : INITIAL_STARTER_COINS;
 
+        const utcStartIso = `${utcDate}T00:00:00.000Z`;
         const upd = await supabaseAdmin
           .from('profiles')
           .update({
@@ -1336,17 +1400,56 @@ export function createShopRouter(deps: {
           })
           .eq('id', userId)
           .eq('coins', currentCoins)
+          .or(`last_coin_claim_at.is.null,last_coin_claim_at.lt.${utcStartIso}`)
           .select('coins')
-          .single();
+          .maybeSingle();
 
         if (!upd.error && upd.data) {
-          const nextIso = new Date(Date.now() + CLAIM_COOLDOWN_MS).toISOString();
+          let txId: string | null = null;
+          try {
+            const txRes = await supabaseAdmin
+              .from('coin_transactions')
+              .insert({
+                user_id: userId,
+                amount: DAILY_COIN_REWARD,
+                balance_before: currentCoins,
+                balance_after: Number(upd.data.coins),
+                tx_type: 'daily_bonus',
+                source_type: 'daily_login',
+                source_id: utcDate,
+                idempotency_key: idempotencyKey,
+                metadata: {
+                  reward_type: 'daily_login',
+                  utc_date: utcDate,
+                  reset_at: nextResetIso,
+                },
+                created_at: nowIso,
+              })
+              .select('id')
+              .maybeSingle();
+            if (txRes.data && typeof txRes.data.id === 'string') {
+              txId = txRes.data.id;
+            }
+          } catch {
+            // Optional table fallback when migration 032/039 is not yet installed
+          }
+
           res.json({
             ok: true,
             coins: Number(upd.data.coins),
             awarded: DAILY_COIN_REWARD,
+            transactionId: txId,
             lastCoinClaimAt: nowIso,
-            nextClaimAt: nextIso,
+            nextClaimAt: nextResetIso,
+            utcDate,
+          });
+          return;
+        }
+        if (!upd.error && !upd.data) {
+          res.status(429).json({
+            error: 'Daily login reward already claimed today. Next claim resets at 00:00 UTC.',
+            nextCoinClaimAt: nextResetIso,
+            utcDate,
           });
           return;
         }
@@ -1363,8 +1466,9 @@ export function createShopRouter(deps: {
       const nextClaimAt = computeNextClaimIso(blob.last_coin_claim_at);
       if (nextClaimAt) {
         res.status(429).json({
-          error: 'Daily coin reward already claimed. Come back later for more coins.',
+          error: 'Daily login reward already claimed today. Next claim resets at 00:00 UTC.',
           nextCoinClaimAt: nextClaimAt,
+          utcDate,
         });
         return;
       }
@@ -1388,13 +1492,14 @@ export function createShopRouter(deps: {
 
       if (updErr) throw updErr;
 
-      const nextIso = new Date(Date.now() + CLAIM_COOLDOWN_MS).toISOString();
       res.json({
         ok: true,
         coins: updatedBlob.coins,
         awarded: DAILY_COIN_REWARD,
+        transactionId: null,
         lastCoinClaimAt: nowIso,
-        nextClaimAt: nextIso,
+        nextClaimAt: nextResetIso,
+        utcDate,
       });
     } catch (err) {
       res.status(500).json({

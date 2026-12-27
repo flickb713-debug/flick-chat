@@ -4718,11 +4718,11 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
         onClose: () => {},
         onPurchase: async () => {},
         onEquip: async () => {},
-        onClaimCoins: async () => ({ awarded: 250, coins: 450, nextClaimAt: now }),
+        onClaimCoins: async () => ({ awarded: 50, coins: 250, nextClaimAt: now }),
       })
     );
     expect(shopDetailHtml).toContain('Insufficient Coins');
-    expect(shopDetailHtml).toContain('Claim +250 Daily Coins');
+    expect(shopDetailHtml).toContain('Claim +50 Daily Coins');
     expect(shopDetailHtml).toContain('3800 Coins');
 
     const profileHtml = renderToStaticMarkup(
@@ -4899,6 +4899,20 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
             filters.push((r) => Number(r[field] ?? 0) >= val);
             return chain;
           },
+          or: (expr: string) => {
+            const m = expr.match(/^([a-z_]+)\.is\.null,\1\.lt\.(.+)$/i);
+            if (m) {
+              const field = m[1];
+              const thresholdMs = Date.parse(m[2]);
+              filters.push((r) => {
+                const raw = r[field];
+                if (raw === null || raw === undefined || raw === '') return true;
+                const parsed = Date.parse(String(raw));
+                return Number.isFinite(parsed) && parsed < thresholdMs;
+              });
+            }
+            return chain;
+          },
           order: () => chain,
           maybeSingle: async () => {
             const res = await execute();
@@ -5047,22 +5061,22 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
       expect(unequipRes.status).toBe(200);
       expect(profileRow.equipped_decoration_id).toBeNull();
 
-      // 7. Claim +250 Daily Coins then enforce 12h cooldown (429)
+      // 7. Claim +50 Daily Login Coins then enforce 00:00 UTC daily reset (429)
       const claimRes = await fetch(`${baseUrl}/api/shop/claim-coins`, {
         method: 'POST',
         headers: { Authorization: 'Bearer shop-tok' },
       });
       expect(claimRes.status).toBe(200);
       const claimJson = (await claimRes.json()) as { awarded: number; coins: number };
-      expect(claimJson.awarded).toBe(250);
-      expect(claimJson.coins).toBe(1450);
+      expect(claimJson.awarded).toBe(50);
+      expect(claimJson.coins).toBe(1250);
 
       const secondClaim = await fetch(`${baseUrl}/api/shop/claim-coins`, {
         method: 'POST',
         headers: { Authorization: 'Bearer shop-tok' },
       });
       expect(secondClaim.status).toBe(429);
-      expect(profileRow.coins).toBe(1450);
+      expect(profileRow.coins).toBe(1250);
 
       // 8. Admin-only +9,999 coin adjustment security & idempotency checks
       const nonAdminAttempt = await fetch(`${baseUrl}/api/shop/admin/coin-adjustment`, {

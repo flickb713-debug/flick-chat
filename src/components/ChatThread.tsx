@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertTriangle,
+  Archive,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
   BadgeCheck,
   Bell,
+  BellOff,
   CalendarDays,
   Camera,
   CheckCheck,
@@ -56,11 +59,19 @@ import {
 import { Avatar } from './Avatar';
 import { CategoryChannelsView } from './CategoryChannelsView';
 import { CategoryManagementPage } from './CategoryManagementPage';
+import { ChannelDetailsPage } from './ChannelDetailsPage';
 import { ChatMediaPicker, type MediaPickerTab } from './ChatMediaPicker';
 import { ChatStreakModal, StreakFlameBadge } from './ChatStreakModal';
 import { LoadingSpinner } from './LoadingSpinner';
+import { MemberProfilePanel } from './MemberProfilePanel';
+import { ReportModal } from './ReportModal';
+import { RoleBadge, VerifiedMemberBadge } from './RoleBadge';
 import { ServerInviteView } from './ServerInviteView';
 import { VoiceMessageBubble } from './VoiceMessageBubble';
+import {
+  ChatVideoMessage,
+  type VideoFullscreenLaunchPayload,
+} from './ChatVideoMessage';
 import { VoiceRoomView } from './VoiceRoomView';
 import { isNativeAndroid, pickNativeImageAsFile } from '../lib/capacitorBridge';
 import { formatBytes, formatClockTime, formatDuration, isSafeMediaUrl } from '../lib/validation';
@@ -70,7 +81,14 @@ import {
   type RecordedVoiceNote,
   type VoiceRecordingController,
 } from '../lib/voiceRecorderBridge';
-import { extractApiErrorMessage, fetchUserProfile } from '../services/flickApi';
+import {
+  archiveGroupChannel,
+  extractApiErrorMessage,
+  fetchChannelDetails,
+  fetchUserProfile,
+  patchGroupMember,
+  putChannelNotificationPref,
+} from '../services/flickApi';
 import { callManager } from '../lib/callManager';
 import {
   APP_EVENTS,
@@ -84,6 +102,7 @@ import {
 } from '../lib/channelPermissions';
 import { isEveryoneRole } from '../lib/rolePermissions';
 import type {
+  ChannelNotifyLevel,
   ChatStreakState,
   Conversation,
   Friendship,
@@ -172,6 +191,9 @@ interface ChatThreadProps {
   onReportMessage?: (message: Message, reason: string) => Promise<void>;
   onTypingSignal: () => void;
   onOpenProfile: (profile: Profile) => void;
+  onStartDm?: (userId: string) => Promise<void>;
+  onOpenConversation?: (conversationId: string) => void;
+  onSendFriendRequest?: (userId: string) => Promise<void>;
   onOpenGroupSettings: (initialSection?: 'menu' | 'overview' | 'channels' | 'roles' | 'members' | 'permissions' | 'invites' | 'boost' | 'moderation') => void;
   activeVoiceChannelId?: string | null;
   isJoiningVoice?: boolean;
@@ -188,6 +210,7 @@ interface ChatThreadProps {
   onDismissVoiceError?: () => void;
   registerGroupBackHandler?: (fn: (() => boolean) | null) => void;
   onPreviewMedia: (url: string, alt: string) => void;
+  onOpenFullscreenVideo?: (payload: VideoFullscreenLaunchPayload) => void;
   isVisible?: boolean;
   chatStreak?: ChatStreakState | null;
   onMessagesViewed?: (messageIds: string[]) => void;
@@ -262,6 +285,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   onReportMessage,
   onTypingSignal,
   onOpenProfile,
+  onStartDm,
+  onOpenConversation,
+  onSendFriendRequest,
   onOpenGroupSettings,
   activeVoiceChannelId = null,
   isJoiningVoice = false,
@@ -278,12 +304,16 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   onDismissVoiceError,
   registerGroupBackHandler,
   onPreviewMedia,
+  onOpenFullscreenVideo,
   isVisible = true,
   chatStreak = null,
   onMessagesViewed,
 }) => {
   const [draft, setDraft] = useState('');
   const [streakModalOpen, setStreakModalOpen] = useState(false);
+  const [channelDetailsOpen, setChannelDetailsOpen] = useState(false);
+  const [channelDetailsHasSubModal, setChannelDetailsHasSubModal] = useState(false);
+  const [selectedMemberUserId, setSelectedMemberUserId] = useState<string | null>(null);
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
@@ -303,6 +333,25 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [reportingMsg, setReportingMsg] = useState<Message | null>(null);
   const [reportReason, setReportReason] = useState('');
   const [submittingReport, setSubmittingReport] = useState(false);
+  const [groupReportTarget, setGroupReportTarget] = useState<{
+    targetType: 'message' | 'channel' | 'group';
+    targetLabel: string;
+    targetUserId?: string | null;
+    targetMessageId?: string | null;
+    targetChannelId?: string | null;
+  } | null>(null);
+  const [channelNotifyMap, setChannelNotifyMap] = useState<Record<string, ChannelNotifyLevel>>(() => {
+    try {
+      const raw = localStorage.getItem(`flick_ch_notify_${conversation.id}`);
+      return raw ? (JSON.parse(raw) as Record<string, ChannelNotifyLevel>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [showHiddenMuted, setShowHiddenMuted] = useState(false);
+  const [channelNotifyMenuOpen, setChannelNotifyMenuOpen] = useState(false);
+  const [savingChannelNotify, setSavingChannelNotify] = useState(false);
+  const [inactiveWarningDismissed, setInactiveWarningDismissed] = useState<Record<string, boolean>>({});
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const [chatBg, setChatBg] = useState<ChatBackgroundPref>(() => getChatBackground());
 
@@ -468,6 +517,16 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     setSelectedVoiceChannelId(null);
     setGroupView('sidebar');
     setContextMenuTarget(null);
+    setChannelDetailsOpen(false);
+    setSelectedMemberUserId(null);
+    setChannelNotifyMenuOpen(false);
+    setShowHiddenMuted(false);
+    try {
+      const raw = localStorage.getItem(`flick_ch_notify_${conversation.id}`);
+      setChannelNotifyMap(raw ? (JSON.parse(raw) as Record<string, ChannelNotifyLevel>) : {});
+    } catch {
+      setChannelNotifyMap({});
+    }
   }, [conversation.id]);
 
   useEffect(() => {
@@ -479,6 +538,17 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   useEffect(() => {
     if (!isGroup || !registerGroupBackHandler) return;
     registerGroupBackHandler(() => {
+      if (selectedMemberUserId) {
+        setSelectedMemberUserId(null);
+        return true;
+      }
+      if (channelDetailsOpen && !channelDetailsHasSubModal) {
+        setChannelDetailsOpen(false);
+        return true;
+      }
+      if (channelDetailsOpen) {
+        return true;
+      }
       if (groupView !== 'sidebar') {
         setSelectedCategoryId(null);
         setGroupView('sidebar');
@@ -487,7 +557,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       return false;
     });
     return () => registerGroupBackHandler(null);
-  }, [isGroup, groupView, registerGroupBackHandler]);
+  }, [
+    isGroup,
+    groupView,
+    selectedMemberUserId,
+    channelDetailsOpen,
+    channelDetailsHasSubModal,
+    registerGroupBackHandler,
+  ]);
 
   const channels = useMemo(() => {
     const seen = new Set<string>();
@@ -585,15 +662,76 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     });
   }, [voiceParticipants]);
 
+  const effectiveHideMuted = Boolean(hideMutedChannels || myMember?.hide_muted_channels);
+
+  const mutedHiddenChannels = useMemo(() => {
+    if (!isGroup || !effectiveHideMuted) return [];
+    return channels.filter((c) => channelNotifyMap[c.id] === 'mute');
+  }, [isGroup, effectiveHideMuted, channels, channelNotifyMap]);
+
   const groupChannels = useMemo(() => {
     if (!isGroup) return [];
-    if (!hideMutedChannels) return channels;
-    return channels.filter((c) => c.slug === 'general' || !c.is_readonly);
-  }, [isGroup, channels, hideMutedChannels]);
+    if (!effectiveHideMuted) return channels;
+    return channels.filter((c) => channelNotifyMap[c.id] !== 'mute');
+  }, [isGroup, channels, effectiveHideMuted, channelNotifyMap]);
+
   const activeChannel =
-    groupChannels.find((c) => c.id === activeChannelId) ??
+    channels.find((c) => c.id === activeChannelId) ??
     groupChannels.find((c) => c.channel_type !== 'voice') ??
+    channels.find((c) => c.channel_type !== 'voice') ??
     null;
+
+  useEffect(() => {
+    if (!isGroup || !activeChannel?.id) return;
+    let active = true;
+    void fetchChannelDetails(conversation.id, activeChannel.id, {
+      tab: 'members',
+      limit: 1,
+      offset: 0,
+    })
+      .then((res) => {
+        if (!active || !res?.overview?.my_notify_level) return;
+        const level = res.overview.my_notify_level;
+        setChannelNotifyMap((prev) => {
+          if (prev[activeChannel.id] === level) return prev;
+          const next = { ...prev, [activeChannel.id]: level };
+          try {
+            localStorage.setItem(`flick_ch_notify_${conversation.id}`, JSON.stringify(next));
+          } catch {
+            // ignore storage errors
+          }
+          return next;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isGroup, conversation.id, activeChannel?.id]);
+
+  const handleSetChannelNotify = async (
+    channelId: string,
+    nextVal: ChannelNotifyLevel | { action: 'unmute' }
+  ) => {
+    setSavingChannelNotify(true);
+    try {
+      const res = await putChannelNotificationPref(conversation.id, channelId, nextVal);
+      setChannelNotifyMap((prev) => {
+        const next = { ...prev, [channelId]: res.notify_level };
+        try {
+          localStorage.setItem(`flick_ch_notify_${conversation.id}`, JSON.stringify(next));
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+      setChannelNotifyMenuOpen(false);
+    } catch (err) {
+      setSendError(extractApiErrorMessage(err, 'Unable to update channel notifications.'));
+    } finally {
+      setSavingChannelNotify(false);
+    }
+  };
 
   const activeCategory = useMemo(
     () =>
@@ -647,9 +785,123 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     !isAdminBypass &&
     ((conversation.announcements_only && !canPostAnnouncements) ||
       (Boolean(activeChannel?.is_readonly) && !canPostAnnouncements));
+  const blockedByArchivedChannel = isGroup && Boolean(activeChannel?.is_archived);
   const blockedByChannelPermission =
     isGroup && !isMutedMember && !effectiveChannelPerms.send_messages;
-  const canSendInChannel = !isMutedMember && !blockedByAnnouncementsOnly && !blockedByChannelPermission;
+  const canSendInChannel =
+    !isMutedMember &&
+    !blockedByArchivedChannel &&
+    !blockedByAnnouncementsOnly &&
+    !blockedByChannelPermission;
+  const activeChannelNotifyLevel: ChannelNotifyLevel =
+    (activeChannel ? channelNotifyMap[activeChannel.id] : undefined) || 'all';
+  const inactiveWarningText = useMemo(() => {
+    if (!isGroup || !activeChannel || activeChannel.is_archived) return null;
+    const thresholdSec = Number(conversation.inactive_warning_seconds ?? 0);
+    if (!thresholdSec || thresholdSec <= 0) return null;
+    if (inactiveWarningDismissed[activeChannel.id]) return null;
+    const latestMsgTs = messages.reduce((max, m) => {
+      const ts = new Date(m.created_at).getTime();
+      return Number.isFinite(ts) && ts > max ? ts : max;
+    }, 0);
+    const channelTs = activeChannel.last_activity_at
+      ? new Date(activeChannel.last_activity_at).getTime()
+      : new Date(activeChannel.created_at).getTime();
+    const lastActiveMs = Math.max(latestMsgTs, Number.isFinite(channelTs) ? channelTs : 0);
+    if (!lastActiveMs) return null;
+    const elapsedSec = Math.floor((Date.now() - lastActiveMs) / 1000);
+    if (elapsedSec < thresholdSec) return null;
+    const mins = Math.floor(elapsedSec / 60);
+    const hrs = Math.floor(mins / 60);
+    const days = Math.floor(hrs / 24);
+    const span =
+      days >= 1
+        ? `${days}d`
+        : hrs >= 1
+        ? `${hrs}h`
+        : `${Math.max(1, mins)}m`;
+    return `This channel has been inactive for ${span}.`;
+  }, [
+    isGroup,
+    activeChannel,
+    conversation.inactive_warning_seconds,
+    inactiveWarningDismissed,
+    messages,
+  ]);
+  const mentionAutocompleteItems = useMemo(() => {
+    if (!isGroup) return [];
+    const match = draft.match(/(?:^|\s)@([^\s@]{0,32})$/);
+    if (!match) return [];
+    const query = (match[1] || '').toLowerCase();
+    const canMentionProtected =
+      isAdminBypass || Boolean(combinedRoleContext.merged.mention_everyone);
+
+    const items: Array<{
+      id: string;
+      kind: 'role' | 'everyone' | 'member';
+      label: string;
+      insertText: string;
+      subtitle: string;
+      color?: string | null;
+    }> = [];
+
+    if (canMentionProtected && ('everyone'.includes(query) || !query)) {
+      items.push({
+        id: 'mention-everyone',
+        kind: 'everyone',
+        label: '@everyone',
+        insertText: '@everyone ',
+        subtitle: 'Notify all channel members',
+      });
+    }
+
+    for (const r of effectiveGroupRoles) {
+      if (isEveryoneRole(r)) continue;
+      if (r.allow_mention === false && !canMentionProtected) continue;
+      if (query && !r.name.toLowerCase().includes(query) && !r.slug.toLowerCase().includes(query)) {
+        continue;
+      }
+      items.push({
+        id: `role-${r.id}`,
+        kind: 'role',
+        label: `@${r.name}`,
+        insertText: `@${r.name} `,
+        subtitle: r.allow_mention === false ? 'Role (admin override)' : 'Mention role',
+        color: r.color,
+      });
+    }
+
+    for (const m of conversation.members ?? []) {
+      if (m.user_id === currentUser.id) continue;
+      const uname = m.profile?.username || '';
+      const dname = m.nickname || m.profile?.display_name || uname || 'Member';
+      if (
+        query &&
+        !dname.toLowerCase().includes(query) &&
+        !uname.toLowerCase().includes(query)
+      ) {
+        continue;
+      }
+      const handle = uname || dname.replace(/\s+/g, '');
+      items.push({
+        id: `member-${m.user_id}`,
+        kind: 'member',
+        label: dname,
+        insertText: `@${handle} `,
+        subtitle: uname ? `@${uname}` : 'Member',
+      });
+    }
+
+    return items.slice(0, 8);
+  }, [
+    isGroup,
+    draft,
+    isAdminBypass,
+    combinedRoleContext.merged.mention_everyone,
+    effectiveGroupRoles,
+    conversation.members,
+    currentUser.id,
+  ]);
   const canAttachFiles = !isGroup || (canSendInChannel && effectiveChannelPerms.attach_files);
   const canSendGifs = !isGroup || (canSendInChannel && effectiveChannelPerms.send_gifs);
   const canUseStickers = !isGroup || (canSendInChannel && effectiveChannelPerms.use_stickers);
@@ -1159,6 +1411,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           >
             {channelIcon(ch)}
             <span className="truncate">{ch.name}</span>
+            {ch.is_archived && (
+              <span className="px-1.5 py-0.5 rounded bg-white/10 text-[9px] font-bold uppercase tracking-wider text-neutral-300 shrink-0">
+                Archived
+              </span>
+            )}
             {ch.is_private && !isActive && <Lock className="w-3.5 h-3.5 text-neutral-500 shrink-0" />}
             {isVoice && uniqueVoiceParticipants.length > 0 && (
               <span
@@ -1348,6 +1605,43 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           {groupChannels
             .filter((c) => !c.category_id || !categories.some((cat) => cat.id === c.category_id))
             .map((ch) => renderChannelRow(ch))}
+
+          {effectiveHideMuted && mutedHiddenChannels.length > 0 && (
+            <div className="pt-2 border-t border-white/[0.06] space-y-2">
+              <button
+                type="button"
+                onClick={() => setShowHiddenMuted((v) => !v)}
+                className="w-full px-2.5 py-2 rounded-xl bg-[#141417] border border-white/[0.07] hover:border-white/25 text-xs font-semibold text-neutral-400 hover:text-white flex items-center justify-between cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <BellOff className="w-3.5 h-3.5" />
+                  <span>Hidden Muted Channels ({mutedHiddenChannels.length})</span>
+                </span>
+                {showHiddenMuted ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+              </button>
+              {showHiddenMuted && (
+                <div className="space-y-1.5 opacity-85">
+                  {mutedHiddenChannels.map((ch) => (
+                    <div key={`hidden-muted-${ch.id}`} className="flex items-center gap-1.5">
+                      <div className="flex-1 min-w-0">{renderChannelRow(ch)}</div>
+                      <button
+                        type="button"
+                        disabled={savingChannelNotify}
+                        onClick={() => void handleSetChannelNotify(ch.id, { action: 'unmute' })}
+                        className="min-h-[38px] px-2.5 rounded-xl bg-[#18181D] border border-white/15 hover:border-white/40 text-[11px] font-semibold text-white shrink-0 cursor-pointer"
+                      >
+                        Unmute
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </>
       )}
     </div>
@@ -1580,6 +1874,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               peerConnectionStates={voicePeerStates}
               error={voiceError}
               canInvite={showSettingsButton || combinedRoleContext.merged.create_invites !== false}
+              speechAlertsConfig={conversation.speech_alerts_config ?? null}
+              userSpeechAlertsEnabled={myMember?.speech_alerts_enabled !== false}
+              onToggleSpeechAlertsOptOut={async (enabled) => {
+                await patchGroupMember(conversation.id, currentUser.id, {
+                  speech_alerts_enabled: enabled,
+                });
+                await onRefreshChannels?.();
+              }}
               onBack={() => setGroupView('sidebar')}
               onJoinVoice={() => onJoinVoice(resolvedVoiceCh.id)}
               onLeaveVoice={onLeaveVoice}
@@ -1688,11 +1990,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
             <button
               type="button"
-              aria-label={isGroup ? 'Open community profile' : undefined}
+              aria-label={isGroup && activeChannel ? 'Open channel details' : isGroup ? 'Open community profile' : undefined}
               onClick={() => {
                 if (!isGroup && effectivePeer) onOpenProfile(effectivePeer);
                 else if (isGroup) {
-                  if (onOpenCommunityOverview) onOpenCommunityOverview();
+                  if (activeChannel) setChannelDetailsOpen(true);
+                  else if (onOpenCommunityOverview) onOpenCommunityOverview();
                   else onOpenGroupSettings();
                 }
               }}
@@ -1877,6 +2180,89 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               </button>
             )}
 
+            {isGroup && activeChannel && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setChannelNotifyMenuOpen((v) => !v)}
+                  aria-label="Channel notification preferences"
+                  className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border transition-colors cursor-pointer press-scale ${
+                    activeChannelNotifyLevel === 'mute' || activeChannelNotifyLevel === 'nothing'
+                      ? 'bg-white text-black border-white'
+                      : 'bg-[#161618] text-[#A0A0A0] border-[#2C2C30] hover:bg-[#1E1E22] hover:text-white'
+                  }`}
+                >
+                  {activeChannelNotifyLevel === 'mute' || activeChannelNotifyLevel === 'nothing' ? (
+                    <BellOff className="w-4 h-4" />
+                  ) : (
+                    <Bell className="w-4 h-4" />
+                  )}
+                </button>
+                {channelNotifyMenuOpen && (
+                  <div
+                    role="menu"
+                    className="absolute end-0 mt-1.5 w-52 rounded-2xl bg-[#141418] border border-white/15 shadow-2xl p-1.5 z-40 space-y-0.5"
+                  >
+                    {(
+                      [
+                        { id: 'all', label: 'All Messages' },
+                        { id: 'mentions', label: 'Mentions Only' },
+                        { id: 'nothing', label: 'Nothing' },
+                        { id: 'mute', label: 'Mute Channel' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={savingChannelNotify}
+                        onClick={() => void handleSetChannelNotify(activeChannel.id, opt.id)}
+                        className={`w-full px-3 py-2 rounded-xl text-start text-xs font-semibold flex items-center justify-between cursor-pointer ${
+                          activeChannelNotifyLevel === opt.id
+                            ? 'bg-white text-black'
+                            : 'text-zinc-200 hover:bg-white/10'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {activeChannelNotifyLevel === opt.id && (
+                          <span className="text-[10px] font-bold">Active</span>
+                        )}
+                      </button>
+                    ))}
+                    {activeChannelNotifyLevel === 'mute' && (
+                      <button
+                        type="button"
+                        disabled={savingChannelNotify}
+                        onClick={() =>
+                          void handleSetChannelNotify(activeChannel.id, { action: 'unmute' })
+                        }
+                        className="w-full px-3 py-2 rounded-xl text-start text-xs font-semibold text-white bg-white/10 hover:bg-white/20 cursor-pointer mt-1"
+                      >
+                        Unmute (Restore Previous)
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isGroup && activeChannel && (
+              <button
+                type="button"
+                onClick={() =>
+                  setGroupReportTarget({
+                    targetType: 'channel',
+                    targetLabel: `#${activeChannel.name}`,
+                    targetChannelId: activeChannel.id,
+                  })
+                }
+                aria-label="Report channel"
+                title="Report channel"
+                className="hidden sm:flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl bg-[#161618] border border-[#2C2C30] text-[#A0A0A0] hover:bg-[#1E1E22] hover:text-red-400 cursor-pointer press-scale"
+              >
+                <Flag className="w-4 h-4" />
+              </button>
+            )}
+
             {showSettingsButton && (
               <button
                 type="button"
@@ -1889,6 +2275,27 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             )}
           </div>
         </header>
+
+      {inactiveWarningText && activeChannel && (
+        <div
+          role="status"
+          className="px-4 py-2 bg-[#16140F] border-b border-amber-400/25 text-xs text-amber-200 flex items-center justify-between gap-2 shrink-0"
+        >
+          <span className="flex items-center gap-2 min-w-0 truncate">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="truncate">{inactiveWarningText}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              setInactiveWarningDismissed((prev) => ({ ...prev, [activeChannel.id]: true }))
+            }
+            className="text-[11px] font-semibold text-amber-300 hover:text-white cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Search Bar */}
       <AnimatePresence>
@@ -2182,7 +2589,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 ) : (
                   <button
                     type="button"
-                    onClick={() => msg.sender && onOpenProfile(msg.sender)}
+                    onClick={() => {
+                      if (isGroup) setSelectedMemberUserId(msg.sender_id);
+                      else if (msg.sender) onOpenProfile(msg.sender);
+                    }}
                     className="self-start cursor-pointer shrink-0 px-0.5 pt-0.5"
                   >
                     <Avatar
@@ -2202,12 +2612,43 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     isOwn ? 'items-end' : 'items-start'
                   }`}
                 >
-                  <div className="flex flex-wrap items-center gap-2 mb-1 px-1 text-[11px] text-[#777777]">
-                    {!isOwn && (
-                      <span className="font-semibold text-white">
-                        {msg.sender?.display_name || title || 'Player'}
-                      </span>
-                    )}
+                  <div className="flex flex-wrap items-center gap-1.5 mb-1 px-1 text-[11px] text-[#777777]">
+                    {!isOwn && (() => {
+                      const senderMember = isGroup
+                        ? conversation.members?.find((m) => m.user_id === msg.sender_id)
+                        : undefined;
+                      const customRole =
+                        senderMember?.custom_role ||
+                        (senderMember?.custom_role_id
+                          ? groupRoles.find((r) => r.id === senderMember.custom_role_id)
+                          : undefined);
+                      const displaySenderName =
+                        senderMember?.nickname || msg.sender?.display_name || title || 'Player';
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isGroup) setSelectedMemberUserId(msg.sender_id);
+                              else if (msg.sender) onOpenProfile(msg.sender);
+                            }}
+                            className="font-semibold text-white hover:underline cursor-pointer"
+                          >
+                            {displaySenderName}
+                          </button>
+                          {isGroup && senderMember?.is_verified && (
+                            <VerifiedMemberBadge className="w-3.5 h-3.5" />
+                          )}
+                          {isGroup && senderMember && (customRole || senderMember.role !== 'member') && (
+                            <RoleBadge
+                              role={customRole}
+                              fallbackRole={senderMember.role}
+                              compact
+                            />
+                          )}
+                        </>
+                      );
+                    })()}
                     {isAnnouncementMsg && (
                       <span
                         className={`${
@@ -2312,11 +2753,18 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         {msg.attachment_url && isSafeMediaUrl(msg.attachment_url) && (
                           <div className="mb-2">
                             {msg.message_type === 'video' ? (
-                              <video
+                              <ChatVideoMessage
+                                message={msg}
                                 src={msg.attachment_url}
-                                controls
-                                preload="metadata"
-                                className="rounded-xl max-h-64 w-full bg-black"
+                                reducedMotion={reducedMotion}
+                                onForwardMessage={onForwardMessage}
+                                onOpenFullscreen={(payload) => {
+                                  if (onOpenFullscreenVideo) {
+                                    onOpenFullscreenVideo(payload);
+                                  } else {
+                                    onPreviewMedia(payload.url, msg.attachment_name || 'Video');
+                                  }
+                                }}
                               />
                             ) : msg.message_type === 'voice' ? (
                               <VoiceMessageBubble
@@ -2465,8 +2913,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         <div ref={bottomRef} />
       </div>
 
-      {/* Inline Report Modal Sheet */}
-      {reportingMsg && onReportMessage && (
+      {/* Inline Report Modal Sheet (DMs fallback only; Groups use rich ReportModal) */}
+      {!isGroup && reportingMsg && onReportMessage && (
         <div
           className={`px-4 py-3 bg-[#111111] border-t shrink-0 ${
             isGroup ? 'border-white/25' : 'border-[#DC2626]/50'
@@ -3063,6 +3511,37 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           </div>
         )}
 
+        {isGroup && mentionAutocompleteItems.length > 0 && (
+          <div
+            role="listbox"
+            aria-label="Mention suggestions"
+            className="mb-2 rounded-2xl border border-white/15 bg-[#0C0C0E] p-1.5 max-h-52 overflow-y-auto space-y-0.5"
+          >
+            {mentionAutocompleteItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setDraft((prev) =>
+                    prev.replace(/(^|\s)@([^\s@]{0,32})$/, `$1${item.insertText}`)
+                  );
+                }}
+                className="w-full px-3 py-2 rounded-xl hover:bg-white/10 text-start flex items-center justify-between gap-3 cursor-pointer"
+              >
+                <span
+                  className="text-xs font-semibold truncate"
+                  style={item.color ? { color: item.color } : undefined}
+                >
+                  {item.label}
+                </span>
+                <span className="text-[11px] text-neutral-400 truncate shrink-0">
+                  {item.subtitle}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+
         {isGroup && draft.startsWith('/') && onExecuteCommand && (
           <div className="mb-2 rounded-2xl border border-white/15 bg-[#0C0C0E] p-1.5 max-h-48 overflow-y-auto space-y-0.5">
             {SLASH_COMMANDS.filter((sc) =>
@@ -3094,6 +3573,28 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               You are muted until {new Date(myMember!.muted_until!).toLocaleString()}
               {myMember?.muted_reason ? ` · ${myMember.muted_reason}` : ''}
             </span>
+          </div>
+        ) : blockedByArchivedChannel && activeChannel ? (
+          <div className="min-h-[48px] px-4 py-2.5 rounded-2xl bg-[#151518] border border-[#303030] flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-300">
+            <div className="flex items-center gap-2 min-w-0">
+              <Archive className="w-4 h-4 text-neutral-400 shrink-0" />
+              <span>This channel is archived and read-only.</span>
+            </div>
+            {showSettingsButton && (
+              <button
+                type="button"
+                onClick={() => {
+                  void archiveGroupChannel(conversation.id, activeChannel.id, false)
+                    .then(() => onRefreshChannels?.())
+                    .catch((err) =>
+                      setSendError(extractApiErrorMessage(err, 'Unable to unarchive channel.'))
+                    );
+                }}
+                className="px-3 py-1.5 rounded-xl bg-white text-black text-xs font-bold cursor-pointer"
+              >
+                Unarchive
+              </button>
+            )}
           </div>
         ) : !canSendInChannel ? (
           <div className="min-h-[48px] px-4 py-2.5 rounded-2xl bg-[#151515] border border-[#303030] flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-300">
@@ -3579,6 +4080,72 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           streak={chatStreak}
           reducedMotion={reducedMotion}
           onClose={() => setStreakModalOpen(false)}
+        />
+      )}
+
+      {isGroup && activeChannel && (
+        <ChannelDetailsPage
+          open={channelDetailsOpen}
+          onClose={() => setChannelDetailsOpen(false)}
+          groupId={conversation.id}
+          channel={activeChannel}
+          categories={categories}
+          currentUser={currentUser}
+          reducedMotion={reducedMotion}
+          onJumpToMessage={(messageId) => {
+            setChannelDetailsOpen(false);
+            scrollToMessage(messageId);
+          }}
+          onPreviewMedia={onPreviewMedia}
+          onOpenFullscreenVideo={onOpenFullscreenVideo}
+          onTogglePinMessage={onTogglePinMessage}
+          onManageChannelPermissions={onManageChannelPermissions}
+          onRefreshChannels={onRefreshChannels}
+          onStartDm={onStartDm}
+          onOpenConversation={onOpenConversation}
+          onSendFriendRequest={onSendFriendRequest}
+          onBackInterceptChange={setChannelDetailsHasSubModal}
+        />
+      )}
+
+      {isGroup && selectedMemberUserId && (
+        <MemberProfilePanel
+          open={Boolean(selectedMemberUserId)}
+          onClose={() => setSelectedMemberUserId(null)}
+          groupId={conversation.id}
+          userId={selectedMemberUserId}
+          currentUser={currentUser}
+          reducedMotion={reducedMotion}
+          onStartDm={onStartDm}
+          onOpenConversation={onOpenConversation}
+          onSendFriendRequest={onSendFriendRequest}
+          onMemberUpdated={onRefreshChannels}
+        />
+      )}
+
+      {isGroup && (
+        <ReportModal
+          open={Boolean(groupReportTarget || reportingMsg)}
+          onClose={() => {
+            setGroupReportTarget(null);
+            setReportingMsg(null);
+          }}
+          groupId={conversation.id}
+          currentUserId={currentUser.id}
+          targetType={reportingMsg ? 'message' : groupReportTarget?.targetType || 'channel'}
+          targetLabel={
+            reportingMsg
+              ? `Message from ${reportingMsg.sender?.display_name || 'Member'}`
+              : groupReportTarget?.targetLabel
+          }
+          targetUserId={reportingMsg ? reportingMsg.sender_id : groupReportTarget?.targetUserId}
+          targetMessageId={reportingMsg ? reportingMsg.id : groupReportTarget?.targetMessageId}
+          targetChannelId={
+            reportingMsg
+              ? activeChannel?.id ?? null
+              : groupReportTarget?.targetChannelId
+          }
+          reducedMotion={reducedMotion}
         />
       )}
     </div>

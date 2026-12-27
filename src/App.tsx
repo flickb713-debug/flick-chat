@@ -3,6 +3,9 @@ import { AnimatePresence, motion } from 'motion/react';
 import { WifiOff } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { BottomNav } from './components/BottomNav';
+import { BrandLogo } from './components/BrandLogo';
+import type { VideoFullscreenLaunchPayload } from './components/ChatVideoMessage';
+import { FullscreenVideoPlayer } from './components/FullscreenVideoPlayer';
 import { HomeWorkspace } from './components/HomeWorkspace';
 import {
   InviteLandingPage,
@@ -65,6 +68,12 @@ const ShopView = lazy(() =>
 const CallOverlay = lazy(() =>
   import('./components/CallOverlay').then((m) => ({ default: m.CallOverlay }))
 );
+const ReportModal = lazy(() =>
+  import('./components/ReportModal').then((m) => ({ default: m.ReportModal }))
+);
+const ServerInviteView = lazy(() =>
+  import('./components/ServerInviteView').then((m) => ({ default: m.ServerInviteView }))
+);
 import { DEFAULT_AVATAR_DECORATIONS, DEFAULT_PROFILE_EFFECTS } from './data/shopCatalog';
 import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
 import {
@@ -76,7 +85,12 @@ import {
   subscribePushNotificationActions,
 } from './lib/capacitorBridge';
 import { logSafeStartupConfigDiagnostics } from './lib/configDiagnostics';
-import { firebaseAuth } from './lib/firebase';
+import {
+  canHideNativeSplash,
+  deriveAuthScreenView,
+  type AuthStatus,
+} from './lib/authStateMachine';
+import { firebaseAuth, waitForFirebaseAuthReady } from './lib/firebase';
 import {
   clearSupabaseBridgeToken,
   initializeSupabaseFromRuntime,
@@ -96,6 +110,7 @@ import type {
   AvatarDecoration,
   CommunityAnnouncement,
   Conversation,
+  DmMessageRequest,
   Friendship,
   GamingEvent,
   GroupCategory,
@@ -150,7 +165,12 @@ export default function App() {
   const { t } = useI18n();
   const isNativeGoogleBridgeRoute =
     typeof window !== 'undefined' && window.location.pathname === '/native-google-login';
-  const [authReady, setAuthReady] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatus>('INITIALIZING');
+  const [authRestoreError, setAuthRestoreError] = useState<string | null>(null);
+  const [isRetryingAuth, setIsRetryingAuth] = useState(false);
+  const authListenersAttachedRef = useRef(false);
+  const loadWorkspaceDataRef = useRef<(userId: string) => Promise<void>>(async () => {});
+  const authStatusRef = useRef<AuthStatus>('INITIALIZING');
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -168,12 +188,21 @@ export default function App() {
 
   const [sessionUserId, setSessionUserId] = useState<string | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
+  const profileRef = useRef<Profile | null>(null);
   const [pendingAuthSuccess, setPendingAuthSuccess] = useState(false);
   const pendingAuthSuccessRef = useRef(false);
   const [redirectSuccessKind, setRedirectSuccessKind] = useState<'login' | 'signup' | null>(null);
   const [redirectAuthError, setRedirectAuthError] = useState<string | null>(null);
   const [redirectPendingLink, setRedirectPendingLink] =
     useState<api.AuthAccountConflictError | null>(null);
+
+  useEffect(() => {
+    authStatusRef.current = authStatus;
+  }, [authStatus]);
+
+  useEffect(() => {
+    profileRef.current = profile;
+  }, [profile]);
 
   const [activeTab, setActiveTab] = useState<MainTab>(() =>
     parseTabFromPath(typeof window !== 'undefined' ? window.location.pathname : '/home')
@@ -192,12 +221,14 @@ export default function App() {
   const [activeChannelByConv, setActiveChannelByConv] = useState<Record<string, string | null>>({});
   const activeChannelByConvRef = useRef<Record<string, string | null>>({});
   const groupBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const videoBackHandlerRef = useRef<(() => boolean) | null>(null);
   const [messagesByConv, setMessagesByConv] = useState<Record<string, Message[]>>({});
   const [hasMoreByConv, setHasMoreByConv] = useState<Record<string, boolean>>({});
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [typingUsersByConv, setTypingUsersByConv] = useState<Record<string, string[]>>({});
   const [voiceByConv, setVoiceByConv] = useState<Record<string, VoiceParticipant[]>>({});
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [dmRequests, setDmRequests] = useState<DmMessageRequest[]>([]);
 
   // Voice Room Live Session
   const voiceSessionRef = useRef<VoiceRoomSession | null>(null);
@@ -230,6 +261,11 @@ export default function App() {
   const [groupSettingsInitialSection, setGroupSettingsInitialSection] =
     useState<GroupSettingsSectionId>('overview');
   const [communityOverviewGroupId, setCommunityOverviewGroupId] = useState<string | null>(null);
+  const [inviteGroupId, setInviteGroupId] = useState<string | null>(null);
+  const [overviewReportTarget, setOverviewReportTarget] = useState<{
+    groupId: string;
+    targetLabel: string;
+  } | null>(null);
   const [communityEventsGroupId, setCommunityEventsGroupId] = useState<string | null>(null);
   const [communityEventsInitialCreate, setCommunityEventsInitialCreate] = useState(false);
   const [groupCategoriesByConv, setGroupCategoriesByConv] = useState<
@@ -269,6 +305,8 @@ export default function App() {
   });
   const [forwardingMessage, setForwardingMessage] = useState<Message | null>(null);
   const [lightboxMedia, setLightboxMedia] = useState<{ url: string; alt: string } | null>(null);
+  const [videoPlayerSession, setVideoPlayerSession] =
+    useState<VideoFullscreenLaunchPayload | null>(null);
 
   const [globalNotice, setGlobalNotice] = useState<string | null>(null);
   const [coinCenterOpen, setCoinCenterOpen] = useState(false);
@@ -417,6 +455,13 @@ export default function App() {
         savePendingInviteToken(null);
         return true;
       }
+      if (videoPlayerSession) {
+        if (videoBackHandlerRef.current && videoBackHandlerRef.current()) {
+          return true;
+        }
+        setVideoPlayerSession(null);
+        return true;
+      }
       if (lightboxMedia) {
         setLightboxMedia(null);
         return true;
@@ -479,6 +524,7 @@ export default function App() {
     return () => cleanup();
   }, [
     inviteRouteToken,
+    videoPlayerSession,
     lightboxMedia,
     forwardingMessage,
     discoverCreateKind,
@@ -611,7 +657,13 @@ export default function App() {
       firebaseAuth?.currentUser
         ? api.fetchShopGiftsHistory().catch(() => null)
         : Promise.resolve(null),
-    ]).then(([discover, discoverGroups, shopRes, shardsRes, streaksRes, giftsRes]) => {
+      firebaseAuth?.currentUser
+        ? api.fetchDmMessageRequests().catch(() => null)
+        : Promise.resolve(null),
+    ]).then(([discover, discoverGroups, shopRes, shardsRes, streaksRes, giftsRes, dmReqRes]) => {
+      if (dmReqRes && Array.isArray(dmReqRes.incoming)) {
+        setDmRequests(dedupeById(dmReqRes.incoming));
+      }
       if (giftsRes && Array.isArray(giftsRes.gifts)) {
         setShopGifts(dedupeById(giftsRes.gifts));
       }
@@ -680,6 +732,73 @@ export default function App() {
     });
   }, []);
 
+  useEffect(() => {
+    loadWorkspaceDataRef.current = loadWorkspaceData;
+  }, [loadWorkspaceData]);
+
+  // Retry restoring the active Firebase user session without signing out or creating a new account.
+  const retryAuthRestore = useCallback(async () => {
+    if (!firebaseAuth) {
+      setAuthRestoreError(null);
+      setAuthStatus('UNAUTHENTICATED');
+      return;
+    }
+    setIsRetryingAuth(true);
+    setAuthRestoreError(null);
+    setAuthStatus('RESTORING_SESSION');
+    try {
+      await waitForFirebaseAuthReady();
+      const fbUser = firebaseAuth.currentUser;
+      if (!fbUser) {
+        clearSupabaseBridgeToken();
+        api.clearCachedProfile();
+        setSessionUserId(null);
+        setProfile(null);
+        setAuthStatus('UNAUTHENTICATED');
+        return;
+      }
+
+      const cachedProfile = api.readCachedProfile(fbUser.uid);
+      if (cachedProfile) {
+        setProfile(cachedProfile);
+        setSessionUserId(cachedProfile.id);
+      }
+
+      const supaOk = isSupabaseConfigured || (await initializeSupabaseFromRuntime());
+      if (!supaOk) {
+        if (cachedProfile) {
+          setAuthStatus('AUTHENTICATED');
+          setGlobalNotice('Unable to reach server configuration. Showing saved session.');
+        } else {
+          setAuthRestoreError('Unable to reach FLICK CHAT servers. Check your connection and retry.');
+          setAuthStatus('ERROR');
+        }
+        return;
+      }
+
+      const synced = await api.syncFirebaseSessionWithBackend(fbUser);
+      setProfile(synced.profile);
+      setSessionUserId(synced.profile.id);
+      setAuthRestoreError(null);
+      setAuthStatus('AUTHENTICATED');
+      if (!synced.hasAuthenticatedRoleClaim && synced.claimError) {
+        setGlobalNotice(synced.claimError);
+      }
+      await loadWorkspaceDataRef.current(synced.profile.id);
+    } catch (err) {
+      const formatted = api.formatWorkspaceAuthError(err, null);
+      if (profileRef.current) {
+        setGlobalNotice(formatted);
+        setAuthStatus('AUTHENTICATED');
+      } else {
+        setAuthRestoreError(formatted);
+        setAuthStatus('ERROR');
+      }
+    } finally {
+      setIsRetryingAuth(false);
+    }
+  }, []);
+
   // Bootstrap & Monitor Real Firebase Authentication State + Sync Verified Supabase Session
   useEffect(() => {
     let mounted = true;
@@ -691,21 +810,26 @@ export default function App() {
       return;
     }
 
-    const readySafetyTimer = window.setTimeout(() => {
-      if (mounted) setAuthReady(true);
-    }, 3500);
+    if (authListenersAttachedRef.current) {
+      return;
+    }
+    authListenersAttachedRef.current = true;
 
     const initAuth = async () => {
-      // Kick off runtime config hydration without blocking initial authReady render (eliminates 5s black screen)
+      // Kick off runtime config hydration concurrently without flashing AuthGate prematurely
       const runtimeReadyPromise = initializeSupabaseFromRuntime().then((ok) => {
         logSafeStartupConfigDiagnostics();
         return ok;
       });
 
       if (firebaseAuth) {
-        unsubscribeIdToken = onIdTokenChanged(firebaseAuth, async (fbUser) => {
+        const auth = firebaseAuth;
+        unsubscribeIdToken = onIdTokenChanged(auth, async (fbUser) => {
           if (!mounted) return;
           if (!fbUser) {
+            // Only clear bridge token when Firebase has finished initializing persistence
+            await waitForFirebaseAuthReady();
+            if (!mounted || auth.currentUser) return;
             clearSupabaseBridgeToken();
             return;
           }
@@ -719,70 +843,88 @@ export default function App() {
           }
         });
 
-        unsubscribeAuth = onAuthStateChanged(firebaseAuth, async (fbUser) => {
+        // Await initial persistence restoration before accepting any null auth callback
+        const authReadyPromise = waitForFirebaseAuthReady();
+
+        unsubscribeAuth = onAuthStateChanged(auth, async (fbUser) => {
           if (!mounted) return;
-          window.clearTimeout(readySafetyTimer);
 
           if (!fbUser) {
+            await authReadyPromise;
+            if (!mounted || auth.currentUser) return;
             clearSupabaseBridgeToken();
             api.clearCachedProfile();
             setSessionUserId(null);
             setProfile(null);
-            setAuthReady(true);
+            setAuthRestoreError(null);
+            setAuthStatus('UNAUTHENTICATED');
             return;
           }
 
           // When AuthGate is actively driving interactive login/signup, let AuthGate finish
           // syncing profile metadata and showing the cinematic checkmark before entering Home.
           if (pendingAuthSuccessRef.current) {
-            setAuthReady(true);
             return;
           }
 
+          setAuthRestoreError(null);
+
           // Immediately restore the verified UID-scoped display profile snapshot so returning
-          // users never flash back to the Login/Sign-Up screen while the backend refreshes.
+          // users open Home directly while the backend verifies/refreshes in the background.
           const cachedProfile = api.readCachedProfile(fbUser.uid);
           if (cachedProfile) {
             setProfile(cachedProfile);
             setSessionUserId(cachedProfile.id);
-            setAuthReady(true);
+            setAuthStatus('AUTHENTICATED');
+          } else {
+            setAuthStatus('RESTORING_SESSION');
           }
 
           await runtimeReadyPromise;
-          if (!mounted) return;
+          if (!mounted || pendingAuthSuccessRef.current) return;
 
           if (!isSupabaseConfigured) {
-            setAuthReady(true);
+            if (cachedProfile) {
+              setAuthStatus('AUTHENTICATED');
+              setGlobalNotice('Unable to reach server configuration. Showing saved session.');
+            } else {
+              setAuthRestoreError(
+                'Unable to connect to FLICK CHAT backend. Your session is preserved — please retry.'
+              );
+              setAuthStatus('ERROR');
+            }
             return;
           }
 
           let claimErrorNotice: string | null = null;
           try {
             const synced = await api.syncFirebaseSessionWithBackend(fbUser);
-            if (!mounted) return;
+            if (!mounted || pendingAuthSuccessRef.current) return;
             setProfile(synced.profile);
             setSessionUserId(synced.profile.id);
+            setAuthRestoreError(null);
+            setAuthStatus('AUTHENTICATED');
             if (!synced.hasAuthenticatedRoleClaim && synced.claimError) {
               claimErrorNotice = synced.claimError;
               setGlobalNotice(synced.claimError);
             }
-            await loadWorkspaceData(synced.profile.id);
+            await loadWorkspaceDataRef.current(synced.profile.id);
           } catch (err) {
-            if (mounted) {
-              const formatted = api.formatWorkspaceAuthError(err, claimErrorNotice);
-              console.error('[FLICK GoogleAuth] Backend session sync failed in onAuthStateChanged:', formatted);
-              setGlobalNotice(formatted);
-              if (!cachedProfile) {
-                setRedirectAuthError(formatted);
-              }
+            if (!mounted || pendingAuthSuccessRef.current) return;
+            const formatted = api.formatWorkspaceAuthError(err, claimErrorNotice);
+            console.error('[FLICK GoogleAuth] Backend session sync failed in onAuthStateChanged:', formatted);
+            setGlobalNotice(formatted);
+            if (cachedProfile || profileRef.current) {
+              setAuthStatus('AUTHENTICATED');
+            } else {
+              // Keep Firebase session intact and show Retry state — never flash Signup/Login!
+              setAuthRestoreError(formatted);
+              setAuthStatus('ERROR');
             }
-          } finally {
-            if (mounted) setAuthReady(true);
           }
         });
-      } else {
-        window.clearTimeout(readySafetyTimer);
-        if (mounted) setAuthReady(true);
+      } else if (mounted) {
+        setAuthStatus('UNAUTHENTICATED');
       }
 
       if (firebaseAuth) {
@@ -817,10 +959,12 @@ export default function App() {
               if (!mounted) return;
               setRedirectPendingLink(null);
               setRedirectAuthError(null);
+              setAuthRestoreError(null);
               setRedirectSuccessKind(completed.isNewUser ? 'signup' : 'login');
               setProfile(completed.profile);
               setSessionUserId(completed.profile.id);
-              await loadWorkspaceData(completed.profile.id);
+              setAuthStatus('AUTHENTICATED');
+              await loadWorkspaceDataRef.current(completed.profile.id);
             } catch (err) {
               if (!mounted) return;
               pendingAuthSuccessRef.current = false;
@@ -864,12 +1008,16 @@ export default function App() {
             if (!mounted) return;
             setProfile(synced.profile);
             setSessionUserId(synced.profile.id);
-            await loadWorkspaceData(synced.profile.id);
+            setAuthRestoreError(null);
+            setAuthStatus('AUTHENTICATED');
+            await loadWorkspaceDataRef.current(synced.profile.id);
           } catch (err) {
-            if (mounted) {
-              const formatted = api.formatWorkspaceAuthError(err, null);
-              setGlobalNotice(formatted);
-              setRedirectAuthError(formatted);
+            if (!mounted) return;
+            const formatted = api.formatWorkspaceAuthError(err, null);
+            setGlobalNotice(formatted);
+            if (!profileRef.current) {
+              setAuthRestoreError(formatted);
+              setAuthStatus('ERROR');
             }
           }
         }
@@ -880,12 +1028,12 @@ export default function App() {
 
     return () => {
       mounted = false;
-      window.clearTimeout(readySafetyTimer);
+      authListenersAttachedRef.current = false;
       unsubscribeAuth?.();
       unsubscribeIdToken?.();
       unsubscribeDeepLink?.();
     };
-  }, [isNativeGoogleBridgeRoute, loadWorkspaceData]);
+  }, [isNativeGoogleBridgeRoute]);
 
   // Select Conversation & Load Paginated Messages
   const handleSelectConversation = useCallback(
@@ -1302,6 +1450,20 @@ export default function App() {
     let stopPushActions = () => {};
     void subscribeAppResume(() => {
       void callManager.recoverPendingCalls(profile);
+      // Silently refresh Firebase ID token on Android WebView resume without flashing AuthGate
+      const currentFbUser = firebaseAuth?.currentUser;
+      if (currentFbUser && !pendingAuthSuccessRef.current) {
+        void currentFbUser
+          .getIdToken(false)
+          .then((token) => {
+            if (isFirebaseIdTokenValid(token, 5_000)) {
+              setSupabaseBridgeToken(token);
+            }
+          })
+          .catch(() => {
+            // Transient network error on resume must never destroy an existing session
+          });
+      }
     }).then((fn) => {
       stopResume = fn;
     });
@@ -1964,7 +2126,23 @@ export default function App() {
         conversationId: convId,
         channelId: voiceCh?.id ?? channelId ?? null,
         userId: profile.id,
-        onSpeakingChange: setIsSpeaking,
+        onSpeakingChange: (speaking) => {
+          setIsSpeaking(speaking);
+          setVoiceByConv((prev) => ({
+            ...prev,
+            [convId]: (prev[convId] ?? []).map((vp) =>
+              vp.user_id === profile.id ? { ...vp, is_speaking: speaking } : vp
+            ),
+          }));
+        },
+        onRemoteSpeakingChange: (peerId, speaking) => {
+          setVoiceByConv((prev) => ({
+            ...prev,
+            [convId]: (prev[convId] ?? []).map((vp) =>
+              vp.user_id === peerId ? { ...vp, is_speaking: speaking } : vp
+            ),
+          }));
+        },
         onPeerStateChange: (peerId, state) => {
           setVoicePeerStates((prev) => ({ ...prev, [peerId]: state }));
         },
@@ -2036,8 +2214,10 @@ export default function App() {
   }, []);
 
   const unreadNotificationsCount = useMemo(
-    () => notifications.filter((n) => !n.is_read).length,
-    [notifications]
+    () =>
+      notifications.filter((n) => !n.is_read).length +
+      dmRequests.filter((r) => r.status === 'pending').length,
+    [notifications, dmRequests]
   );
 
   const settingsGroup = useMemo(
@@ -2048,6 +2228,11 @@ export default function App() {
   const communityOverviewGroup = useMemo(
     () => conversations.find((c) => c.id === communityOverviewGroupId) ?? null,
     [conversations, communityOverviewGroupId]
+  );
+
+  const inviteGroup = useMemo(
+    () => conversations.find((c) => c.id === inviteGroupId) ?? null,
+    [conversations, inviteGroupId]
   );
 
   const communityEventsGroup = useMemo(
@@ -2217,10 +2402,10 @@ export default function App() {
   }, [refreshShardsState]);
 
   useEffect(() => {
-    if (authReady || isNativeGoogleBridgeRoute) {
+    if (canHideNativeSplash(authStatus, isNativeGoogleBridgeRoute)) {
       void hideNativeSplashScreen();
     }
-  }, [authReady, isNativeGoogleBridgeRoute]);
+  }, [authStatus, isNativeGoogleBridgeRoute]);
 
   if (isNativeGoogleBridgeRoute) {
     return <NativeGoogleLoginBridge />;
@@ -2243,11 +2428,70 @@ export default function App() {
     }
   }, [profile, activeTab]);
 
-  // Global centered circular monochrome loading indicator on #050505 startup (Phase 01.3)
-  if (!authReady || (!profile && !pendingAuthSuccess && !redirectAuthError && Boolean(firebaseAuth?.currentUser))) {
+  const authScreenView = deriveAuthScreenView({
+    status: authStatus,
+    hasProfile: Boolean(profile),
+    hasFirebaseUser: Boolean(firebaseAuth?.currentUser),
+    pendingAuthSuccess,
+    redirectAuthError,
+  });
+
+  // Global centered brand logo + circular monochrome loading indicator on #050505 startup (Phase 01.3)
+  if (authScreenView === 'splash') {
     return (
-      <div className="fixed inset-0 bg-[#050505] flex items-center justify-center">
-        <LoadingSpinner fullScreen size="lg" label="Loading FLICK CHAT" />
+      <div className="fixed inset-0 bg-[#050505] text-white flex flex-col items-center justify-center gap-6 p-6">
+        <BrandLogo size="lg" layout="stacked" />
+        <LoadingSpinner
+          size="md"
+          label="Loading FLICK CHAT"
+          reducedMotion={motionPrefs.reducedMotion}
+        />
+      </div>
+    );
+  }
+
+  // Recoverable session-restoration failure: keep existing Firebase session intact and never flash Signup/Login
+  if (authScreenView === 'error') {
+    return (
+      <div className="fixed inset-0 bg-[#050505] text-white flex flex-col items-center justify-center gap-6 p-6">
+        <BrandLogo size="lg" layout="stacked" />
+        <div className="w-full max-w-sm rounded-2xl border border-white/15 bg-[#0e0e0e] p-6 text-center space-y-4">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-white/5">
+            <WifiOff className="h-5 w-5 text-white/80" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-base font-semibold tracking-tight text-white">
+              Unable to restore your session
+            </h1>
+            <p className="text-xs leading-relaxed text-white/60">
+              {authRestoreError ||
+                'A network issue interrupted session verification. Your account is still signed in.'}
+            </p>
+          </div>
+          <div className="flex flex-col gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => void retryAuthRestore()}
+              disabled={isRetryingAuth}
+              className="w-full rounded-xl bg-white px-4 py-2.5 text-sm font-semibold text-black transition hover:bg-white/90 disabled:opacity-60"
+            >
+              {isRetryingAuth ? 'Reconnecting...' : 'Retry'}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await api.signOutAccount().catch(() => {});
+                setAuthRestoreError(null);
+                setProfile(null);
+                setSessionUserId(null);
+                setAuthStatus('UNAUTHENTICATED');
+              }}
+              className="w-full rounded-xl border border-white/15 bg-transparent px-4 py-2.5 text-sm font-medium text-white/75 transition hover:bg-white/5 hover:text-white"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
@@ -2264,7 +2508,7 @@ export default function App() {
     );
   }
 
-  if (!profile || pendingAuthSuccess) {
+  if (authScreenView === 'auth' || !profile || pendingAuthSuccess) {
     return (
       <AuthGate
         reducedMotion={motionPrefs.reducedMotion}
@@ -2281,6 +2525,7 @@ export default function App() {
           setRedirectSuccessKind(null);
           setRedirectAuthError(null);
           setRedirectPendingLink(null);
+          setAuthRestoreError(null);
           setInviteAuthPrompt(false);
 
           if (confirmedProfile) {
@@ -2289,6 +2534,7 @@ export default function App() {
             }
             setProfile(confirmedProfile);
             setSessionUserId(confirmedProfile.id);
+            setAuthStatus('AUTHENTICATED');
             try {
               await loadWorkspaceData(confirmedProfile.id);
             } catch (err) {
@@ -2305,13 +2551,17 @@ export default function App() {
                 const synced = await api.syncFirebaseSessionWithBackend(firebaseAuth.currentUser);
                 setProfile(synced.profile);
                 setSessionUserId(synced.profile.id);
+                setAuthStatus('AUTHENTICATED');
                 if (!synced.hasAuthenticatedRoleClaim && synced.claimError) {
                   claimErrorNotice = synced.claimError;
                   setGlobalNotice(synced.claimError);
                 }
                 await loadWorkspaceData(synced.profile.id);
               } catch (err) {
-                setGlobalNotice(api.formatWorkspaceAuthError(err, claimErrorNotice));
+                const formatted = api.formatWorkspaceAuthError(err, claimErrorNotice);
+                setGlobalNotice(formatted);
+                setAuthRestoreError(formatted);
+                setAuthStatus('ERROR');
               }
             }
           }
@@ -2573,11 +2823,11 @@ export default function App() {
                       const ws = await api.fetchGroupWorkspace(convId);
                       setGroupCategoriesByConv((prev) => ({
                         ...prev,
-                        [convId]: ws.categories ?? [],
+                        [convId]: dedupeById(ws.categories ?? []),
                       }));
                       setGroupOverridesByConv((prev) => ({
                         ...prev,
-                        [convId]: ws.permissionOverrides ?? [],
+                        [convId]: dedupeById(ws.permissionOverrides ?? []),
                       }));
                       setGlobalNotice(
                         `Synced ${category.name} permissions to ${res.syncedChannels} channel(s).`
@@ -2592,7 +2842,7 @@ export default function App() {
                       const ws = await api.fetchGroupWorkspace(convId);
                       setGroupCategoriesByConv((prev) => ({
                         ...prev,
-                        [convId]: ws.categories ?? [],
+                        [convId]: dedupeById(ws.categories ?? []),
                       }));
                       await loadWorkspaceData(profile.id);
                       setGlobalNotice(`Deleted category ${category.name}.`);
@@ -2612,7 +2862,7 @@ export default function App() {
                       const ws = await api.fetchGroupWorkspace(convId);
                       setGroupCategoriesByConv((prev) => ({
                         ...prev,
-                        [convId]: ws.categories ?? [],
+                        [convId]: dedupeById(ws.categories ?? []),
                       }));
                     } catch (err) {
                       setGlobalNotice(api.extractApiErrorMessage(err));
@@ -2729,6 +2979,7 @@ export default function App() {
                     if (profile) void loadWorkspaceData(profile.id).catch(() => {});
                   }}
                   onPreviewMedia={(url, alt) => setLightboxMedia({ url, alt })}
+                  onOpenFullscreenVideo={(payload) => setVideoPlayerSession(payload)}
                   onJoinPublicGroup={async (codeOrId) => {
                     const res = await api.joinGroupCommunity(codeOrId);
                     await loadWorkspaceData(profile.id);
@@ -2758,8 +3009,9 @@ export default function App() {
               >
                 <NotificationsView
                   notifications={notifications}
+                  dmRequests={dmRequests}
                   reducedMotion={motionPrefs.reducedMotion}
-                  loading={workspaceLoading && notifications.length === 0}
+                  loading={workspaceLoading && notifications.length === 0 && dmRequests.length === 0}
                   onMarkRead={async (id) => {
                     setNotifications((prev) =>
                       prev.map((n) => (n.id === id ? { ...n, is_read: true } : n))
@@ -2873,6 +3125,17 @@ export default function App() {
                       );
                     }
                   }}
+                  onRespondDmRequest={async (requestId, action) => {
+                    const res = await api.respondDmMessageRequest(requestId, action);
+                    setDmRequests((prev) => prev.filter((r) => r.id !== requestId));
+                    await loadWorkspaceData(profile.id);
+                    if (action === 'accept' && res.conversationId) {
+                      navigateToTab('home');
+                      await handleSelectConversation(res.conversationId);
+                    } else if (action === 'block') {
+                      setGlobalNotice('User blocked and message request removed.');
+                    }
+                  }}
                 />
               </motion.div>
             )}
@@ -2896,7 +3159,7 @@ export default function App() {
                     profile={profile}
                     catalog={shopCatalog}
                     profileEffectsCatalog={profileEffectsCatalog}
-                    coins={profile.coins ?? 1000}
+                    coins={profile.coins ?? 0}
                     ownedDecorationIds={ownedDecorationIds}
                     ownedProfileEffectIds={ownedProfileEffectIds}
                     equippedDecorationId={profile.equipped_decoration_id ?? null}
@@ -3013,7 +3276,7 @@ export default function App() {
                     motionPrefs={motionPrefs}
                     shopCatalog={shopCatalog}
                     profileEffectsCatalog={profileEffectsCatalog}
-                    coins={profile.coins ?? 1000}
+                    coins={profile.coins ?? 0}
                     ownedDecorationIds={ownedDecorationIds}
                     ownedDecorationRecords={ownedDecorationRecords}
                     equippedDecorationId={profile.equipped_decoration_id ?? null}
@@ -3104,6 +3367,8 @@ export default function App() {
                       setOwnedProfileEffectRecords([]);
                       setProfile(null);
                       setSessionUserId(null);
+                      setAuthRestoreError(null);
+                      setAuthStatus('UNAUTHENTICATED');
                     }}
                     onDeleteAccount={async () => {
                       callManager.cleanup();
@@ -3120,6 +3385,8 @@ export default function App() {
                       setOwnedProfileEffectRecords([]);
                       setProfile(null);
                       setSessionUserId(null);
+                      setAuthRestoreError(null);
+                      setAuthStatus('UNAUTHENTICATED');
                     }}
                     onSearchUsers={api.searchUsersByUsername}
                     onSendFriendRequest={async (targetUserId) => {
@@ -3306,7 +3573,7 @@ export default function App() {
                 if (Array.isArray(ws.categories)) {
                   setGroupCategoriesByConv((prev) => ({
                     ...prev,
-                    [settingsGroupId]: ws.categories ?? [],
+                    [settingsGroupId]: dedupeById(ws.categories ?? []),
                   }));
                 }
                 if (ws.myPermissions) {
@@ -3442,7 +3709,11 @@ export default function App() {
           hideMutedChannels={Boolean(hideMutedChannelsByConv[communityOverviewGroup.id])}
           onClose={() => setCommunityOverviewGroupId(null)}
           onBoost={() => handleBoostCommunity(communityOverviewGroup)}
-          onInvite={() => handleCopyInviteLink(communityOverviewGroup)}
+          onInvite={() => {
+            const targetId = communityOverviewGroup.id;
+            setCommunityOverviewGroupId(null);
+            setInviteGroupId(targetId);
+          }}
           onNotifications={() => {
             const targetId = communityOverviewGroup.id;
             setCommunityOverviewGroupId(null);
@@ -3502,16 +3773,10 @@ export default function App() {
             }
           }}
           onReportCommunity={() => {
-            void api
-              .submitReport({
-                reporterId: profile.id,
-                conversationId: communityOverviewGroup.id,
-                reason: 'Community reported from overview screen',
-              })
-              .then(() => setGlobalNotice('Community reported to moderation queue.'))
-              .catch((err) =>
-                setGlobalNotice(api.extractApiErrorMessage(err, 'Unable to submit report.'))
-              );
+            const targetId = communityOverviewGroup.id;
+            const targetName = communityOverviewGroup.name || 'Server';
+            setCommunityOverviewGroupId(null);
+            setOverviewReportTarget({ groupId: targetId, targetLabel: targetName });
           }}
           onOpenSecurity={() => {
             const targetId = communityOverviewGroup.id;
@@ -3520,6 +3785,39 @@ export default function App() {
             setSettingsGroupId(targetId);
           }}
         />
+        </Suspense>
+      )}
+
+      {inviteGroup && (
+        <div className="fixed inset-0 z-[92] bg-[#050505] light:bg-[#F5F5F7]">
+          <Suspense fallback={<FullViewSkeleton />}>
+            <ServerInviteView
+              group={inviteGroup}
+              friendships={friendships}
+              currentUserId={profile.id}
+              canCreateInvites={
+                inviteGroup.created_by === profile.id ||
+                inviteGroup.members?.find((m) => m.user_id === profile.id)?.role === 'owner' ||
+                groupPermissionsByConv[inviteGroup.id]?.invite_members !== false ||
+                Boolean(groupPermissionsByConv[inviteGroup.id]?.manage_invites)
+              }
+              onBack={() => setInviteGroupId(null)}
+            />
+          </Suspense>
+        </div>
+      )}
+
+      {overviewReportTarget && (
+        <Suspense fallback={null}>
+          <ReportModal
+            open={Boolean(overviewReportTarget)}
+            onClose={() => setOverviewReportTarget(null)}
+            groupId={overviewReportTarget.groupId}
+            currentUserId={profile.id}
+            targetType="group"
+            targetLabel={overviewReportTarget.targetLabel}
+            reducedMotion={motionPrefs.reducedMotion}
+          />
         </Suspense>
       )}
 
@@ -3610,6 +3908,17 @@ export default function App() {
 
       <MediaLightboxModal media={lightboxMedia} onClose={() => setLightboxMedia(null)} />
 
+      <FullscreenVideoPlayer
+        session={videoPlayerSession}
+        reducedMotion={motionPrefs.reducedMotion}
+        onClose={() => setVideoPlayerSession(null)}
+        onForward={(msg) => setForwardingMessage(msg)}
+        onNotice={(msg) => setGlobalNotice(msg)}
+        registerBackHandler={(fn) => {
+          videoBackHandlerRef.current = fn;
+        }}
+      />
+
       <Suspense fallback={null}>
         <CallOverlay session={callSession} currentUser={profile} />
       </Suspense>
@@ -3626,10 +3935,17 @@ export default function App() {
           >
             <Suspense fallback={<FullViewSkeleton />}>
             <CoinCenterView
-              currentBalance={profile.coins ?? 1000}
+              currentBalance={profile.coins ?? 0}
+              lastCoinClaimAt={lastCoinClaimAt ?? profile.last_coin_claim_at ?? null}
               reducedMotion={motionPrefs.reducedMotion}
               onBalanceUpdated={(nextBalance) => {
                 setProfile((prev) => (prev ? { ...prev, coins: nextBalance } : prev));
+              }}
+              onDailyClaimed={({ coins: nextBalance, lastCoinClaimAt: claimedAt }) => {
+                setLastCoinClaimAt(claimedAt);
+                setProfile((prev) =>
+                  prev ? { ...prev, coins: nextBalance, last_coin_claim_at: claimedAt } : prev
+                );
               }}
               onClose={() => setCoinCenterOpen(false)}
               onOpenShop={() => {
