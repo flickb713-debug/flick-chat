@@ -2,6 +2,8 @@ name: Build Signed Flick-chat.apk
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
@@ -14,6 +16,10 @@ on:
         description: 'Optional positive integer versionCode (defaults to github.run_number)'
         required: false
         type: string
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -228,16 +234,21 @@ jobs:
       - name: Build Signed Release Android APK & Play Console AAB
         env:
           ANDROID_VERSION_CODE: ${{ inputs.version_code || github.run_number }}
-          ANDROID_VERSION_NAME: ${{ inputs.version_name || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '1.0.2' }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name || '' }}
           ANDROID_KEYSTORE_PATH: ${{ env.ANDROID_KEYSTORE_PATH }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          # Strip optional leading 'v' from tag-derived version names
-          CLEAN_VERSION_NAME="${ANDROID_VERSION_NAME#v}"
-          export ANDROID_VERSION_NAME="$CLEAN_VERSION_NAME"
+          if [ -n "${INPUT_VERSION_NAME:-}" ]; then
+            RAW_VERSION_NAME="$INPUT_VERSION_NAME"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            RAW_VERSION_NAME="${GITHUB_REF_NAME:-1.0.2}"
+          else
+            RAW_VERSION_NAME="1.0.2"
+          fi
+          export ANDROID_VERSION_NAME="${RAW_VERSION_NAME#v}"
           chmod +x android/gradlew
           ./android/gradlew -p android clean assembleRelease bundleRelease --no-daemon --stacktrace
 
