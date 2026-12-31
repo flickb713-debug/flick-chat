@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { LoadingSpinner } from './LoadingSpinner';
+import { buildCanonicalInviteUrl } from '../lib/inviteLinks';
 import * as api from '../services/flickApi';
 import type { Conversation, Friendship, GroupInvite, Profile } from '../types/flick';
 
@@ -23,6 +24,7 @@ interface ServerInviteViewProps {
   currentUserId: string;
   canCreateInvites?: boolean;
   onBack: () => void;
+  onOpenConversation?: (conversationId: string) => void;
 }
 
 const EXPIRY_OPTIONS: Array<{ label: string; value: number | null }> = [
@@ -39,10 +41,7 @@ const MAX_USE_OPTIONS: Array<{ label: string; value: number | null }> = [
 ];
 
 function buildShareInviteUrl(token: string): string {
-  if (typeof window !== 'undefined' && /^https?:/i.test(window.location.origin)) {
-    return `${window.location.origin}/invite/${encodeURIComponent(token)}`;
-  }
-  return `https://flick-chat.ethiodeploy.app/invite/${encodeURIComponent(token)}`;
+  return buildCanonicalInviteUrl(token);
 }
 
 export const ServerInviteView: React.FC<ServerInviteViewProps> = ({
@@ -51,6 +50,7 @@ export const ServerInviteView: React.FC<ServerInviteViewProps> = ({
   currentUserId,
   canCreateInvites = true,
   onBack,
+  onOpenConversation,
 }) => {
   const [invites, setInvites] = useState<GroupInvite[]>([]);
   const [fallbackCode, setFallbackCode] = useState<string | null>(group.invite_code ?? null);
@@ -67,6 +67,7 @@ export const ServerInviteView: React.FC<ServerInviteViewProps> = ({
   const [friendSearch, setFriendSearch] = useState('');
   const [sendingToUserId, setSendingToUserId] = useState<string | null>(null);
   const [sentUserIds, setSentUserIds] = useState<Record<string, boolean>>({});
+  const [sentDmByUserId, setSentDmByUserId] = useState<Record<string, string>>({});
 
   const loadInvites = useCallback(async () => {
     setLoading(true);
@@ -189,12 +190,15 @@ export const ServerInviteView: React.FC<ServerInviteViewProps> = ({
     try {
       const res = await api.sendGroupFriendInvite(group.id, friend.id, activeToken || undefined);
       setSentUserIds((prev) => ({ ...prev, [friend.id]: true }));
+      if (res.dmConversationId) {
+        setSentDmByUserId((prev) => ({ ...prev, [friend.id]: res.dmConversationId! }));
+      }
       if (!activeToken && res.inviteToken) {
         setFallbackCode(res.inviteToken);
       }
     } catch (err) {
       const msg = api.extractApiErrorMessage(err, 'Could not send invitation.');
-      if (/already invited/i.test(msg)) {
+      if (/already invited|already sent/i.test(msg)) {
         setSentUserIds((prev) => ({ ...prev, [friend.id]: true }));
       }
       setActionError(msg);
@@ -472,10 +476,21 @@ export const ServerInviteView: React.FC<ServerInviteViewProps> = ({
                           Member
                         </span>
                       ) : isSent ? (
-                        <span className="px-3 py-1.5 rounded-xl bg-white/15 light:bg-black/15 text-[11px] font-bold text-white light:text-[#0A0A0A] inline-flex items-center gap-1 shrink-0">
-                          <Check className="w-3.5 h-3.5" />
-                          <span>Sent</span>
-                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="px-3 py-1.5 rounded-xl bg-white/15 light:bg-black/15 text-[11px] font-bold text-white light:text-[#0A0A0A] inline-flex items-center gap-1">
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Sent</span>
+                          </span>
+                          {sentDmByUserId[friend.id] && onOpenConversation && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenConversation(sentDmByUserId[friend.id]!)}
+                              className="min-h-[32px] px-2.5 rounded-xl bg-white text-black text-[11px] font-bold cursor-pointer hover:bg-neutral-200"
+                            >
+                              Open
+                            </button>
+                          )}
+                        </div>
                       ) : (
                         <button
                           type="button"

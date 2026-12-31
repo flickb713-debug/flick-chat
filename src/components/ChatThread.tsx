@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
@@ -8,13 +8,16 @@ import {
   ArrowRight,
   ArrowUp,
   BadgeCheck,
+  BarChart2,
   Bell,
   BellOff,
   CalendarDays,
   Camera,
+  Check,
   CheckCheck,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Download,
   FileText,
@@ -26,6 +29,7 @@ import {
   HeadphoneOff,
   Image as ImageIcon,
   Link2,
+  Loader2,
   Lock,
   Megaphone,
   Mic,
@@ -40,6 +44,7 @@ import {
   Radio,
   RefreshCw,
   Reply,
+  RotateCcw,
   Search,
   Send,
   Settings,
@@ -63,17 +68,50 @@ import { ChannelDetailsPage } from './ChannelDetailsPage';
 import { ChatMediaPicker, type MediaPickerTab } from './ChatMediaPicker';
 import { ChatStreakModal, StreakFlameBadge } from './ChatStreakModal';
 import { LoadingSpinner } from './LoadingSpinner';
+import { MediaAssetRenderer } from './MediaAssetRenderer';
 import { MemberProfilePanel } from './MemberProfilePanel';
-import { ReportModal } from './ReportModal';
-import { RoleBadge, VerifiedMemberBadge } from './RoleBadge';
-import { ServerInviteView } from './ServerInviteView';
+import { ProfileTagBadge } from './ProfileTagBadge';
+import { ServerIcon } from './ServerIcon';
+import { ServerInviteCard } from './ServerInviteCard';
+import { ServerTagBadge } from './ServerTagBadge';
+import { RoleBadge, StaffTeamBadge, VerifiedMemberBadge } from './RoleBadge';
 import { VoiceMessageBubble } from './VoiceMessageBubble';
 import {
   ChatVideoMessage,
   type VideoFullscreenLaunchPayload,
 } from './ChatVideoMessage';
 import { VoiceRoomView } from './VoiceRoomView';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
+
+const ReportModal = lazyWithRetry(() =>
+  import('./ReportModal').then((m) => ({ default: m.ReportModal }))
+);
+const ServerInviteView = lazyWithRetry(() =>
+  import('./ServerInviteView').then((m) => ({ default: m.ServerInviteView }))
+);
+const PollCard = lazyWithRetry(() =>
+  import('./polls/PollCard').then((m) => ({ default: m.PollCard }))
+);
+const CreatePollModal = lazyWithRetry(() =>
+  import('./polls/CreatePollModal').then((m) => ({ default: m.CreatePollModal }))
+);
+import { authApiFetch } from '../lib/authFetch';
 import { isNativeAndroid, pickNativeImageAsFile } from '../lib/capacitorBridge';
+import {
+  extractInviteTokensFromText,
+  isStandaloneInviteMessage,
+} from '../lib/inviteLinks';
+import {
+  buildExpressionLookupMap,
+  parseMessageExpressions,
+  type ExpressionLookupItem,
+} from '../lib/messageExpressions';
+import { MultiFileUploadManager, type MultiUploadSnapshot } from '../lib/multiFileUpload';
+import {
+  computeServerBoostProgress,
+  getEffectiveServerUploadLimitBytes,
+} from '../lib/serverBoostConfig';
+import { deriveMessageDeliveryStatus } from '../lib/realtimeMessaging';
 import { formatBytes, formatClockTime, formatDuration, isSafeMediaUrl } from '../lib/validation';
 import {
   revokeVoicePreviewUrl,
@@ -183,6 +221,7 @@ interface ChatThreadProps {
     voiceBlob?: { file: File; durationSeconds: number; waveformPeaks?: number[] } | null;
     channelId?: string | null;
   }) => Promise<void>;
+  onRetryMessage?: (message: Message) => Promise<void>;
   onEditMessage: (messageId: string, newContent: string) => Promise<void>;
   onDeleteMessage: (messageId: string) => Promise<void>;
   onToggleReaction: (messageId: string, emoji: string) => Promise<void>;
@@ -277,6 +316,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   onBack,
   onLoadOlder,
   onSendMessage,
+  onRetryMessage,
   onEditMessage,
   onDeleteMessage,
   onToggleReaction,
@@ -321,6 +361,13 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [attachmentPreview, setAttachmentPreview] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const uploadManagerRef = useRef<MultiFileUploadManager | null>(null);
+  if (!uploadManagerRef.current) {
+    uploadManagerRef.current = new MultiFileUploadManager();
+  }
+  const [uploadSnapshot, setUploadSnapshot] = useState<MultiUploadSnapshot>(() =>
+    uploadManagerRef.current!.getSnapshot()
+  );
   const [sendError, setSendError] = useState<string | null>(null);
   const [pinsOpen, setPinsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -353,6 +400,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [savingChannelNotify, setSavingChannelNotify] = useState(false);
   const [inactiveWarningDismissed, setInactiveWarningDismissed] = useState<Record<string, boolean>>({});
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
+  const [createPollOpen, setCreatePollOpen] = useState(false);
   const [chatBg, setChatBg] = useState<ChatBackgroundPref>(() => getChatBackground());
 
   useEffect(() => {
@@ -752,6 +800,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         use_stickers: true,
         manage_messages: false,
         create_threads: true,
+        create_polls: true,
         manage_channel: false,
         connect_voice: true,
         speak_voice: true,
@@ -905,8 +954,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const canAttachFiles = !isGroup || (canSendInChannel && effectiveChannelPerms.attach_files);
   const canSendGifs = !isGroup || (canSendInChannel && effectiveChannelPerms.send_gifs);
   const canUseStickers = !isGroup || (canSendInChannel && effectiveChannelPerms.use_stickers);
+  const canCreatePolls = !isGroup || (canSendInChannel && effectiveChannelPerms.create_polls !== false);
   const canRecordVoice = canAttachFiles;
-  const canOpenAttachmentMenu = canAttachFiles || canSendGifs || canUseStickers;
+  const canOpenAttachmentMenu = canAttachFiles || canSendGifs || canUseStickers || canCreatePolls;
   const canUseMediaPicker = !isGroup || (canSendInChannel && (canSendGifs || canUseStickers || combinedRoleContext.merged.use_emojis !== false));
 
   const initialPeer = useMemo(() => {
@@ -986,6 +1036,55 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   const effectivePeer = resolvedPeer ?? conversation.peer ?? null;
 
+  // Load server/DM custom expressions and refresh live when updated in settings
+  const [threadExpressions, setThreadExpressions] = useState<ExpressionLookupItem[]>([]);
+  useEffect(() => {
+    let active = true;
+    const loadExpressions = () => {
+      const endpoint = isGroup
+        ? `/api/groups/${encodeURIComponent(conversation.id)}/expressions`
+        : '/api/expressions/available-for-dm';
+      authApiFetch(endpoint)
+        .then(async (res) => {
+          if (!res.ok || !active) return;
+          const json = (await res.json().catch(() => ({}))) as {
+            expressions?: Array<{
+              id?: string;
+              name?: string | null;
+              kind?: string | null;
+              url?: string | null;
+              media_url?: string | null;
+              thumbnail_url?: string | null;
+            }>;
+          };
+          if (!active) return;
+          const items = Array.isArray(json.expressions) ? json.expressions : [];
+          const map = buildExpressionLookupMap(items);
+          setThreadExpressions(Array.from(map.values()));
+        })
+        .catch(() => {
+          // Keep existing state safely on transient failure
+        });
+    };
+    loadExpressions();
+    const onExpressionsUpdated = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ groupId?: string }>).detail;
+      if (!isGroup || !detail?.groupId || detail.groupId === conversation.id) {
+        loadExpressions();
+      }
+    };
+    window.addEventListener(APP_EVENTS.expressionsUpdated, onExpressionsUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener(APP_EVENTS.expressionsUpdated, onExpressionsUpdated);
+    };
+  }, [conversation.id, isGroup]);
+
+  const expressionLookup = useMemo(
+    () => buildExpressionLookupMap(threadExpressions),
+    [threadExpressions]
+  );
+
   const title = isGroup
     ? conversation.name || 'Squad Group'
     : effectivePeer?.display_name || effectivePeer?.username || '';
@@ -1044,8 +1143,47 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   }, [recordedVoice]);
 
   useEffect(() => {
+    const mgr = uploadManagerRef.current;
+    if (!mgr) return;
+    return mgr.subscribe(setUploadSnapshot);
+  }, []);
+
+  useEffect(() => {
+    const mgr = uploadManagerRef.current;
+    if (!mgr) return;
+    const isGroup = conversation.type === 'group';
+    const boostCap = isGroup
+      ? getEffectiveServerUploadLimitBytes(
+          conversation.activated_boost_level ?? 0,
+          shardsState?.effectiveTier ?? 'free'
+        )
+      : shardsState?.uploadLimitBytes;
+    const maxBytes =
+      isGroup && shardsState?.effectiveTier === 'free'
+        ? boostCap
+        : Math.max(shardsState?.uploadLimitBytes ?? 0, boostCap ?? 0) || shardsState?.uploadLimitBytes;
+    mgr.configure({
+      maxUploadBytes: maxBytes,
+      uploadTierLabel:
+        shardsState?.effectiveTier === 'shards'
+          ? 'Shards'
+          : shardsState?.effectiveTier === 'basic'
+          ? 'Shards Basic'
+          : isGroup && (conversation.activated_boost_level ?? 0) >= 2
+          ? `Boost Level ${conversation.activated_boost_level}`
+          : 'Free',
+    });
+  }, [
+    conversation.type,
+    conversation.activated_boost_level,
+    shardsState?.uploadLimitBytes,
+    shardsState?.effectiveTier,
+  ]);
+
+  useEffect(() => {
     setAttachmentMenuOpen(false);
     setCallMenuOpen(false);
+    uploadManagerRef.current?.clearAll();
     if (recordingControllerRef.current) {
       void recordingControllerRef.current.cancel();
       recordingControllerRef.current = null;
@@ -1280,10 +1418,29 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   };
 
+  const handleFilesSelected = (files: FileList | File[] | null) => {
+    if (!files || files.length === 0 || !uploadManagerRef.current) return;
+    setSendError(null);
+    const { rejected } = uploadManagerRef.current.addFiles(files);
+    if (rejected.length > 0) {
+      setSendError(
+        rejected
+          .slice(0, 3)
+          .map((r) => `${r.name}: ${r.reason}`)
+          .join(' · ')
+      );
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const mgr = uploadManagerRef.current;
+    const queuedItems = mgr
+      ? mgr.getSnapshot().items.filter((i) => i.status === 'queued' || i.status === 'failed')
+      : [];
+    const hasBatchFiles = queuedItems.length > 0;
     if (
-      (!draft.trim() && !attachment && !recordedVoice) ||
+      (!draft.trim() && !attachment && !hasBatchFiles && !recordedVoice) ||
       sending ||
       recording ||
       !canSendInChannel
@@ -1291,7 +1448,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       return;
     }
     // Functional slash command interception in communities
-    if (isGroup && draft.trim().startsWith('/') && !attachment && !recordedVoice && onExecuteCommand) {
+    if (
+      isGroup &&
+      draft.trim().startsWith('/') &&
+      !attachment &&
+      !hasBatchFiles &&
+      !recordedVoice &&
+      onExecuteCommand
+    ) {
       setSending(true);
       setSendError(null);
       setCommandNotice(null);
@@ -1311,15 +1475,47 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
     setSending(true);
     setSendError(null);
+    const msgType =
+      isGroup &&
+      ((isAnnouncement && canPostAnnouncements) ||
+        activeChannel?.channel_type === 'announcement')
+        ? 'announcement'
+        : 'text';
+    const targetChannel = activeChannel?.id ?? null;
+
     try {
+      if (hasBatchFiles && mgr) {
+        let usedCaption = false;
+        await mgr.startQueue(async (item, onProgress) => {
+          const itemCaption = !usedCaption ? draft : '';
+          usedCaption = true;
+          await onSendMessage({
+            content: itemCaption,
+            messageType: msgType,
+            replyToId: replyTo?.id ?? null,
+            attachmentFile: item.file,
+            onUploadProgress: onProgress,
+            channelId: targetChannel,
+          });
+        });
+        const afterSnap = mgr.getSnapshot();
+        if (afterSnap.failedCount === 0) {
+          mgr.clearCompleted();
+          setDraft('');
+          setReplyTo(null);
+          setIsAnnouncement(false);
+          setEmojiOpen(false);
+        } else {
+          setSendError(
+            `${afterSnap.failedCount} attachment${afterSnap.failedCount === 1 ? '' : 's'} failed. Retry or remove failed items.`
+          );
+        }
+        return;
+      }
+
       await onSendMessage({
         content: draft,
-        messageType:
-          isGroup &&
-          ((isAnnouncement && canPostAnnouncements) ||
-            activeChannel?.channel_type === 'announcement')
-            ? 'announcement'
-            : 'text',
+        messageType: msgType,
         replyToId: replyTo?.id ?? null,
         attachmentFile: attachment,
         onUploadProgress: (pct) => setUploadProgress(pct),
@@ -1330,7 +1526,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               waveformPeaks: recordedVoice.peaks,
             }
           : null,
-        channelId: activeChannel?.id ?? null,
+        channelId: targetChannel,
       });
       setDraft('');
       setReplyTo(null);
@@ -1350,7 +1546,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const handleNativeCamera = async () => {
     try {
       const file = await pickNativeImageAsFile();
-      if (file) setAttachment(file);
+      if (file) handleFilesSelected([file]);
     } catch (err) {
       setSendError(extractApiErrorMessage(err, 'Unable to access camera/gallery.'));
     }
@@ -1383,10 +1579,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       (attachment.type.startsWith('video/') || /\.(mp4|m4v|webm|mov)$/i.test(attachment.name))
   );
 
-  const boostLevel = conversation.boost_level ?? 0;
-  const boostCount = conversation.boost_count ?? 0;
-  const boostTarget = boostLevel >= 2 ? 14 : boostLevel >= 1 ? 7 : 2;
-  const boostProgressPct = Math.min(100, Math.round((boostCount / boostTarget) * 100));
+  const boostCount = Math.max(0, Number(conversation.boost_count ?? 0));
+  const boostProgress = computeServerBoostProgress(boostCount, conversation.activated_boost_level);
+  const boostLevel = boostProgress.activatedLevel;
+  const boostTarget = boostProgress.requiredForNext;
+  const boostProgressPct = boostProgress.progressPercent;
 
   const renderChannelRow = (ch: GroupChannel) => {
     const isVoice = ch.channel_type === 'voice';
@@ -1647,11 +1844,24 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     </div>
   );
 
+  const triggerOpenServerBoosts = () => {
+    if (onBoostCommunity) {
+      void onBoostCommunity();
+    } else {
+      onOpenGroupSettings('boost');
+    }
+  };
+
   const renderQuickActionsGrid = (compact = false) => (
     <div className="grid grid-cols-4 gap-1.5">
       <button
         type="button"
-        onClick={() => void onBoostCommunity?.()}
+        data-testid="server-sidebar-boost-btn"
+        aria-label="Server Boosts"
+        onClick={(e) => {
+          e.stopPropagation();
+          triggerOpenServerBoosts();
+        }}
         className={`${
           compact ? 'py-2 px-1' : 'py-2.5 px-1.5'
         } rounded-[14px] bg-white text-black hover:bg-[#E5E5E5] flex flex-col items-center justify-center gap-1 cursor-pointer press-scale transition-colors`}
@@ -1719,6 +1929,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               <img
                 src={conversation.banner_url!}
                 alt={`${title} banner`}
+                loading="lazy"
+                decoding="async"
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover opacity-70"
               />
@@ -1766,21 +1978,31 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
             {/* Boost Progress Bar + Quick Actions */}
             <div className="rounded-2xl bg-[#161618] border border-white/[0.09] p-3 space-y-2.5">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-semibold text-white flex items-center gap-1.5">
-                  <Zap className="w-3.5 h-3.5 text-white" />
-                  Level {boostLevel}
-                </span>
-                <span className="text-[#A0A0A0] font-mono-tabular">
-                  {boostCount}/{boostTarget} boosts
-                </span>
-              </div>
-              <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
-                <div
-                  className="h-full bg-white rounded-full transition-all"
-                  style={{ width: `${boostProgressPct}%` }}
-                />
-              </div>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  triggerOpenServerBoosts();
+                }}
+                aria-label={`Open Server Boosts (Level ${boostLevel}, ${boostCount} of ${boostTarget} boosts)`}
+                className="w-full text-left space-y-2 rounded-xl hover:opacity-90 transition-opacity cursor-pointer"
+              >
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-white flex items-center gap-1.5">
+                    <Zap className="w-3.5 h-3.5 text-white" />
+                    Level {boostLevel}
+                  </span>
+                  <span className="text-[#A0A0A0] font-mono-tabular">
+                    {boostCount}/{boostTarget} boosts · {boostProgressPct}%
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-white rounded-full transition-all duration-500 ease-out"
+                    style={{ width: `${boostProgressPct}%` }}
+                  />
+                </div>
+              </button>
               {renderQuickActionsGrid(true)}
             </div>
           </div>
@@ -1826,13 +2048,16 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       {/* Dedicated Server Invite Screen (Phase 05) */}
       {isGroup && groupView === 'invite' && (
         <div className="flex flex-1 min-w-0 h-full">
-          <ServerInviteView
-            group={conversation}
-            friendships={friendships}
-            currentUserId={currentUser.id}
-            canCreateInvites={showSettingsButton || combinedRoleContext.merged.create_invites !== false}
-            onBack={() => setGroupView('sidebar')}
-          />
+          <Suspense fallback={null}>
+            <ServerInviteView
+              group={conversation}
+              friendships={friendships}
+              currentUserId={currentUser.id}
+              canCreateInvites={showSettingsButton || combinedRoleContext.merged.create_invites !== false}
+              onBack={() => setGroupView('sidebar')}
+              onOpenConversation={onOpenConversation}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -1859,6 +2084,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         return (
           <div className="flex flex-1 min-w-0 h-full">
             <VoiceRoomView
+              groupId={conversation.id}
+              activatedBoostLevel={conversation.activated_boost_level ?? 0}
+              voiceBitrateKbps={conversation.voice_bitrate_kbps ?? 64}
+              hdStreaming={Boolean(conversation.hd_streaming_enabled)}
               channel={resolvedVoiceCh}
               groupName={title || 'Server'}
               currentUser={currentUser}
@@ -2004,8 +2233,19 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               {loadingPeer && !effectivePeer ? (
                 <div className="w-10 h-10 rounded-full fc-skeleton border border-white/[0.08] shrink-0" />
               ) : isGroup ? (
-                <div className="w-10 h-10 rounded-2xl bg-[#161618] border border-[#2C2C30] flex items-center justify-center text-white shrink-0">
-                  {activeChannel ? channelIcon(activeChannel) : <Hash className="w-4 h-4" />}
+                <div className="w-10 h-10 rounded-2xl bg-[#161618] border border-[#2C2C30] flex items-center justify-center text-white shrink-0 overflow-hidden">
+                  {activeChannel ? (
+                    channelIcon(activeChannel)
+                  ) : conversation.icon_url ? (
+                    <ServerIcon
+                      serverId={conversation.id}
+                      serverName={title}
+                      customIconUrl={conversation.icon_url}
+                      className="w-full h-full flex items-center justify-center p-1"
+                    />
+                  ) : (
+                    <Hash className="w-4 h-4" />
+                  )}
                 </div>
               ) : (
                 <Avatar
@@ -2030,16 +2270,34 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                       <h2 className="font-display text-base sm:text-lg font-bold text-white truncate group-hover:text-neutral-300 transition-colors">
                         {isGroup ? (activeChannel ? activeChannel.name : title) : title}
                       </h2>
-                      {isGroup && conversation.is_verified && (
+                      {!isGroup && (
+                        <>
+                          <StaffTeamBadge
+                            isStaff={effectivePeer?.is_staff}
+                            label={effectivePeer?.staff_badge_label}
+                            compact
+                          />
+                          <ProfileTagBadge profile={effectivePeer} compact />
+                        </>
+                      )}
+                      {isGroup && !activeChannel && conversation.is_verified && (
                         <BadgeCheck
                           aria-label="Verified community"
                           className="w-4 h-4 text-white shrink-0"
                         />
                       )}
-                      {isGroup && conversation.server_tag && (
-                        <span className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-white/10 border border-white/15 text-[9px] font-bold tracking-wider text-white shrink-0">
-                          {conversation.server_tag}
-                        </span>
+                      {isGroup && !activeChannel && conversation.server_tag && (
+                        <ServerTagBadge
+                          serverId={conversation.id}
+                          serverName={title}
+                          label={conversation.server_tag}
+                          iconKey={conversation.server_tag_icon_key}
+                          iconUrl={conversation.server_tag_icon_url}
+                          bgColor={conversation.server_tag_bg_color}
+                          textColor={conversation.server_tag_text_color}
+                          sizeConfig={conversation.server_tag_size_config}
+                          className="hidden sm:inline-flex"
+                        />
                       )}
                     </div>
                     {isPrivateDm ? (
@@ -2071,10 +2329,28 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         </span>
                       </div>
                     ) : (
-                      <p className="text-[11px] sm:text-xs text-neutral-400 font-mono-tabular truncate">
-                        {title} · {subtitle}
+                      <p className="text-[11px] sm:text-xs text-neutral-400 font-mono-tabular truncate flex items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <span className="truncate">{title}</span>
+                          {activeChannel && conversation.server_tag && (
+                            <ServerTagBadge
+                              serverId={conversation.id}
+                              serverName={title}
+                              label={conversation.server_tag}
+                              iconKey={conversation.server_tag_icon_key}
+                              iconUrl={conversation.server_tag_icon_url}
+                              bgColor={conversation.server_tag_bg_color}
+                              textColor={conversation.server_tag_text_color}
+                              sizeConfig={conversation.server_tag_size_config}
+                              className={`hidden sm:inline-flex ${
+                                conversation.server_tag_size_config ? '' : '!text-[9px] !py-[1px] !px-1'
+                              }`}
+                            />
+                          )}
+                        </span>
+                        <span className="shrink-0">· {subtitle}</span>
                         {activeChannel?.description ? (
-                          <span className="hidden sm:inline"> · {activeChannel.description}</span>
+                          <span className="hidden sm:inline truncate">· {activeChannel.description}</span>
                         ) : null}
                       </p>
                     )}
@@ -2110,6 +2386,23 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               >
                 <Phone className="w-4 h-4" />
                 <Plus className="w-3 h-3 -ml-0.5 -mt-2 text-[#DC2626] bg-white rounded-full p-[1px]" />
+              </button>
+            )}
+
+            {isGroup && (
+              <button
+                type="button"
+                data-testid="server-header-boost-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  triggerOpenServerBoosts();
+                }}
+                aria-label="Open Server Boosts"
+                title="Server Boosts"
+                className="min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl bg-white text-black hover:bg-[#E5E5E5] text-xs font-bold transition-colors cursor-pointer press-scale whitespace-nowrap"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Server Boost</span>
               </button>
             )}
 
@@ -2548,6 +2841,41 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               );
             }
 
+            if (msg.message_type === 'poll' && (msg.poll_id || msg.poll?.id)) {
+              const isOwnPoll = msg.sender_id === currentUser.id;
+              return (
+                <div
+                  key={msg.id}
+                  data-message-id={msg.id}
+                  className={`flex gap-2.5 ${isOwnPoll ? 'flex-row-reverse' : 'flex-row'}`}
+                >
+                  <div className="self-start shrink-0 px-0.5 pt-0.5">
+                    <Avatar
+                      src={isOwnPoll ? currentUser.avatar_url : msg.sender?.avatar_url}
+                      name={isOwnPoll ? currentUser.display_name : msg.sender?.display_name || 'Member'}
+                      size="xs"
+                      shape="circle"
+                      decorationId={isOwnPoll ? currentUser.equipped_decoration_id : msg.sender?.equipped_decoration_id}
+                    />
+                  </div>
+                  <div className={`min-w-0 flex-1 flex flex-col ${isOwnPoll ? 'items-end' : 'items-start'}`}>
+                    <div className="mb-1 flex items-center gap-2 text-[11px] text-white/60">
+                      <span className="font-semibold text-white/85">
+                        {isOwnPoll ? currentUser.display_name : msg.sender?.display_name || 'Member'}
+                      </span>
+                      <span className="font-mono-tabular">{formatClockTime(msg.created_at)}</span>
+                    </div>
+                    <Suspense fallback={null}>
+                      <PollCard
+                        pollId={msg.poll_id || msg.poll?.id}
+                        initialPoll={msg.poll ?? null}
+                      />
+                    </Suspense>
+                  </div>
+                </div>
+              );
+            }
+
             const isOwn = msg.sender_id === currentUser.id;
             const isDeleted = Boolean(msg.deleted_at);
             const isAnnouncementMsg = msg.message_type === 'announcement';
@@ -2636,6 +2964,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                           >
                             {displaySenderName}
                           </button>
+                          <StaffTeamBadge
+                            isStaff={msg.sender?.is_staff}
+                            label={msg.sender?.staff_badge_label}
+                            compact
+                          />
+                          <ProfileTagBadge profile={msg.sender} compact />
                           {isGroup && senderMember?.is_verified && (
                             <VerifiedMemberBadge className="w-3.5 h-3.5" />
                           )}
@@ -2806,34 +3140,42 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                                 </div>
                                 <Download className="w-4 h-4 text-white shrink-0" />
                               </a>
-                            ) : msg.message_type === 'gif' || msg.message_type === 'sticker' ? (
+                            ) : msg.message_type === 'sticker' ? (
                               <button
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   onPreviewMedia(
                                     msg.attachment_url!,
-                                    msg.attachment_name ||
-                                      (msg.message_type === 'sticker' ? 'Sticker' : 'GIF')
+                                    msg.attachment_name || 'Sticker'
                                   );
                                 }}
-                                className={`block cursor-pointer overflow-hidden rounded-2xl ${
-                                  msg.message_type === 'sticker' ? 'bg-transparent max-w-[160px]' : 'max-w-[260px]'
-                                }`}
+                                className="block cursor-pointer overflow-hidden rounded-2xl bg-transparent max-w-[160px]"
                               >
-                                <img
+                                <MediaAssetRenderer
                                   src={msg.attachment_url}
-                                  alt={
-                                    msg.attachment_name ||
-                                    (msg.message_type === 'sticker' ? 'Sticker' : 'GIF')
-                                  }
-                                  referrerPolicy="no-referrer"
-                                  loading="lazy"
-                                  className={`w-full h-auto ${
-                                    msg.message_type === 'sticker'
-                                      ? 'max-h-40 object-contain'
-                                      : 'max-h-60 object-cover rounded-2xl'
-                                  }`}
+                                  alt={msg.attachment_name || 'Sticker'}
+                                  kind="sticker"
+                                  className="w-32 h-32 inline-flex bg-transparent"
+                                />
+                              </button>
+                            ) : msg.message_type === 'gif' ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onPreviewMedia(
+                                    msg.attachment_url!,
+                                    msg.attachment_name || 'GIF'
+                                  );
+                                }}
+                                className="block cursor-pointer overflow-hidden rounded-2xl max-w-[260px]"
+                              >
+                                <MediaAssetRenderer
+                                  src={msg.attachment_url}
+                                  alt={msg.attachment_name || 'GIF'}
+                                  kind="attachment"
+                                  className="w-full max-w-[260px] max-h-60 inline-flex rounded-2xl overflow-hidden"
                                 />
                               </button>
                             ) : (
@@ -2851,6 +3193,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                                 <img
                                   src={msg.attachment_url}
                                   alt={msg.attachment_name || 'Attachment'}
+                                  loading="lazy"
+                                  decoding="async"
                                   referrerPolicy="no-referrer"
                                   className="max-h-64 w-auto object-cover rounded-xl"
                                 />
@@ -2859,29 +3203,162 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                           </div>
                         )}
 
-                        {msg.content && (
-                          <p className="whitespace-pre-wrap break-words">{msg.content}</p>
-                        )}
+                        {msg.content && (() => {
+                          const inviteTokens = extractInviteTokensFromText(msg.content);
+                          const standaloneInvite = isStandaloneInviteMessage(msg.content, inviteTokens);
+                          const parsed = parseMessageExpressions(msg.content, expressionLookup);
+
+                          const inviteCardsNode =
+                            inviteTokens.length > 0 ? (
+                              <div className={standaloneInvite ? 'space-y-2' : 'mt-2.5 space-y-2'}>
+                                {inviteTokens.map((tok) => (
+                                  <ServerInviteCard
+                                    key={`${msg.id}-inv-${tok}`}
+                                    token={tok}
+                                    onJoinedServer={(joinedGroupId) => {
+                                      if (onOpenConversation) {
+                                        onOpenConversation(joinedGroupId);
+                                      }
+                                    }}
+                                  />
+                                ))}
+                              </div>
+                            ) : null;
+
+                          if (standaloneInvite && inviteCardsNode) {
+                            return inviteCardsNode;
+                          }
+
+                          if (parsed.expressionCount === 0) {
+                            return (
+                              <>
+                                <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+                                {inviteCardsNode}
+                              </>
+                            );
+                          }
+                          if (parsed.isStandaloneSticker) {
+                            const stickerToken = parsed.tokens[0];
+                            if (stickerToken && stickerToken.type === 'sticker') {
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onPreviewMedia(stickerToken.item.url, stickerToken.name);
+                                  }}
+                                  className="block cursor-pointer overflow-hidden rounded-2xl bg-transparent"
+                                >
+                                  <MediaAssetRenderer
+                                    src={stickerToken.item.url}
+                                    alt={stickerToken.name}
+                                    kind="sticker"
+                                    className="w-32 h-32 inline-flex bg-transparent"
+                                  />
+                                </button>
+                              );
+                            }
+                          }
+                          const largeEmoji = parsed.isOnlyExpressions && parsed.expressionCount <= 3;
+                          return (
+                            <>
+                              <p className="whitespace-pre-wrap break-words leading-relaxed">
+                                {parsed.tokens.map((tok, idx) => {
+                                  if (tok.type === 'text') {
+                                    return <React.Fragment key={idx}>{tok.value}</React.Fragment>;
+                                  }
+                                  if (tok.type === 'sticker') {
+                                    return (
+                                      <MediaAssetRenderer
+                                        key={`${tok.item.id}-${idx}`}
+                                        src={tok.item.url}
+                                        alt={`:${tok.name}:`}
+                                        kind="sticker"
+                                        className="w-24 h-24 inline-flex align-middle mx-0.5 bg-transparent"
+                                      />
+                                    );
+                                  }
+                                  return (
+                                    <MediaAssetRenderer
+                                      key={`${tok.item.id}-${idx}`}
+                                      src={tok.item.thumbnail_url || tok.item.url}
+                                      alt={`:${tok.name}:`}
+                                      kind="emoji"
+                                      fallbackLabel={`:${tok.name}:`}
+                                      className={
+                                        largeEmoji
+                                          ? 'w-10 h-10 inline-flex align-middle mx-0.5'
+                                          : 'w-6 h-6 inline-flex align-middle mx-0.5 -mt-0.5'
+                                      }
+                                    />
+                                  );
+                                })}
+                              </p>
+                              {inviteCardsNode}
+                            </>
+                          );
+                        })()}
                       </>
                     )}
                   </div>
 
-                  {/* Per-message Seen Indicator (directly beneath outgoing bubble, aligned right) */}
-                  {isOwn && !isDeleted && seenState.seen && (
-                    <div
-                      data-testid="message-seen-indicator"
-                      aria-label="Seen"
-                      title={
-                        seenState.seenAt
-                          ? `Seen at ${formatClockTime(seenState.seenAt)}`
-                          : 'Seen'
-                      }
-                      className="mt-1 mr-1 flex items-center justify-end gap-1 text-[10px] font-medium text-[#60A5FA]/90 leading-none select-none"
-                    >
-                      <span>Seen</span>
-                      <CheckCheck className="w-3 h-3 text-[#60A5FA]" aria-hidden="true" />
-                    </div>
-                  )}
+                  {/* Outgoing Message Delivery & Read Status Indicator */}
+                  {isOwn && !isDeleted && (() => {
+                    const delivery = seenState.seen
+                      ? 'read'
+                      : deriveMessageDeliveryStatus(msg, currentUser.id);
+                    if (delivery === 'read') {
+                      return (
+                        <div
+                          data-testid="message-seen-indicator"
+                          aria-label="Seen"
+                          title={
+                            seenState.seenAt
+                              ? `Seen at ${formatClockTime(seenState.seenAt)}`
+                              : 'Seen'
+                          }
+                          className="mt-1 mr-1 flex items-center justify-end gap-1 text-[10px] font-medium text-[#60A5FA]/90 leading-none select-none"
+                        >
+                          <span>Seen</span>
+                          <CheckCheck className="w-3 h-3 text-[#60A5FA]" aria-hidden="true" />
+                        </div>
+                      );
+                    }
+                    if (delivery === 'failed') {
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => void onRetryMessage?.(msg)}
+                          className="mt-1 mr-1 flex items-center justify-end gap-1 text-[10px] font-semibold text-[#F87171] hover:text-[#FCA5A5] leading-none cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Failed · Retry</span>
+                        </button>
+                      );
+                    }
+                    if (delivery === 'sending') {
+                      return (
+                        <div className="mt-1 mr-1 flex items-center justify-end gap-1 text-[10px] text-[#9CA3AF] leading-none select-none">
+                          <Clock className="w-3 h-3" aria-hidden="true" />
+                          <span>Sending...</span>
+                        </div>
+                      );
+                    }
+                    if (delivery === 'sent') {
+                      return (
+                        <div className="mt-1 mr-1 flex items-center justify-end gap-1 text-[10px] text-[#9CA3AF] leading-none select-none">
+                          <Check className="w-3 h-3" aria-hidden="true" />
+                          <span>Sent</span>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="mt-1 mr-1 flex items-center justify-end gap-1 text-[10px] text-[#9CA3AF]/90 leading-none select-none">
+                        <CheckCheck className="w-3 h-3" aria-hidden="true" />
+                        <span>Delivered</span>
+                      </div>
+                    );
+                  })()}
 
                   {/* Reactions Displayed Under Message */}
                   {!isDeleted && Object.keys(groupedReactions).length > 0 && (
@@ -3279,7 +3756,143 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           </div>
         )}
 
-        {/* Attachment Preview Before Sending */}
+        {/* Multi-File Upload Queue Panel (Premium Rounded Black Cards) */}
+        {uploadSnapshot.items.length > 0 && (
+          <div
+            className="mb-2.5 p-3 rounded-[22px] bg-[#050505] border border-white/18 shadow-2xl space-y-2.5"
+            aria-label="Selected attachments preview"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-white">
+                Attachments ({uploadSnapshot.items.length}) ·{' '}
+                <span className="font-mono-tabular text-[#A1A1AA]">
+                  {uploadSnapshot.totalProgress}%
+                </span>
+              </span>
+              <button
+                type="button"
+                disabled={sending}
+                onClick={() => uploadManagerRef.current?.clearAll()}
+                className="text-[11px] font-medium text-[#A1A1AA] hover:text-white cursor-pointer disabled:opacity-40"
+              >
+                Clear all
+              </button>
+            </div>
+            {uploadSnapshot.isUploading && (
+              <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-white transition-all duration-150"
+                  style={{ width: `${Math.max(4, uploadSnapshot.totalProgress)}%` }}
+                />
+              </div>
+            )}
+            <div className="flex gap-2.5 overflow-x-auto pb-1 scrollbar-thin">
+              {uploadSnapshot.items.map((item) => {
+                const isImg = item.mediaType === 'image' || item.mimeType.startsWith('image/');
+                const isVid = item.mediaType === 'video' || item.mimeType.startsWith('video/');
+                const typeBadge = isImg ? 'Image' : isVid ? 'Video' : 'Document';
+                return (
+                  <div
+                    key={item.id}
+                    className="relative w-36 shrink-0 rounded-2xl bg-[#111114] border border-white/15 p-2 flex flex-col gap-1.5 overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (item.status === 'uploading') {
+                          uploadManagerRef.current?.cancelItem(item.id);
+                        } else {
+                          uploadManagerRef.current?.removeItem(item.id);
+                        }
+                      }}
+                      aria-label={`Remove ${item.fileName}`}
+                      className="absolute top-1.5 right-1.5 z-10 w-6 h-6 rounded-full bg-black/85 border border-white/25 hover:bg-white hover:text-black text-white flex items-center justify-center cursor-pointer transition-colors"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+
+                    {/* Preview Thumbnail Area */}
+                    <div className="w-full h-20 rounded-xl bg-[#0A0A0D] border border-white/10 overflow-hidden flex items-center justify-center relative">
+                      {isImg ? (
+                        <ImageIcon className="w-6 h-6 text-white/85" />
+                      ) : isVid ? (
+                        <Video className="w-6 h-6 text-white/85" />
+                      ) : (
+                        <FileText className="w-6 h-6 text-white/85" />
+                      )}
+                      <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded-md bg-black/80 text-[9px] font-semibold text-white uppercase tracking-wide">
+                        {typeBadge}
+                      </span>
+                      {item.status === 'uploading' && (
+                        <div className="absolute inset-0 bg-black/55 flex items-center justify-center">
+                          <Loader2 className="w-4 h-4 text-white animate-spin" />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Metadata */}
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="text-[11px] font-semibold text-white truncate">{item.fileName}</p>
+                      <div className="flex items-center justify-between gap-1 text-[10px] font-mono-tabular text-[#A1A1AA]">
+                        <span>{formatBytes(item.fileSize)}</span>
+                        <span className={item.status === 'failed' ? 'text-white font-semibold' : ''}>
+                          {item.status === 'uploading'
+                            ? `${item.progress}%`
+                            : item.status === 'completed'
+                            ? 'Done'
+                            : item.status === 'failed'
+                            ? 'Failed'
+                            : item.status === 'cancelled'
+                            ? 'Cancelled'
+                            : 'Ready'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {item.status === 'uploading' && (
+                      <div className="w-full h-1 rounded-full bg-white/12 overflow-hidden">
+                        <div
+                          className="h-full bg-white transition-all duration-150"
+                          style={{ width: `${Math.max(5, item.progress)}%` }}
+                        />
+                      </div>
+                    )}
+
+                    {item.status === 'failed' && (
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[9px] text-[#D4D4D8] truncate flex-1">
+                          {item.error || 'Upload error'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            uploadManagerRef.current?.retryItem(item.id, async (retryIt, onProgress) => {
+                              await onSendMessage({
+                                content: '',
+                                messageType: 'text',
+                                replyToId: replyTo?.id ?? null,
+                                attachmentFile: retryIt.file,
+                                onUploadProgress: onProgress,
+                                channelId: activeChannel?.id ?? null,
+                              });
+                            });
+                          }}
+                          aria-label={`Retry ${item.fileName}`}
+                          className="px-1.5 py-0.5 rounded-md bg-white text-black text-[9px] font-bold inline-flex items-center gap-0.5 cursor-pointer shrink-0"
+                        >
+                          <RotateCcw className="w-2.5 h-2.5" />
+                          <span>Retry</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Single Attachment Preview (Legacy Fallback) */}
         {attachment && (
           <div className="mb-2.5 p-2.5 rounded-2xl bg-[#121216] border border-white/[0.08] space-y-2">
             <div className="flex items-center justify-between gap-3">
@@ -3438,6 +4051,15 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                       setEmojiOpen(true);
                     },
                   },
+                  {
+                    label: 'Create Poll',
+                    Icon: BarChart2,
+                    enabled: canCreatePolls,
+                    onClick: () => {
+                      setAttachmentMenuOpen(false);
+                      setCreatePollOpen(true);
+                    },
+                  },
                 ].map(({ label, Icon, enabled, onClick }) => (
                   <button
                     key={label}
@@ -3452,7 +4074,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         : 'cursor-pointer press-scale bg-white/[0.03] hover:bg-sky-500/15 border-white/[0.07] hover:border-sky-400/40'
                     }`}
                   >
-                    <Icon className={`w-4 h-4 ${isGroup ? 'text-white' : 'text-sky-400'}`} />
+                    <Icon className="w-4 h-4 text-white" strokeWidth={2} />
                     <span>{label}</span>
                   </button>
                 ))}
@@ -3481,6 +4103,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           initialTab={mediaPickerTab}
           userId={currentUser.id}
           canUploadCustom={Boolean(shardsState?.entitlements?.customMediaUploads)}
+          groupId={isGroup ? conversation.id : null}
+          groupName={isGroup ? conversation.name || 'Server' : null}
+          isDm={!isGroup}
+          shardsTier={shardsState?.effectiveTier ?? 'free'}
           onClose={() => setEmojiOpen(false)}
           onOpenShards={onOpenShards}
           onInsertEmoji={(em) => setDraft((prev) => `${prev}${em}`)}
@@ -3618,64 +4244,52 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="flex items-center gap-1.5 sm:gap-2">
-            {/* Hidden file inputs */}
+            {/* Hidden multi-file inputs */}
             <input
               ref={imageInputRef}
               type="file"
+              multiple
               accept="image/jpeg,image/png,image/webp,image/gif"
               aria-label="Choose photo attachment"
               className="hidden"
               onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) {
-                  setSendError(null);
-                  setAttachment(f);
-                }
+                handleFilesSelected(e.target.files);
                 e.target.value = '';
               }}
             />
             <input
               ref={videoInputRef}
               type="file"
+              multiple
               accept="video/mp4,video/webm,video/quicktime"
               aria-label="Choose video attachment"
               className="hidden"
               onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) {
-                  setSendError(null);
-                  setAttachment(f);
-                }
+                handleFilesSelected(e.target.files);
                 e.target.value = '';
               }}
             />
             <input
               ref={docInputRef}
               type="file"
+              multiple
               accept=".pdf,.txt,.csv,.md,.json,.doc,.docx,.xls,.xlsx,.pptx"
               aria-label="Choose document attachment"
               className="hidden"
               onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) {
-                  setSendError(null);
-                  setAttachment(f);
-                }
+                handleFilesSelected(e.target.files);
                 e.target.value = '';
               }}
             />
             <input
               ref={fileInputRef}
               type="file"
+              multiple
               accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,audio/*,.pdf,.txt,.csv,.md,.json,.zip,.doc,.docx,.xls,.xlsx,.pptx"
               aria-label="Choose any file attachment"
               className="hidden"
               onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) {
-                  setSendError(null);
-                  setAttachment(f);
-                }
+                handleFilesSelected(e.target.files);
                 e.target.value = '';
               }}
             />
@@ -3825,7 +4439,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
                   <button
                     type="submit"
-                    disabled={sending || recording || (!draft.trim() && !attachment && !recordedVoice)}
+                    disabled={
+                      sending ||
+                      recording ||
+                      (!draft.trim() &&
+                        !attachment &&
+                        !uploadSnapshot.items.some((i) => i.status === 'queued' || i.status === 'failed') &&
+                        !recordedVoice)
+                    }
                     aria-label="Send message"
                     className={`min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 press-scale transition-colors ${
                       isGroup
@@ -4123,30 +4744,53 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         />
       )}
 
-      {isGroup && (
-        <ReportModal
-          open={Boolean(groupReportTarget || reportingMsg)}
-          onClose={() => {
-            setGroupReportTarget(null);
-            setReportingMsg(null);
-          }}
-          groupId={conversation.id}
-          currentUserId={currentUser.id}
-          targetType={reportingMsg ? 'message' : groupReportTarget?.targetType || 'channel'}
-          targetLabel={
-            reportingMsg
-              ? `Message from ${reportingMsg.sender?.display_name || 'Member'}`
-              : groupReportTarget?.targetLabel
-          }
-          targetUserId={reportingMsg ? reportingMsg.sender_id : groupReportTarget?.targetUserId}
-          targetMessageId={reportingMsg ? reportingMsg.id : groupReportTarget?.targetMessageId}
-          targetChannelId={
-            reportingMsg
-              ? activeChannel?.id ?? null
-              : groupReportTarget?.targetChannelId
-          }
-          reducedMotion={reducedMotion}
-        />
+      {isGroup && (groupReportTarget || reportingMsg) && (
+        <Suspense fallback={null}>
+          <ReportModal
+            open={Boolean(groupReportTarget || reportingMsg)}
+            onClose={() => {
+              setGroupReportTarget(null);
+              setReportingMsg(null);
+            }}
+            groupId={conversation.id}
+            currentUserId={currentUser.id}
+            targetType={reportingMsg ? 'message' : groupReportTarget?.targetType || 'channel'}
+            targetLabel={
+              reportingMsg
+                ? `Message from ${reportingMsg.sender?.display_name || 'Member'}`
+                : groupReportTarget?.targetLabel
+            }
+            targetUserId={reportingMsg ? reportingMsg.sender_id : groupReportTarget?.targetUserId}
+            targetMessageId={reportingMsg ? reportingMsg.id : groupReportTarget?.targetMessageId}
+            targetChannelId={
+              reportingMsg
+                ? activeChannel?.id ?? null
+                : groupReportTarget?.targetChannelId
+            }
+            reducedMotion={reducedMotion}
+          />
+        </Suspense>
+      )}
+      {createPollOpen && (
+        <Suspense fallback={null}>
+          <CreatePollModal
+            isOpen={createPollOpen}
+            conversationId={conversation.id}
+            channelId={isGroup ? activeChannel?.id ?? null : null}
+            contextLabel={
+              isGroup
+                ? activeChannel?.name
+                  ? `#${activeChannel.name}`
+                  : conversation.name || 'Server'
+                : initialPeer?.display_name || conversation.name || 'Direct Message'
+            }
+            isGroup={isGroup}
+            onClose={() => setCreatePollOpen(false)}
+            onCreated={() => {
+              setCreatePollOpen(false);
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

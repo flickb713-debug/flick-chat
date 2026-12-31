@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Clock,
   Coins,
+  History,
   Loader2,
   Play,
   RefreshCw,
@@ -45,6 +46,8 @@ import { CoinLeaderboardView } from './CoinLeaderboardView';
 interface CoinCenterViewProps {
   currentBalance: number;
   lastCoinClaimAt?: string | null;
+  coinSyncing?: boolean;
+  coinConfirmed?: boolean;
   reducedMotion: boolean;
   initialState?: CoinCenterStatePayload | null;
   onBalanceUpdated: (nextBalance: number) => void;
@@ -165,6 +168,8 @@ function classifyUnityAdError(rawMessage: string): { title: string; message: str
 export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
   currentBalance,
   lastCoinClaimAt = null,
+  coinSyncing = false,
+  coinConfirmed = true,
   reducedMotion,
   initialState = null,
   onBalanceUpdated,
@@ -180,6 +185,18 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [ledgerOpen, setLedgerOpen] = useState(false);
+  const [ledgerLoading, setLedgerLoading] = useState(false);
+  const [ledgerFilter, setLedgerFilter] = useState<string>('all');
+  const [ledgerTxs, setLedgerTxs] = useState<Array<{
+    id: string;
+    txType: string;
+    amount: number;
+    balanceBefore: number | null;
+    balanceAfter: number | null;
+    reason: string | null;
+    createdAt: string;
+  }>>([]);
   const [countdownLabel, setCountdownLabel] = useState(() =>
     formatCountdownUntil(initialState?.nextResetAt)
   );
@@ -250,6 +267,37 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
       setSdkErrorDetail(
         err instanceof Error ? err.message : 'Unable to initialize Unity Ads SDK.'
       );
+    }
+  };
+
+  const loadLedgerTransactions = async (txTypeFilter = ledgerFilter) => {
+    setLedgerLoading(true);
+    try {
+      const res = await api.fetchMyCoinTransactions({
+        limit: 40,
+        txType: txTypeFilter !== 'all' ? txTypeFilter : undefined,
+      });
+      if (!mountedRef.current) return;
+      const normalized = dedupeById(res.transactions ?? []).map((tx) => {
+        const meta = (tx.metadata ?? {}) as Record<string, unknown>;
+        return {
+          id: tx.id,
+          txType: tx.tx_type,
+          amount: Number(tx.amount ?? 0),
+          balanceBefore: typeof tx.balance_before === 'number' ? tx.balance_before : null,
+          balanceAfter: typeof tx.balance_after === 'number' ? tx.balance_after : null,
+          reason: typeof meta.reason === 'string' && meta.reason.trim() ? meta.reason : tx.source_type || null,
+          createdAt: tx.created_at,
+        };
+      });
+      setLedgerTxs(normalized);
+      if (typeof res.balance === 'number') {
+        onBalanceUpdated(res.balance);
+      }
+    } catch {
+      // Preserve existing list silently
+    } finally {
+      if (mountedRef.current) setLedgerLoading(false);
     }
   };
 
@@ -854,11 +902,40 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                 </div>
 
                 <div>
-                  <p className="text-xs uppercase tracking-[0.16em] text-[#A3A3A3] light:text-[#555555] font-semibold">
-                    Current Coin Balance
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-xs uppercase tracking-[0.16em] text-[#A3A3A3] light:text-[#555555] font-semibold">
+                      Current Coin Balance
+                    </p>
+                    {loading || (coinSyncing && !coinConfirmed && !centerState) ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-white/10 border border-white/25 text-[10px] font-semibold text-[#DADADA]">
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        {displayedBalance > 0 ? 'Cached · Syncing…' : 'Loading…'}
+                      </span>
+                    ) : error && !centerState ? (
+                      <button
+                        type="button"
+                        onClick={() => void loadCenter()}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-white/10 hover:bg-white/20 border border-white/30 text-[10px] font-semibold text-white cursor-pointer"
+                      >
+                        <RefreshCw className="w-2.5 h-2.5" />
+                        Retry balance
+                      </button>
+                    ) : coinConfirmed || centerState ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-white/10 border border-white/20 text-[10px] font-semibold text-white/80">
+                        <CheckCircle2 className="w-2.5 h-2.5" />
+                        Confirmed
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-white/10 border border-white/20 text-[10px] font-semibold text-[#BDBDBD]">
+                        <AlertCircle className="w-2.5 h-2.5" />
+                        Cached
+                      </span>
+                    )}
+                  </div>
                   <p className="font-display text-3xl sm:text-4xl font-bold font-mono-tabular mt-0.5">
-                    {formatCoins(displayedBalance)}
+                    {!coinConfirmed && !centerState && (loading || coinSyncing) && displayedBalance === 0
+                      ? '—'
+                      : formatCoins(displayedBalance)}
                     <span className="text-base sm:text-lg text-[#BDBDBD] light:text-[#555555] font-semibold ms-1.5">
                       Coins
                     </span>
@@ -1319,6 +1396,113 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
               )}
             </section>
           )}
+
+          {/* Full Coin Transaction History Ledger */}
+          <section
+            aria-label="Coin Transaction History"
+            className="rounded-[22px] bg-[#0B0B0B] light:bg-white border border-white/20 light:border-black/10 overflow-hidden"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                const next = !ledgerOpen;
+                setLedgerOpen(next);
+                if (next && ledgerTxs.length === 0) {
+                  void loadLedgerTransactions(ledgerFilter);
+                }
+              }}
+              className="w-full px-5 py-4 flex items-center justify-between text-start cursor-pointer hover:bg-[#111111] light:hover:bg-[#F5F5F7] transition-colors"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <History className="w-4 h-4 shrink-0 text-white/80 light:text-black/80" />
+                <div>
+                  <p className="font-display text-sm font-bold">
+                    Coin Transaction Ledger
+                  </p>
+                  <p className="text-xs text-[#9E9EA8] light:text-[#555555]">
+                    Full balance credits, purchases, rewards, and owner adjustments with timestamps
+                  </p>
+                </div>
+              </div>
+              {ledgerOpen ? <ChevronUp className="w-4 h-4 shrink-0" /> : <ChevronDown className="w-4 h-4 shrink-0" />}
+            </button>
+
+            {ledgerOpen && (
+              <div className="px-5 pb-5 space-y-3 border-t border-white/15 light:border-black/10 pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { id: 'all', label: 'All' },
+                      { id: 'daily_claim', label: 'Daily' },
+                      { id: 'rewarded_ad', label: 'Ads' },
+                      { id: 'shop_purchase', label: 'Shop' },
+                      { id: 'admin_grant', label: 'Grants' },
+                      { id: 'admin_deduct', label: 'Deducts' },
+                    ].map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => {
+                          setLedgerFilter(tab.id);
+                          void loadLedgerTransactions(tab.id);
+                        }}
+                        className={`px-2.5 py-1 rounded-[6px] text-[11px] font-semibold border cursor-pointer transition ${
+                          ledgerFilter === tab.id
+                            ? 'bg-white text-black border-white light:bg-[#0A0A0A] light:text-white'
+                            : 'bg-[#111111] border-white/20 text-[#BDBDBD] light:bg-[#F1F1F4] light:text-[#444444] light:border-black/10'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={ledgerLoading}
+                    onClick={() => void loadLedgerTransactions(ledgerFilter)}
+                    className="px-2.5 py-1 rounded-[6px] border border-white/25 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${ledgerLoading ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                </div>
+
+                {ledgerLoading && ledgerTxs.length === 0 ? (
+                  <p className="text-xs text-[#9E9EA8] py-3">Loading coin transactions...</p>
+                ) : ledgerTxs.length === 0 ? (
+                  <p className="text-xs text-[#9E9EA8] py-3">No coin transactions recorded for this filter yet.</p>
+                ) : (
+                  <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                    {ledgerTxs.map((tx) => (
+                      <div
+                        key={tx.id}
+                        className="rounded-[14px] bg-[#111111] light:bg-[#F5F5F7] border border-white/15 light:border-black/10 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="font-semibold text-white light:text-black truncate">
+                            {tx.reason || tx.txType}
+                          </p>
+                          <p className="text-[11px] text-[#9E9EA8] light:text-[#666666] font-mono-tabular truncate">
+                            {tx.txType} · {formatDate(tx.createdAt)}
+                          </p>
+                        </div>
+                        <div className="text-end shrink-0">
+                          <p className={`font-mono-tabular font-bold ${tx.amount >= 0 ? 'text-[#22C55E]' : 'text-[#F87171]'}`}>
+                            {tx.amount >= 0 ? `+${formatCoins(tx.amount)}` : formatCoins(tx.amount)} C
+                          </p>
+                          {typeof tx.balanceAfter === 'number' && (
+                            <p className="text-[10px] font-mono-tabular text-[#8F8F8F]">
+                              Bal: {formatCoins(tx.balanceAfter)}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
         </div>
       </main>
 

@@ -132,12 +132,12 @@ describe('FLICK Role Permissions Catalog & Helpers', () => {
       'VOICE',
       'ADVANCED',
     ]);
-    expect(PERMISSION_CATALOG).toHaveLength(28);
-    expect(ALL_CANONICAL_PERMISSION_KEYS).toHaveLength(28);
+    expect(PERMISSION_CATALOG).toHaveLength(30);
+    expect(ALL_CANONICAL_PERMISSION_KEYS).toHaveLength(30);
     const byCat = PERMISSION_CATEGORIES.map(
       (cat) => PERMISSION_CATALOG.filter((p) => p.category === cat).length
     );
-    expect(byCat).toEqual([5, 5, 8, 5, 5]);
+    expect(byCat).toEqual([5, 5, 10, 5, 5]);
   });
 
   it('offers Member, Moderation, Staff, and Owner role templates', () => {

@@ -266,7 +266,19 @@ export const ShardsView: React.FC<ShardsViewProps> = ({
                       ? 'Shards Basic'
                       : 'Free'}
                   </strong>
+                  {activeSub?.status === 'gifted' && effectiveTier !== 'free' && (
+                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-sky-200 text-[10px] font-bold uppercase">
+                      Gifted
+                    </span>
+                  )}
                 </span>
+              </span>
+              <span aria-hidden="true" className="text-white/25">
+                ·
+              </span>
+              <span className="inline-flex items-center gap-1 font-mono text-white">
+                <Gem className="w-3.5 h-3.5 text-sky-400" />
+                {Number(profile.shards ?? 0).toLocaleString()} Shards
               </span>
               {activeSub?.expires_at && effectiveTier !== 'free' && (
                 <>
@@ -465,6 +477,7 @@ export const ShardsView: React.FC<ShardsViewProps> = ({
                     alt={perk.title}
                     className="w-full h-full object-cover"
                     loading="lazy"
+                    decoding="async"
                   />
                 </div>
                 <div className="p-4 space-y-1.5 flex-1">

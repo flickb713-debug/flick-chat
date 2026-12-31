@@ -347,7 +347,11 @@ describe('Owner Panel Security, Account Switcher & Transparent Decoration Verifi
             name={dec.name}
           />
         );
-        expect(html).toContain(dec.image_url!);
+        const renderedPath =
+          dec.id === 'christmas_wreath'
+            ? dec.image_url!
+            : dec.image_url!.replace(/\.png$/, '.webp');
+        expect(html).toContain(renderedPath);
         expect(html).toContain('fc-dec-animated');
       }
 

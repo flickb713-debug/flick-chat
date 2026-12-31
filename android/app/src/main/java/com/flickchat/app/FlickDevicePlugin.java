@@ -93,4 +93,55 @@ public class FlickDevicePlugin extends Plugin {
         ret.put("speakerphoneOn", active && speaker);
         call.resolve(ret);
     }
+
+    @PluginMethod
+    public void getAppInfo(PluginCall call) {
+        JSObject ret = new JSObject();
+        Context ctx = getContext();
+        String pkg = ctx.getPackageName();
+        ret.put("packageName", pkg);
+        ret.put("versionName", BuildConfig.VERSION_NAME);
+        ret.put("versionCode", BuildConfig.VERSION_CODE);
+        ret.put("buildTimestamp", BuildConfig.BUILD_TIMESTAMP);
+        ret.put("gitCommitSha", BuildConfig.GIT_COMMIT_SHA);
+        ret.put("buildId", BuildConfig.BUILD_ID);
+        ret.put("buildNumber", BuildConfig.BUILD_NUMBER);
+        ret.put("isDebuggable", BuildConfig.DEBUG);
+        ret.put("signingCertSha256", readSigningCertSha256(ctx, pkg));
+        call.resolve(ret);
+    }
+
+    private String readSigningCertSha256(Context ctx, String packageName) {
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            android.content.pm.Signature[] sigs = null;
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                android.content.pm.PackageInfo info = pm.getPackageInfo(
+                    packageName,
+                    android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                );
+                if (info.signingInfo != null) {
+                    sigs = info.signingInfo.hasMultipleSigners()
+                        ? info.signingInfo.getApkContentsSigners()
+                        : info.signingInfo.getSigningCertificateHistory();
+                }
+            } else {
+                android.content.pm.PackageInfo info = pm.getPackageInfo(
+                    packageName,
+                    android.content.pm.PackageManager.GET_SIGNATURES
+                );
+                sigs = info.signatures;
+            }
+            if (sigs == null || sigs.length == 0) return "";
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(sigs[0].toByteArray());
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(String.format(java.util.Locale.US, "%02X", b));
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
 }

@@ -18,7 +18,23 @@ export function getRoleFallbackColor(roleSlug: string): string {
   }
 }
 
-export function renderRoleIcon(slug: string, emoji?: string | null, className = 'w-3 h-3') {
+export function renderRoleIcon(
+  slug: string,
+  emoji?: string | null,
+  className = 'w-3 h-3',
+  iconUrl?: string | null
+) {
+  const imageSrc = iconUrl && iconUrl.trim() ? iconUrl.trim() : emoji && /^https?:\/\//i.test(emoji.trim()) ? emoji.trim() : null;
+  if (imageSrc) {
+    return (
+      <img
+        src={imageSrc}
+        alt=""
+        referrerPolicy="no-referrer"
+        className={`${className} rounded-[4px] object-cover shrink-0`}
+      />
+    );
+  }
   if (emoji && emoji.trim()) {
     return (
       <span aria-hidden="true" className="text-[11px] leading-none shrink-0">
@@ -61,7 +77,12 @@ export const RoleBadge: React.FC<RoleBadgeProps> = ({
     ? formatRoleDisplayName(role)
     : slug.charAt(0).toUpperCase() + slug.slice(1);
   const color = role?.color || getRoleFallbackColor(slug);
-  const icon = renderRoleIcon(slug, role?.icon_emoji, compact ? 'w-2.5 h-2.5' : 'w-3 h-3');
+  const icon = renderRoleIcon(
+    slug,
+    role?.icon_emoji,
+    compact ? 'w-3 h-3' : 'w-3.5 h-3.5',
+    role?.icon_url ?? null
+  );
 
   return (
     <span
@@ -94,3 +115,27 @@ export const VerifiedMemberBadge: React.FC<{ title?: string; className?: string 
     className={`${className} text-white light:text-zinc-900 shrink-0`}
   />
 );
+
+export const StaffTeamBadge: React.FC<{
+  isStaff?: boolean | null;
+  label?: string | null;
+  compact?: boolean;
+  className?: string;
+}> = ({ isStaff, label, compact = false, className = '' }) => {
+  if (isStaff !== true) return null;
+  const badgeText =
+    typeof label === 'string' && label.trim() ? label.trim().toUpperCase() : 'STAFF TEAM';
+  return (
+    <span
+      title="Verified FLICK CHAT Staff Team"
+      data-verified-staff="true"
+      className={`inline-flex items-center gap-1 rounded-[6px] bg-[#16A34A] border border-[#22C55E]/80 text-white font-bold uppercase tracking-wider whitespace-nowrap shrink-0 shadow-xs ${
+        compact ? 'px-1.5 py-[2px] text-[9px] leading-none' : 'px-2 py-0.5 text-[10px] leading-tight'
+      } ${className}`}
+    >
+      <ShieldCheck className={compact ? 'w-2.5 h-2.5 shrink-0' : 'w-3 h-3 shrink-0'} />
+      <span>{badgeText}</span>
+    </span>
+  );
+};
+

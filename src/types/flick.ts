@@ -13,6 +13,7 @@ export type MessageType =
   | 'sticker'
   | 'file'
   | 'announcement'
+  | 'poll'
   | 'system';
 
 export type CommunityTemplateType =
@@ -77,9 +78,17 @@ export type GroupPermissionKey =
   | 'voice_move_members'
   | 'administrator'
   | 'manage_webhooks'
-  | 'mention_everyone';
+  | 'mention_everyone'
+  | 'create_polls'
+  | 'manage_polls';
 
-export type GroupPermissions = Record<GroupPermissionKey, boolean>;
+export type GroupPermissions = Omit<
+  Record<GroupPermissionKey, boolean>,
+  'create_polls' | 'manage_polls'
+> & {
+  create_polls?: boolean;
+  manage_polls?: boolean;
+};
 
 export type GroupChannelType =
   | 'general'
@@ -95,7 +104,164 @@ export interface NotificationPrefs {
   friend_requests: boolean;
   group_invites: boolean;
   mentions: boolean;
+  polls?: boolean;
   system: boolean;
+}
+
+export type BuiltInTagSlug =
+  | 'staff_team'
+  | 'admin'
+  | 'moderator'
+  | 'vip'
+  | 'youtuber'
+  | 'content_creator'
+  | 'founder'
+  | 'owner'
+  | 'official'
+  | 'none'
+  | 'custom';
+
+export interface DisplayTag {
+  type: BuiltInTagSlug;
+  label: string;
+  bgColor: string;
+  textColor: string;
+  iconKey: string | null;
+  showIcon: boolean;
+  colorMode?: 'default' | 'custom';
+}
+
+export interface TagAssignmentEvent {
+  id: string;
+  user_id: string;
+  assigned_by?: string | null;
+  tag_type: BuiltInTagSlug;
+  tag_label: string;
+  bg_color: string;
+  text_color: string;
+  icon_key: string | null;
+  show_icon: boolean;
+  color_mode: 'default' | 'custom';
+  notification_id?: string | null;
+  popup_dismissed_at?: string | null;
+  created_at: string;
+}
+
+export interface OfficialBadge {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  icon_key: string;
+  bg_color: string;
+  text_color: string;
+  is_active: boolean;
+  assigned_at?: string;
+  source?: 'official_badge' | 'display_tag';
+}
+
+export interface ServerBadge {
+  id: string;
+  conversation_id: string;
+  server_name?: string;
+  name: string;
+  description: string;
+  icon_key: string;
+  bg_color: string;
+  text_color: string;
+  awarded_at?: string;
+  source?: 'server_badge' | 'server_tag';
+  server_tag?: string | null;
+  server_tag_icon_key?: string | null;
+  server_tag_icon_url?: string | null;
+  server_tag_bg_color?: string | null;
+  server_tag_text_color?: string | null;
+  server_tag_size_config?: import('../lib/displayTags').ServerTagSizeConfig | null;
+}
+
+export interface ShayariPost {
+  id: string;
+  author_id: string;
+  title?: string | null;
+  content: string;
+  category: string;
+  language: string;
+  likes_count: number;
+  comments_count: number;
+  shares_count: number;
+  liked_by_me?: boolean;
+  author?: Pick<Profile, 'id' | 'username' | 'display_name' | 'avatar_url' | 'is_staff' | 'display_tag_type' | 'display_tag_label' | 'display_tag_bg' | 'display_tag_color' | 'display_tag_icon' | 'display_tag_show_icon'> | null;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface ShortPost {
+  id: string;
+  author_id: string;
+  title: string;
+  description: string;
+  video_url: string;
+  thumbnail_url?: string | null;
+  mime_type: string;
+  file_size: number;
+  duration_seconds?: number | null;
+  views_count: number;
+  likes_count: number;
+  comments_count: number;
+  shares_count: number;
+  liked_by_me?: boolean;
+  author?: Pick<Profile, 'id' | 'username' | 'display_name' | 'avatar_url' | 'is_staff' | 'display_tag_type' | 'display_tag_label' | 'display_tag_bg' | 'display_tag_color' | 'display_tag_icon' | 'display_tag_show_icon'> | null;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface CustomTagPreset {
+  id: string;
+  name: string;
+  bg_color: string;
+  text_color: string;
+  icon_key: string | null;
+  show_icon: boolean;
+  created_by?: string | null;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface CoinBalanceSnapshot {
+  userId: string;
+  balance: number;
+  shards: number;
+  confirmed: boolean;
+  syncing: boolean;
+  updatedAt: string;
+  source: 'cache' | 'fast_balance' | 'realtime' | 'transaction' | 'shop_state' | 'coin_center';
+}
+
+export interface CoinReportSummary {
+  totalUsers: number;
+  totalCirculation: number;
+  creditsTotal: number;
+  debitsTotal: number;
+  netFlow: number;
+  transactionsCount: number;
+  adminGrantsTotal: number;
+  adminDeductsTotal: number;
+  rewardsTotal: number;
+  purchasesTotal: number;
+  byType: Record<string, { count: number; totalAmount: number }>;
+}
+
+export interface OwnerSettingsHistoryEntry {
+  id: string;
+  version: number;
+  changed_by: string | null;
+  changed_by_uid?: string | null;
+  action: 'update' | 'reset_defaults';
+  summary: string;
+  diff: Record<string, unknown>;
+  previous_settings?: Record<string, unknown>;
+  next_settings?: Record<string, unknown>;
+  created_at: string;
 }
 
 export interface Profile {
@@ -129,8 +295,46 @@ export interface Profile {
   shards_tier?: ShardsTier;
   preferred_language?: string | null;
   theme_mode?: 'dark' | 'light' | null;
+  is_staff?: boolean;
+  staff_badge_label?: string | null;
+  display_tag_type?: BuiltInTagSlug | null;
+  display_tag_label?: string | null;
+  display_tag_bg?: string | null;
+  display_tag_color?: string | null;
+  display_tag_icon?: string | null;
+  display_tag_show_icon?: boolean | null;
+  display_tag_color_mode?: 'default' | 'custom' | null;
+  display_tag_preset_id?: string | null;
+  display_tag_custom_bg?: string | null;
+  display_tag_custom_text?: string | null;
+  equipped_official_badge_id?: string | null;
+  equipped_server_badge_id?: string | null;
+  account_status?: 'active' | 'restricted' | 'suspended' | 'banned';
+  ban_type?: 'permanent' | 'temporary' | null;
+  ban_reason?: string | null;
+  ban_expires_at?: string | null;
+  muted_until?: string | null;
+  muted_reason?: string | null;
   last_seen_at: string;
   created_at: string;
+}
+
+export interface PlatformBanNotice {
+  isBanned: boolean;
+  banId: string | null;
+  banType: 'permanent' | 'temporary' | null;
+  reason: string;
+  expiresAt: string | null;
+  bannedAt: string | null;
+  accountStatus: string;
+}
+
+export interface PlatformMuteNotice {
+  isMuted: boolean;
+  muteId: string | null;
+  muteType: 'permanent' | 'temporary' | null;
+  reason: string;
+  expiresAt: string | null;
 }
 
 export type ShardsTier = 'free' | 'basic' | 'shards';
@@ -344,6 +548,9 @@ export interface GroupRoleDef {
   description?: string;
   color: string;
   icon_emoji?: string | null;
+  icon_url?: string | null;
+  is_booster_role?: boolean;
+  booster_owner_id?: string | null;
   display_separately?: boolean;
   allow_mention?: boolean;
   position: number;
@@ -423,6 +630,10 @@ export interface CommunityBoost {
   id: string;
   conversation_id: string;
   user_id: string;
+  quantity?: number;
+  status?: 'active' | 'removed' | 'expired';
+  source?: string;
+  removed_at?: string | null;
   created_at: string;
   profile?: Profile;
 }
@@ -435,6 +646,10 @@ export interface CommunityExpression {
   name: string;
   url: string;
   media_url?: string;
+  original_url?: string | null;
+  thumbnail_url?: string | null;
+  is_animated?: boolean;
+  mime_type?: string | null;
   created_at: string;
 }
 
@@ -727,6 +942,11 @@ export interface Conversation {
   icon_emoji?: string | null;
   community_type?: CommunityTemplateType | string;
   server_tag?: string | null;
+  server_tag_icon_key?: string | null;
+  server_tag_icon_url?: string | null;
+  server_tag_bg_color?: string | null;
+  server_tag_text_color?: string | null;
+  server_tag_size_config?: import('../lib/displayTags').ServerTagSizeConfig | null;
   member_visibility?: 'public' | 'members' | 'staff';
   server_template?: string;
   theme_preset?: string;
@@ -748,7 +968,16 @@ export interface Conversation {
   security_suspicious_alerts?: boolean;
   boost_count?: number;
   boost_level?: number;
+  activated_boost_level?: number;
+  custom_invite_slug?: string | null;
+  invite_banner_url?: string | null;
+  voice_bitrate_kbps?: number;
+  hd_streaming_enabled?: boolean;
+  server_tag_badge_pack?: string | null;
   community_enabled?: boolean;
+  rules_channel_id?: string | null;
+  announcements_channel_id?: string | null;
+  community_activated_at?: string | null;
   inactive_channel_id?: string | null;
   inactive_timeout_seconds?: number;
   inactive_warning_seconds?: number;
@@ -808,6 +1037,7 @@ export interface GroupWorkspacePayload {
   migration009Applied: boolean;
   migration027Applied?: boolean;
   migration028Applied?: boolean;
+  myActiveBoostsOnServer?: number;
 }
 
 export interface MessageReaction {
@@ -824,6 +1054,8 @@ export interface MessageRead {
   read_at: string;
 }
 
+export type MessageDeliveryStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
+
 export interface Message {
   id: string;
   conversation_id: string;
@@ -839,6 +1071,7 @@ export interface Message {
   duration_seconds?: number | null;
   waveform_peaks?: number[] | null;
   reply_to_id: string | null;
+  poll_id?: string | null;
   pinned_at?: string | null;
   pinned_by?: string | null;
   forwarded_from_id?: string | null;
@@ -846,10 +1079,15 @@ export interface Message {
   edited_at: string | null;
   deleted_at: string | null;
   created_at: string;
+  client_nonce?: string | null;
+  clientNonce?: string | null;
+  deliveryStatus?: MessageDeliveryStatus;
+  errorMessage?: string | null;
   sender?: Profile;
   reply_to?: Message | null;
   reactions?: MessageReaction[];
   reads?: MessageRead[];
+  poll?: PollRecord | null;
 }
 
 export interface VoiceParticipant {
@@ -874,7 +1112,10 @@ export type NotificationType =
   | 'group_role'
   | 'voice_started'
   | 'system'
-  | 'gift_received';
+  | 'gift_received'
+  | 'poll'
+  | 'poll_announcement'
+  | 'announcement';
 
 export interface NotificationMetadata {
   group_id?: string;
@@ -889,8 +1130,69 @@ export interface NotificationMetadata {
   channel_id?: string | null;
   message_id?: string;
   call_id?: string;
+  poll_id?: string;
+  poll_title?: string;
+  poll_description?: string;
+  poll_icon?: string;
+  poll_total_votes?: number;
+  poll_status?: 'active' | 'closed' | 'cancelled';
+  poll_completed?: boolean;
+  poll_icon_url?: string | null;
+  poll_icon_kind?: 'emoji' | 'server_emoji' | 'custom';
+  poll_scope?: 'global' | 'server' | 'dm';
   status?: string;
   [key: string]: unknown;
+}
+
+export type PollIconKind = 'emoji' | 'server_emoji' | 'custom';
+
+export interface PollIconSelection {
+  iconEmoji: string;
+  iconUrl?: string | null;
+  iconKind?: PollIconKind;
+  iconServerId?: string | null;
+}
+
+export interface PollOptionRecord {
+  id: string;
+  poll_id: string;
+  label: string;
+  position: number;
+  vote_count: number;
+  icon_emoji?: string | null;
+  icon_url?: string | null;
+  icon_kind?: PollIconKind | null;
+  icon_server_id?: string | null;
+}
+
+export interface PollRecord {
+  id: string;
+  source_type: 'owner' | 'server' | 'dm';
+  scope: 'global' | 'server' | 'dm';
+  conversation_id: string | null;
+  channel_id: string | null;
+  message_id: string | null;
+  creator_id: string;
+  title: string;
+  description: string;
+  icon_emoji: string;
+  icon_url?: string | null;
+  icon_kind?: PollIconKind;
+  icon_server_id?: string | null;
+  allow_multiple_choice: boolean;
+  is_anonymous: boolean;
+  status: 'active' | 'closed' | 'cancelled';
+  expires_at: string | null;
+  total_votes: number;
+  published_at: string;
+  created_at: string;
+  updated_at?: string;
+  options: PollOptionRecord[];
+  my_option_ids: string[];
+  has_voted: boolean;
+  can_manage?: boolean;
+  creator?: Profile | null;
+  group_name?: string | null;
 }
 
 export interface AppNotification {
@@ -943,7 +1245,13 @@ export interface InvitePreviewPayload {
     is_public?: boolean;
     require_approval?: boolean;
     server_tag?: string | null;
+    server_tag_icon_key?: string | null;
+    server_tag_icon_url?: string | null;
+    server_tag_bg_color?: string | null;
+    server_tag_text_color?: string | null;
+    server_tag_size_config?: import('../lib/displayTags').ServerTagSizeConfig | null;
     member_count: number;
+    canonical_url?: string;
   };
 }
 
@@ -1133,5 +1441,165 @@ export interface ChatStreakState {
   qualifiedToday: boolean;
   historyDays: ChatStreakCalendarDay[];
   updatedAt: string;
+}
+
+export interface UserBoostStats {
+  available: number;
+  spent: number;
+  total: number;
+  lifetimeAcquired?: number;
+  shardsBonusBoosts?: number;
+  annualMonthlyBoosts?: number;
+  shardsPlanActive?: boolean;
+  shardsTier?: 'free' | 'basic' | 'shards';
+  annualSubscriptionActive?: boolean;
+  currentBillingMonth?: string;
+  nextMonthlyRenewalAt?: string | null;
+  coinBalance?: number;
+  boostCoinPrice?: number;
+}
+
+export interface BoostAllocationSummary {
+  conversation_id: string;
+  server_name: string;
+  server_icon_url: string | null;
+  quantity: number;
+  server_boost_count: number;
+  server_boost_level: number;
+  server_activated_level: number;
+  last_boosted_at: string;
+}
+
+export interface BoostTransactionRecord {
+  id: string;
+  user_id: string;
+  conversation_id: string | null;
+  server_name?: string | null;
+  tx_type:
+    | 'purchase_coins'
+    | 'shards_grant'
+    | 'shards_plan_grant'
+    | 'annual_monthly_grant'
+    | 'admin_grant'
+    | 'allocate'
+    | 'remove'
+    | 'reallocate_out'
+    | 'reallocate_in'
+    | 'level_activate'
+    | 'level_downgrade'
+    | 'failed_attempt';
+  boost_delta: number;
+  amount_coins?: number;
+  boost_source?: string;
+  status?: string;
+  reference_id?: string | null;
+  balance_available_after: number;
+  balance_spent_after: number;
+  balance_total_after: number;
+  level_affected: number | null;
+  idempotency_key: string | null;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface BoostLevelActivationRecord {
+  id: string;
+  conversation_id: string;
+  level: 1 | 2 | 3;
+  activated_by: string | null;
+  status: 'active' | 'deactivated';
+  activated_at: string;
+  deactivated_at: string | null;
+}
+
+export interface CommunitySoundboardItem {
+  id: string;
+  conversation_id: string;
+  created_by: string;
+  name: string;
+  emoji: string;
+  audio_url: string;
+  mime_type: string;
+  duration_seconds: number;
+  volume: number;
+  created_at: string;
+}
+
+export interface ServerBoostOverviewPayload {
+  groupId: string;
+  groupName: string;
+  groupIconUrl: string | null;
+  groupBannerUrl: string | null;
+  boostCount: number;
+  eligibleLevel: 0 | 1 | 2 | 3;
+  activatedLevel: 0 | 1 | 2 | 3;
+  myActiveBoostsOnServer: number;
+  progress?: import('../lib/serverBoostConfig').ServerBoostProgress;
+  stats: UserBoostStats;
+  canAllocateBoost: boolean;
+  canActivateLevel: boolean;
+  entitlements: import('../lib/serverBoostConfig').ServerBoostEntitlements;
+  usage: {
+    emojiUsed: number;
+    stickerUsed: number;
+    soundboardUsed: number;
+  };
+  activations: BoostLevelActivationRecord[];
+  activeContributors: Array<{
+    user_id: string;
+    quantity: number;
+    profile?: Profile;
+    last_boosted_at: string;
+  }>;
+  userAllocationsAcrossServers: BoostAllocationSummary[];
+  transactions: BoostTransactionRecord[];
+  serverTagPreserved: {
+    server_tag: string | null;
+    server_tag_icon_key: string | null;
+    server_tag_icon_url: string | null;
+    server_tag_bg_color: string | null;
+    server_tag_text_color: string | null;
+    server_tag_badge_pack: string | null;
+  };
+}
+
+export interface OwnerGiftPlanOption {
+  planSource: 'subscription_plan' | 'reward_plan';
+  planId: string;
+  name: string;
+  description: string;
+  tier: 'none' | 'basic' | 'shards';
+  shardsQuantity: number;
+  durationDays: number | null;
+  durationLabel: string;
+  benefits: string[];
+  isActive: boolean;
+}
+
+export type ShardsPlanGiftStatus = 'successfully_gifted' | 'active' | 'expired' | 'revoked';
+
+export interface ShardsPlanGiftRecord {
+  id: string;
+  recipient_id: string;
+  recipient_username: string;
+  recipient_avatar_url?: string | null;
+  recipient_display_name?: string | null;
+  gifted_by_user_id: string | null;
+  gifted_by_uid: string;
+  gifted_by_username: string;
+  plan_source: 'subscription_plan' | 'reward_plan';
+  plan_id: string;
+  plan_name: string;
+  tier: 'none' | 'basic' | 'shards';
+  shards_quantity: number;
+  duration_days: number | null;
+  benefits: string[];
+  gift_message: string;
+  transaction_id: string;
+  status: ShardsPlanGiftStatus;
+  expires_at: string | null;
+  revoked_at?: string | null;
+  revoke_reason?: string | null;
+  created_at: string;
 }
 

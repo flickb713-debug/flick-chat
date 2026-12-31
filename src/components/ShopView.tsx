@@ -99,6 +99,8 @@ interface ShopViewProps {
   equippedDecorationId: string | null;
   equippedProfileEffectId?: string | null;
   lastCoinClaimAt: string | null;
+  coinSyncing?: boolean;
+  coinConfirmed?: boolean;
   reducedMotion: boolean;
   initialView?: ShopSubView;
   initialDecorationId?: string | null;
@@ -296,6 +298,8 @@ export const ShopView: React.FC<ShopViewProps> = ({
   ownedDecorationIds,
   equippedDecorationId,
   lastCoinClaimAt,
+  coinSyncing = false,
+  coinConfirmed = true,
   reducedMotion,
   initialView = 'home',
   initialDecorationId = null,
@@ -496,7 +500,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
         }`}
       >
         <div
-          className={`relative w-full aspect-square rounded-[24px] bg-[#151515] border transition-colors duration-200 flex items-center justify-center overflow-hidden shadow-[0_14px_34px_-18px_rgba(0,0,0,0.9)] px-1.5 pt-5 pb-1.5 ${
+          className={`relative w-full aspect-square rounded-[24px] bg-[#151515] border transition-colors duration-200 flex items-center justify-center overflow-hidden shadow-[0_14px_34px_-18px_rgba(0,0,0,0.9)] p-2.5 ${
             equipped
               ? 'border-white/75'
               : 'border-[#303030] group-hover:border-white/55'
@@ -507,8 +511,8 @@ export const ShopView: React.FC<ShopViewProps> = ({
               avatarUrl={profile.avatar_url}
               decorationId={dec.id}
               name={profile.display_name}
-              size={gridMode ? 70 : 62}
-              fitWithinPx={gridMode ? 144 : 126}
+              size={gridMode ? 68 : 60}
+              fitWithinPx={gridMode ? 120 : 108}
               animated={!reducedMotion}
             />
           </div>
@@ -595,25 +599,46 @@ export const ShopView: React.FC<ShopViewProps> = ({
 
           {/* Right slot: Quiet Tabular Coin Balance (opens Coin Center when wired) */}
           <div className="flex items-center justify-end">
-            {onOpenCoinCenter ? (
-              <button
-                type="button"
-                onClick={onOpenCoinCenter}
-                aria-label={`${t('home.openCoinCenter')} (${formatCoins(coins)} Coins)`}
-                className="min-h-[36px] px-3 rounded-full bg-[#1C1C1C] light:bg-[#F1F1F4] hover:bg-[#262626] light:hover:bg-[#E4E4EA] border border-[#303030] light:border-black/12 hover:border-white/50 light:hover:border-black/35 inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold cursor-pointer press-scale transition-colors"
-              >
-                <CoinIcon className="w-3.5 h-3.5" />
-                <span>{formatCoins(coins)}</span>
-              </button>
-            ) : (
-              <div
-                aria-label={`Balance ${formatCoins(coins)} Coins`}
-                className="min-h-[36px] px-3 rounded-full bg-[#1C1C1C] light:bg-[#F1F1F4] border border-[#303030] light:border-black/12 inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold"
-              >
-                <CoinIcon className="w-3.5 h-3.5" />
-                <span>{formatCoins(coins)}</span>
-              </div>
-            )}
+            {(() => {
+              const showPlaceholder = !coinConfirmed && coinSyncing && coins === 0;
+              const coinLabel = showPlaceholder ? '—' : formatCoins(coins);
+              const ariaText = showPlaceholder
+                ? 'Loading coin balance'
+                : coinConfirmed
+                ? `${formatCoins(coins)} Coins (confirmed)`
+                : `${formatCoins(coins)} Coins (cached)`;
+              return onOpenCoinCenter ? (
+                <button
+                  type="button"
+                  onClick={onOpenCoinCenter}
+                  aria-label={`${t('home.openCoinCenter')} (${ariaText})`}
+                  className="min-h-[36px] px-3 rounded-full bg-[#1C1C1C] light:bg-[#F1F1F4] hover:bg-[#262626] light:hover:bg-[#E4E4EA] border border-[#303030] light:border-black/12 hover:border-white/50 light:hover:border-black/35 inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold cursor-pointer press-scale transition-colors"
+                >
+                  <CoinIcon className="w-3.5 h-3.5" />
+                  <span>{coinLabel}</span>
+                  {coinSyncing && !coinConfirmed && (
+                    <span
+                      aria-label="Syncing coin balance"
+                      className="w-1.5 h-1.5 rounded-full bg-white/70 light:bg-black/60 animate-pulse shrink-0"
+                    />
+                  )}
+                </button>
+              ) : (
+                <div
+                  aria-label={ariaText}
+                  className="min-h-[36px] px-3 rounded-full bg-[#1C1C1C] light:bg-[#F1F1F4] border border-[#303030] light:border-black/12 inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold"
+                >
+                  <CoinIcon className="w-3.5 h-3.5" />
+                  <span>{coinLabel}</span>
+                  {coinSyncing && !coinConfirmed && (
+                    <span
+                      aria-label="Syncing coin balance"
+                      className="w-1.5 h-1.5 rounded-full bg-white/70 light:bg-black/60 animate-pulse shrink-0"
+                    />
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </motion.header>
       </div>
@@ -966,13 +991,13 @@ export const ShopView: React.FC<ShopViewProps> = ({
               </div>
 
               {/* Large Item Preview */}
-              <div className="w-44 h-44 sm:w-48 sm:h-48 rounded-[26px] bg-[#151515] border border-[#303030] flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]">
+              <div className="w-44 h-44 sm:w-48 sm:h-48 rounded-[26px] bg-[#151515] border border-[#303030] flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] p-3">
                 <AnimatedAvatarDecoration
                   avatarUrl={profile.avatar_url}
                   decorationId={activeDecorationModal.id}
                   name={profile.display_name}
-                  size={104}
-                  fitWithinPx={172}
+                  size={100}
+                  fitWithinPx={154}
                   animated={!reducedMotion}
                 />
               </div>

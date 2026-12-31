@@ -7,6 +7,7 @@ export type ChannelPermissionKey =
   | 'use_stickers'
   | 'manage_messages'
   | 'create_threads'
+  | 'create_polls'
   | 'manage_channel'
   | 'connect_voice'
   | 'speak_voice'
@@ -39,6 +40,7 @@ export const ALL_CHANNEL_PERMISSION_KEYS: ChannelPermissionKey[] = [
   'use_stickers',
   'manage_messages',
   'create_threads',
+  'create_polls',
   'manage_channel',
   'connect_voice',
   'speak_voice',
@@ -91,6 +93,12 @@ export const CHANNEL_PERMISSION_META: Array<{
     key: 'create_threads',
     label: 'Create Threads',
     description: 'Start focused discussion threads.',
+    group: 'Messaging',
+  },
+  {
+    key: 'create_polls',
+    label: 'Create Polls',
+    description: 'Create and post polls in this channel.',
     group: 'Messaging',
   },
   {
@@ -187,7 +195,7 @@ export function resolveChannelPermissions(params: {
       permissions[key] = false;
     } else if (key === 'view_channel' && isPrivateTarget) {
       permissions[key] = false;
-    } else if (key === 'send_messages' && isReadonlyTarget) {
+    } else if ((key === 'send_messages' || key === 'create_polls') && isReadonlyTarget) {
       permissions[key] = false;
     } else {
       permissions[key] = true;
@@ -216,6 +224,13 @@ export function resolveChannelPermissions(params: {
   if (rp.use_emojis === false) {
     permissions.use_stickers = false;
     sources.use_stickers = 'community_role';
+  }
+  if (rp.create_polls === false) {
+    permissions.create_polls = false;
+    sources.create_polls = 'community_role';
+  } else if (rp.create_polls === true && !isReadonlyTarget) {
+    permissions.create_polls = true;
+    sources.create_polls = 'community_role';
   }
   if (rp.connect_voice === false) {
     permissions.connect_voice = false;

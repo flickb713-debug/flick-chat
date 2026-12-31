@@ -397,12 +397,13 @@ describe('Channel Permission Engine (12 Keys & Inheritance)', () => {
       'use_stickers',
       'manage_messages',
       'create_threads',
+      'create_polls',
       'manage_channel',
       'connect_voice',
       'speak_voice',
       'manage_permissions',
     ]);
-    expect(CHANNEL_PERMISSION_META).toHaveLength(12);
+    expect(CHANNEL_PERMISSION_META).toHaveLength(13);
   });
 
   it('sanitizes override maps stripping inherit and unknown keys', () => {

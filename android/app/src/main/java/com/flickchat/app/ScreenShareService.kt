@@ -10,12 +10,14 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 
 class ScreenShareService : Service() {
 
     companion object {
         const val ACTION_START = "com.flickchat.app.action.START_SCREEN_SHARE"
         const val ACTION_STOP = "com.flickchat.app.action.STOP_SCREEN_SHARE"
+        const val EXTRA_START_EPOCH = "com.flickchat.app.extra.START_EPOCH"
         private const val CHANNEL_ID = "flick_screen_share"
         private const val NOTIFICATION_ID = 4109
 
@@ -23,34 +25,111 @@ class ScreenShareService : Service() {
         private var foregroundStarted = false
 
         @Volatile
-        private var readyCallbacks: MutableList<() -> Unit> = mutableListOf()
+        private var activeEpoch = 0L
+
+        @Volatile
+        private var currentEpoch = 0L
+
+        @Volatile
+        private var lastStartError: String? = null
+
+        private val readyCallbacks: MutableList<Pair<Long, () -> Unit>> = mutableListOf()
+        private val failureCallbacks: MutableList<Pair<Long, (String) -> Unit>> = mutableListOf()
 
         fun isForegroundActive(): Boolean = foregroundStarted
 
-        fun runWhenForegroundReady(callback: () -> Unit) {
+        fun getLastStartError(): String? = lastStartError
+
+        fun prepareStart(): Long {
             synchronized(this) {
-                if (foregroundStarted) {
-                    callback()
-                } else {
-                    readyCallbacks.add(callback)
-                }
+                currentEpoch += 1L
+                foregroundStarted = false
+                lastStartError = null
+                return currentEpoch
             }
         }
 
-        private fun notifyForegroundStarted() {
+        fun markStopping() {
+            synchronized(this) {
+                foregroundStarted = false
+                activeEpoch = 0L
+            }
+        }
+
+        fun runWhenForegroundReady(callback: () -> Unit) {
+            val epochToWatch: Long
+            var invokeImmediately = false
+            synchronized(this) {
+                epochToWatch = currentEpoch
+                if (foregroundStarted && activeEpoch == epochToWatch) {
+                    invokeImmediately = true
+                } else {
+                    readyCallbacks.add(Pair(epochToWatch, callback))
+                }
+            }
+            if (invokeImmediately) {
+                callback()
+            }
+        }
+
+        fun runOnForegroundFailed(callback: (String) -> Unit) {
+            val epochToWatch: Long
+            val existingError: String?
+            synchronized(this) {
+                epochToWatch = currentEpoch
+                existingError = if (activeEpoch == epochToWatch) lastStartError else null
+                if (existingError == null) {
+                    failureCallbacks.add(Pair(epochToWatch, callback))
+                }
+            }
+            if (existingError != null) {
+                callback(existingError)
+            }
+        }
+
+        fun clearCallbacksForEpoch(epoch: Long) {
+            synchronized(this) {
+                readyCallbacks.removeAll { it.first <= epoch }
+                failureCallbacks.removeAll { it.first <= epoch }
+            }
+        }
+
+        private fun notifyForegroundStarted(epoch: Long) {
             val pending: List<() -> Unit>
             synchronized(this) {
+                if (epoch > 0L && epoch < currentEpoch) {
+                    return
+                }
                 foregroundStarted = true
-                pending = readyCallbacks.toList()
-                readyCallbacks.clear()
+                activeEpoch = if (epoch > 0L) epoch else currentEpoch
+                lastStartError = null
+                pending = readyCallbacks.filter { it.first <= activeEpoch }.map { it.second }
+                readyCallbacks.removeAll { it.first <= activeEpoch }
+                failureCallbacks.removeAll { it.first <= activeEpoch }
             }
             pending.forEach { it() }
+        }
+
+        private fun notifyForegroundFailed(epoch: Long, errorMessage: String) {
+            val pending: List<(String) -> Unit>
+            synchronized(this) {
+                if (epoch > 0L && epoch < currentEpoch) {
+                    return
+                }
+                foregroundStarted = false
+                activeEpoch = if (epoch > 0L) epoch else currentEpoch
+                lastStartError = errorMessage
+                pending = failureCallbacks.filter { it.first <= activeEpoch }.map { it.second }
+                readyCallbacks.removeAll { it.first <= activeEpoch }
+                failureCallbacks.removeAll { it.first <= activeEpoch }
+            }
+            pending.forEach { it(errorMessage) }
         }
 
         private fun markForegroundStopped() {
             synchronized(this) {
                 foregroundStarted = false
-                readyCallbacks.clear()
+                activeEpoch = 0L
             }
         }
     }
@@ -60,20 +139,31 @@ class ScreenShareService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                markStopping()
                 ScreenShareManager.stop(applicationContext, "notification_stop")
                 stopForegroundCompat()
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
+            ACTION_START -> {
+                val epoch = intent.getLongExtra(EXTRA_START_EPOCH, currentEpoch)
+                val promotedError = promoteToForeground()
+                if (promotedError == null) {
+                    notifyForegroundStarted(epoch)
+                } else {
+                    notifyForegroundFailed(epoch, promotedError)
+                    stopSelf(startId)
+                }
+            }
             else -> {
-                promoteToForeground()
-                notifyForegroundStarted()
+                stopSelf(startId)
             }
         }
         return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        markStopping()
         ScreenShareManager.stop(applicationContext, "task_removed")
         stopForegroundCompat()
         stopSelf()
@@ -85,7 +175,7 @@ class ScreenShareService : Service() {
         super.onDestroy()
     }
 
-    private fun promoteToForeground() {
+    private fun promoteToForeground(): String? {
         ensureNotificationChannel()
 
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
@@ -123,14 +213,16 @@ class ScreenShareService : Service() {
             )
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
+        return try {
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            null
+        } catch (err: Throwable) {
+            err.message ?: err.javaClass.simpleName
         }
     }
 

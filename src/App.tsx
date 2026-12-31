@@ -1,7 +1,9 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { WifiOff } from 'lucide-react';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { AuthGate } from './components/AuthGate';
+import { BanLockOverlay } from './components/BanLockOverlay';
 import { BottomNav } from './components/BottomNav';
 import { BrandLogo } from './components/BrandLogo';
 import type { VideoFullscreenLaunchPayload } from './components/ChatVideoMessage';
@@ -20,7 +22,6 @@ import {
   DiscoverCreateModal,
   ForwardMessageModal,
   FriendProfileModal,
-  GroupSettingsModal,
   JoinGroupModal,
   MediaLightboxModal,
 } from './components/Modals';
@@ -31,6 +32,11 @@ import {
   type SettingsSectionId,
 } from './components/ProfileView';
 import { GiftReceivePopup } from './components/GiftReceivePopup';
+import { ShardsPlanGiftPopup, type ShardsPlanGiftPopupData } from './components/ShardsPlanGiftPopup';
+import { TagCongratulationsPopup } from './components/TagCongratulationsPopup';
+import { authApiFetch } from './lib/authFetch';
+import { lazyWithRetry } from './lib/lazyWithRetry';
+import type { TagAssignmentEvent } from './types/flick';
 import type { GroupSettingsSectionId } from './components/GroupSettingsModal';
 import type { ShopSubView } from './components/ShopView';
 import { FullViewSkeleton } from './components/Skeletons';
@@ -44,41 +50,78 @@ import {
 } from './lib/appPreferences';
 import { resolveChannelPermissions } from './lib/channelPermissions';
 import { useI18n } from './lib/i18n';
+import { perfDiagnostics } from './lib/perfDiagnostics';
 import { createDebouncedTask } from './lib/perfUtils';
 import { isEveryoneRole } from './lib/rolePermissions';
+import {
+  getEffectiveServerUploadLimitBytes,
+  getServerBoostEntitlements,
+} from './lib/serverBoostConfig';
+import {
+  clearCachedCoinSnapshot,
+  dedupeCoinBalanceRefresh,
+  readCachedCoinSnapshot,
+  recordConfirmedCoinBalance,
+  subscribeCoinSnapshot,
+} from './lib/coinCache';
+import {
+  clearWorkspaceSnapshot,
+  prefetchLazyChunk,
+  readCachedMessages,
+  readWorkspaceSnapshot,
+  scheduleIdleTask,
+  writeCachedMessages,
+  writeWorkspaceSnapshot,
+} from './lib/fastCache';
+import {
+  getAllDecorationIds,
+  preloadDecorationAssets,
+  warmAvatarUrls,
+} from './components/AnimatedAvatarDecoration';
 
-const ChannelPermissionsModal = lazy(() =>
-  import('./components/ChannelPermissionsModal').then((m) => ({ default: m.ChannelPermissionsModal }))
-);
-const CoinCenterView = lazy(() =>
-  import('./components/CoinCenterView').then((m) => ({ default: m.CoinCenterView }))
-);
-const CommunityEventsModal = lazy(() =>
-  import('./components/CommunityEventsModal').then((m) => ({ default: m.CommunityEventsModal }))
-);
-const CommunityOverviewModal = lazy(() =>
-  import('./components/CommunityOverviewModal').then((m) => ({ default: m.CommunityOverviewModal }))
-);
-const ShardsView = lazy(() =>
-  import('./components/ShardsView').then((m) => ({ default: m.ShardsView }))
-);
-const ShopView = lazy(() =>
-  import('./components/ShopView').then((m) => ({ default: m.ShopView }))
-);
-const CallOverlay = lazy(() =>
-  import('./components/CallOverlay').then((m) => ({ default: m.CallOverlay }))
-);
-const ReportModal = lazy(() =>
-  import('./components/ReportModal').then((m) => ({ default: m.ReportModal }))
-);
-const ServerInviteView = lazy(() =>
-  import('./components/ServerInviteView').then((m) => ({ default: m.ServerInviteView }))
+const loadShayariView = () => import('./components/ShayariView').then((m) => ({ default: m.ShayariView }));
+const loadShortsView = () => import('./components/ShortsView').then((m) => ({ default: m.ShortsView }));
+const loadChannelPermissionsModal = () =>
+  import('./components/ChannelPermissionsModal').then((m) => ({ default: m.ChannelPermissionsModal }));
+const loadCoinCenterView = () =>
+  import('./components/CoinCenterView').then((m) => ({ default: m.CoinCenterView }));
+const loadCommunityEventsModal = () =>
+  import('./components/CommunityEventsModal').then((m) => ({ default: m.CommunityEventsModal }));
+const loadCommunityOverviewModal = () =>
+  import('./components/CommunityOverviewModal').then((m) => ({ default: m.CommunityOverviewModal }));
+const loadGroupSettingsModal = () =>
+  import('./components/GroupSettingsModal').then((m) => ({ default: m.GroupSettingsModal }));
+const loadServerBoostsScreen = () =>
+  import('./components/ServerBoostsScreen').then((m) => ({ default: m.ServerBoostsScreen }));
+const loadShardsView = () => import('./components/ShardsView').then((m) => ({ default: m.ShardsView }));
+const loadShopView = () => import('./components/ShopView').then((m) => ({ default: m.ShopView }));
+const loadCallOverlay = () => import('./components/CallOverlay').then((m) => ({ default: m.CallOverlay }));
+const loadReportModal = () => import('./components/ReportModal').then((m) => ({ default: m.ReportModal }));
+const loadServerInviteView = () =>
+  import('./components/ServerInviteView').then((m) => ({ default: m.ServerInviteView }));
+
+const ShayariView = lazyWithRetry(loadShayariView);
+const ShortsView = lazyWithRetry(loadShortsView);
+const ChannelPermissionsModal = lazyWithRetry(loadChannelPermissionsModal);
+const CoinCenterView = lazyWithRetry(loadCoinCenterView);
+const CommunityEventsModal = lazyWithRetry(loadCommunityEventsModal);
+const CommunityOverviewModal = lazyWithRetry(loadCommunityOverviewModal);
+const GroupSettingsModal = lazyWithRetry(loadGroupSettingsModal);
+const ServerBoostsScreen = lazyWithRetry(loadServerBoostsScreen);
+const ShardsView = lazyWithRetry(loadShardsView);
+const ShopView = lazyWithRetry(loadShopView);
+const CallOverlay = lazyWithRetry(loadCallOverlay);
+const ReportModal = lazyWithRetry(loadReportModal);
+const ServerInviteView = lazyWithRetry(loadServerInviteView);
+const PollVoteModal = lazyWithRetry(() =>
+  import('./components/polls/PollVoteModal').then((m) => ({ default: m.PollVoteModal }))
 );
 import { DEFAULT_AVATAR_DECORATIONS, DEFAULT_PROFILE_EFFECTS } from './data/shopCatalog';
 import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
 import {
   hideNativeSplashScreen,
   initializeCapacitorRuntime,
+  isNativeAndroid,
   subscribeAppResume,
   subscribeDeepLinkAuthCallback,
   subscribeInviteDeepLinks,
@@ -90,6 +133,14 @@ import {
   deriveAuthScreenView,
   type AuthStatus,
 } from './lib/authStateMachine';
+import { AnnouncementDisplayBox } from './components/AnnouncementDisplayBox';
+import type { AnnouncementRecord } from './lib/announcementUrl';
+import {
+  capturePendingNotification,
+  consumePendingNotification,
+  resolveNotificationTarget,
+  type PendingNotificationPayload,
+} from './lib/notificationDeepLink';
 import { firebaseAuth, waitForFirebaseAuthReady } from './lib/firebase';
 import {
   clearSupabaseBridgeToken,
@@ -102,6 +153,13 @@ import {
 import { callManager, type CallSession } from './lib/callManager';
 import { dedupeById, dedupeByKey } from './lib/dedupe';
 import { mergeMessageReadReceipt } from './lib/readReceipts';
+import {
+  buildOptimisticMessage,
+  generateClientNonce,
+  mergeMessageRealtime,
+  mergeMessagesGapRecovery,
+  OfflineSendQueue,
+} from './lib/realtimeMessaging';
 import { joinGroupVoiceRoom, type VoiceRoomSession } from './lib/voiceRoom';
 import * as api from './services/flickApi';
 import type { ChannelPermissionOverrideRecord } from './lib/channelPermissions';
@@ -120,6 +178,7 @@ import type {
   MainTab,
   Message,
   MotionPreferences,
+  PlatformBanNotice,
   Profile,
   ProfileEffect,
   ShopGiftRecord,
@@ -223,12 +282,32 @@ export default function App() {
   const groupBackHandlerRef = useRef<(() => boolean) | null>(null);
   const videoBackHandlerRef = useRef<(() => boolean) | null>(null);
   const [messagesByConv, setMessagesByConv] = useState<Record<string, Message[]>>({});
+  const messagesByConvRef = useRef<Record<string, Message[]>>({});
+  const offlineSendQueueRef = useRef<OfflineSendQueue | null>(null);
+  if (!offlineSendQueueRef.current) {
+    offlineSendQueueRef.current = new OfflineSendQueue();
+  }
+  const [bannedNotice, setBannedNotice] = useState<PlatformBanNotice | null>(null);
   const [hasMoreByConv, setHasMoreByConv] = useState<Record<string, boolean>>({});
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [typingUsersByConv, setTypingUsersByConv] = useState<Record<string, string[]>>({});
   const [voiceByConv, setVoiceByConv] = useState<Record<string, VoiceParticipant[]>>({});
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [dmRequests, setDmRequests] = useState<DmMessageRequest[]>([]);
+  const [activeAnnouncementModal, setActiveAnnouncementModal] = useState<AnnouncementRecord | null>(null);
+  const [pendingTagEvent, setPendingTagEvent] = useState<TagAssignmentEvent | null>(null);
+  const [addAccountMode, setAddAccountMode] = useState(false);
+  const [shayariOpen, setShayariOpen] = useState(false);
+  const [shortsOpen, setShortsOpen] = useState(false);
+  const [foregroundToast, setForegroundToast] = useState<{
+    id: string;
+    title: string;
+    body: string;
+    payload: PendingNotificationPayload | null;
+  } | null>(null);
+  const fgToastTimerRef = useRef<number | null>(null);
+  const [shardsPlanGiftPopup, setShardsPlanGiftPopup] = useState<ShardsPlanGiftPopupData | null>(null);
+  const shownShardsGiftPopupIdsRef = useRef<Set<string>>(new Set());
 
   // Voice Room Live Session
   const voiceSessionRef = useRef<VoiceRoomSession | null>(null);
@@ -260,6 +339,9 @@ export default function App() {
   const [settingsGroupId, setSettingsGroupId] = useState<string | null>(null);
   const [groupSettingsInitialSection, setGroupSettingsInitialSection] =
     useState<GroupSettingsSectionId>('overview');
+  const [boostScreenGroupId, setBoostScreenGroupId] = useState<string | null>(null);
+  const [activePollId, setActivePollId] = useState<string | null>(null);
+  const lastBoostNavAtRef = useRef<number>(0);
   const [communityOverviewGroupId, setCommunityOverviewGroupId] = useState<string | null>(null);
   const [inviteGroupId, setInviteGroupId] = useState<string | null>(null);
   const [overviewReportTarget, setOverviewReportTarget] = useState<{
@@ -328,6 +410,8 @@ export default function App() {
   const [ownedProfileEffectIds, setOwnedProfileEffectIds] = useState<string[]>([]);
   const [ownedProfileEffectRecords, setOwnedProfileEffectRecords] = useState<UserProfileEffect[]>([]);
   const [lastCoinClaimAt, setLastCoinClaimAt] = useState<string | null>(null);
+  const [coinBalanceConfirmed, setCoinBalanceConfirmed] = useState(false);
+  const [coinBalanceSyncing, setCoinBalanceSyncing] = useState(false);
   const [shopGifts, setShopGifts] = useState<ShopGiftRecord[]>([]);
   const [dismissedGiftIds, setDismissedGiftIds] = useState<string[]>([]);
   const [manualOpenGift, setManualOpenGift] = useState<ShopGiftRecord | null>(null);
@@ -344,6 +428,10 @@ export default function App() {
   useEffect(() => {
     activeChannelByConvRef.current = activeChannelByConv;
   }, [activeChannelByConv]);
+
+  useEffect(() => {
+    messagesByConvRef.current = messagesByConv;
+  }, [messagesByConv]);
 
   // Motion & Battery Preferences
   const [motionPrefs, setMotionPrefs] = useState<MotionPreferences>(() => {
@@ -418,10 +506,15 @@ export default function App() {
   }, [activeTab]);
 
   useEffect(() => {
-    const onPopState = () => {
+    const onPopState = (ev: PopStateEvent) => {
       const nextInvite = parseInviteTokenFromLocation();
       setInviteRouteToken(nextInvite);
       if (nextInvite) savePendingInviteToken(nextInvite);
+      const stateGroupBoostId =
+        ev.state && typeof (ev.state as { serverBoostsGroupId?: unknown }).serverBoostsGroupId === 'string'
+          ? (ev.state as { serverBoostsGroupId: string }).serverBoostsGroupId
+          : null;
+      setBoostScreenGroupId(stateGroupBoostId);
       setActiveTab(parseTabFromPath(window.location.pathname));
     };
     window.addEventListener('popstate', onPopState);
@@ -441,106 +534,123 @@ export default function App() {
   }, []);
 
   // Capacitor Android Native Bridge (Back button, SplashScreen, Keyboard, StatusBar)
+  const hardwareBackRef = useRef<() => boolean>(() => false);
+  hardwareBackRef.current = () => {
+    if (callSession) {
+      if (callSession.state === 'failed') {
+        callManager.cleanup();
+      }
+      return true;
+    }
+    if (inviteRouteToken) {
+      setInviteRouteToken(null);
+      savePendingInviteToken(null);
+      return true;
+    }
+    if (videoPlayerSession) {
+      if (videoBackHandlerRef.current && videoBackHandlerRef.current()) {
+        return true;
+      }
+      setVideoPlayerSession(null);
+      return true;
+    }
+    if (lightboxMedia) {
+      setLightboxMedia(null);
+      return true;
+    }
+    if (forwardingMessage) {
+      setForwardingMessage(null);
+      return true;
+    }
+    if (discoverCreateKind) {
+      setDiscoverCreateKind(null);
+      return true;
+    }
+    if (activePollId) {
+      setActivePollId(null);
+      return true;
+    }
+    if (boostScreenGroupId) {
+      setBoostScreenGroupId(null);
+      return true;
+    }
+    if (settingsGroupId) {
+      setSettingsGroupId(null);
+      return true;
+    }
+    if (inspectedProfile) {
+      setInspectedProfile(null);
+      return true;
+    }
+    if (addFriendOpen) {
+      setAddFriendOpen(false);
+      return true;
+    }
+    if (createGroupOpen) {
+      setCreateGroupOpen(false);
+      return true;
+    }
+    if (joinGroupOpen) {
+      setJoinGroupOpen(false);
+      return true;
+    }
+    if (coinCenterOpen) {
+      setCoinCenterOpen(false);
+      return true;
+    }
+    if (shardsOpen) {
+      setShardsOpen(false);
+      return true;
+    }
+    if (shopOpen) {
+      setShopOpen(false);
+      return true;
+    }
+    if (shayariOpen) {
+      setShayariOpen(false);
+      return true;
+    }
+    if (shortsOpen) {
+      setShortsOpen(false);
+      return true;
+    }
+    if (communityOverviewGroupId) {
+      setCommunityOverviewGroupId(null);
+      return true;
+    }
+    if (inviteGroupId) {
+      setInviteGroupId(null);
+      return true;
+    }
+    if (activeTab === 'home' && activeConversationId) {
+      if (groupBackHandlerRef.current && groupBackHandlerRef.current()) {
+        return true;
+      }
+      setActiveConversationId(null);
+      return true;
+    }
+    if (activeTab !== 'home') {
+      navigateToTab('home');
+      return true;
+    }
+    return false;
+  };
+
   useEffect(() => {
+    let active = true;
     let cleanup = () => {};
-    void initializeCapacitorRuntime(() => {
-      if (callSession) {
-        if (callSession.state === 'failed') {
-          callManager.cleanup();
-        }
-        return true;
+    void initializeCapacitorRuntime(() => hardwareBackRef.current()).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        cleanup = fn;
       }
-      if (inviteRouteToken) {
-        setInviteRouteToken(null);
-        savePendingInviteToken(null);
-        return true;
-      }
-      if (videoPlayerSession) {
-        if (videoBackHandlerRef.current && videoBackHandlerRef.current()) {
-          return true;
-        }
-        setVideoPlayerSession(null);
-        return true;
-      }
-      if (lightboxMedia) {
-        setLightboxMedia(null);
-        return true;
-      }
-      if (forwardingMessage) {
-        setForwardingMessage(null);
-        return true;
-      }
-      if (discoverCreateKind) {
-        setDiscoverCreateKind(null);
-        return true;
-      }
-      if (settingsGroupId) {
-        setSettingsGroupId(null);
-        return true;
-      }
-      if (inspectedProfile) {
-        setInspectedProfile(null);
-        return true;
-      }
-      if (addFriendOpen) {
-        setAddFriendOpen(false);
-        return true;
-      }
-      if (createGroupOpen) {
-        setCreateGroupOpen(false);
-        return true;
-      }
-      if (joinGroupOpen) {
-        setJoinGroupOpen(false);
-        return true;
-      }
-      if (coinCenterOpen) {
-        setCoinCenterOpen(false);
-        return true;
-      }
-      if (shardsOpen) {
-        setShardsOpen(false);
-        return true;
-      }
-      if (shopOpen) {
-        setShopOpen(false);
-        return true;
-      }
-      if (activeTab === 'home' && activeConversationId) {
-        if (groupBackHandlerRef.current && groupBackHandlerRef.current()) {
-          return true;
-        }
-        setActiveConversationId(null);
-        return true;
-      }
-      if (activeTab !== 'home') {
-        navigateToTab('home');
-        return true;
-      }
-      return false;
-    }).then((fn) => {
-      cleanup = fn;
     });
-    return () => cleanup();
-  }, [
-    inviteRouteToken,
-    videoPlayerSession,
-    lightboxMedia,
-    forwardingMessage,
-    discoverCreateKind,
-    settingsGroupId,
-    inspectedProfile,
-    addFriendOpen,
-    createGroupOpen,
-    joinGroupOpen,
-    coinCenterOpen,
-    shardsOpen,
-    shopOpen,
-    activeTab,
-    activeConversationId,
-    navigateToTab,
-    callSession,
-  ]);
+    return () => {
+      active = false;
+      cleanup();
+    };
+  }, []);
 
   const conversationsRef = useRef<Conversation[]>([]);
   useEffect(() => {
@@ -578,8 +688,41 @@ export default function App() {
   }, []);
 
   const loadWorkspaceData = useCallback(async (uid: string) => {
-    setWorkspaceLoading(true);
+    const cachedSnapshot = readWorkspaceSnapshot(uid);
+    if (cachedSnapshot && conversationsRef.current.length === 0) {
+      const snapFriends = dedupeById(cachedSnapshot.friendships);
+      const snapConvs = dedupeById(cachedSnapshot.conversations);
+      const snapPublic = dedupeById(cachedSnapshot.publicGroups);
+      const snapNotifs = dedupeById(cachedSnapshot.notifications);
+      if (snapFriends.length > 0) setFriendships(snapFriends);
+      if (snapConvs.length > 0) {
+        setConversations(snapConvs);
+        conversationsRef.current = snapConvs;
+      }
+      if (snapPublic.length > 0) setPublicGroups(snapPublic);
+      if (snapNotifs.length > 0) setNotifications(snapNotifs);
+      if (cachedSnapshot.ownedDecorationIds) {
+        setOwnedDecorationIds(cachedSnapshot.ownedDecorationIds);
+      }
+      if (cachedSnapshot.ownedProfileEffectIds) {
+        setOwnedProfileEffectIds(cachedSnapshot.ownedProfileEffectIds);
+      }
+      if (cachedSnapshot.shopCatalog && cachedSnapshot.shopCatalog.length > 0) {
+        setShopCatalog(dedupeById(cachedSnapshot.shopCatalog));
+      }
+      if (cachedSnapshot.profileEffectsCatalog && cachedSnapshot.profileEffectsCatalog.length > 0) {
+        setProfileEffectsCatalog(dedupeById(cachedSnapshot.profileEffectsCatalog));
+      }
+      setWorkspaceLoading(false);
+    } else {
+      setWorkspaceLoading(conversationsRef.current.length === 0);
+    }
     setWorkspaceError(null);
+    // Immediately kick off deduplicated fast coin balance refresh in parallel with Wave 1
+    if (firebaseAuth?.currentUser) {
+      setCoinBalanceSyncing(true);
+      void dedupeCoinBalanceRefresh(uid, () => api.fetchFastCoinBalance()).catch(() => null);
+    }
     // Wave 1: Critical path for fast interactive Home rendering
     let myProf: Profile | null = null;
     let friends: Friendship[] = [];
@@ -603,12 +746,27 @@ export default function App() {
     setWorkspaceLoading(false);
 
     if (myProf) {
-      setProfile((prev) => ({
+      const serverCoins = typeof myProf.coins === 'number' ? myProf.coins : undefined;
+      const resolvedSnap =
+        serverCoins !== undefined
+          ? recordConfirmedCoinBalance(uid, serverCoins, {
+              shards: typeof myProf.shards === 'number' ? myProf.shards : undefined,
+              updatedAt:
+                (myProf as Profile & { updated_at?: string }).updated_at ||
+                new Date().toISOString(),
+              source: 'fast_balance',
+            })
+          : readCachedCoinSnapshot(uid);
+      if (resolvedSnap?.confirmed) {
+        setCoinBalanceConfirmed(true);
+        setCoinBalanceSyncing(false);
+      }
+      setProfile({
         ...myProf,
-        ...(prev?.id === myProf.id && typeof prev.coins === 'number'
-          ? { coins: prev.coins }
+        ...(resolvedSnap
+          ? { coins: resolvedSnap.balance, shards: resolvedSnap.shards }
           : {}),
-      }));
+      });
       // Restore cloud-synced language/theme preferences only when user hasn't set an override locally
       if (myProf.preferred_language && !getLanguage(myProf.id)) {
         persistAppLanguage(myProf.preferred_language, myProf.id);
@@ -707,6 +865,10 @@ export default function App() {
           Array.isArray(shopRes.ownedProfileEffectRecords) ? shopRes.ownedProfileEffectRecords : []
         );
         setLastCoinClaimAt(shopRes.lastCoinClaimAt ?? null);
+        recordConfirmedCoinBalance(uid, shopRes.coins, {
+          shards: shopRes.shards,
+          source: 'shop_state',
+        });
         setProfile((prev) =>
           prev
             ? {
@@ -729,6 +891,50 @@ export default function App() {
         setTeamRecruitments(dedupeById(discover.recruitments));
         setCommunityAnnouncements(dedupeById(discover.announcements));
       }
+      writeWorkspaceSnapshot(uid, {
+        friendships: uniqueFriends,
+        conversations: uniqueConvs,
+        publicGroups: Array.isArray(discoverGroups)
+          ? dedupeById(discoverGroups.filter((g) => !g.is_member))
+          : dedupeById(convRes.discoverPublicGroups),
+        notifications: uniqueNotifs,
+        ownedDecorationIds: shopRes?.ownedDecorationIds,
+        ownedProfileEffectIds: shopRes?.ownedProfileEffectIds,
+        shopCatalog: shopRes?.catalog,
+        profileEffectsCatalog: shopRes?.profileEffectsCatalog,
+      });
+    });
+
+    // Save immediate Wave 1 snapshot + idle-prefetch heavy routes & decoration assets
+    writeWorkspaceSnapshot(uid, {
+      friendships: uniqueFriends,
+      conversations: uniqueConvs,
+      publicGroups: dedupeById(convRes.discoverPublicGroups),
+      notifications: uniqueNotifs,
+    });
+    scheduleIdleTask(() => {
+      preloadDecorationAssets(getAllDecorationIds());
+      const avatarUrls: Array<string | null | undefined> = [myProf?.avatar_url];
+      for (const f of uniqueFriends) {
+        avatarUrls.push(f.peer?.avatar_url);
+      }
+      for (const c of uniqueConvs) {
+        avatarUrls.push(c.icon_url, c.peer?.avatar_url);
+        if (Array.isArray(c.members)) {
+          for (const m of c.members) {
+            avatarUrls.push(m.profile?.avatar_url);
+          }
+        }
+      }
+      warmAvatarUrls(avatarUrls, 36);
+      void prefetchLazyChunk('ShopView', loadShopView);
+      void prefetchLazyChunk('CoinCenterView', loadCoinCenterView);
+      void prefetchLazyChunk('ShardsView', loadShardsView);
+      void prefetchLazyChunk('ShayariView', loadShayariView);
+      void prefetchLazyChunk('ShortsView', loadShortsView);
+      void prefetchLazyChunk('CommunityOverviewModal', loadCommunityOverviewModal);
+      void prefetchLazyChunk('GroupSettingsModal', loadGroupSettingsModal);
+      void prefetchLazyChunk('ServerBoostsScreen', loadServerBoostsScreen);
     });
   }, []);
 
@@ -752,6 +958,7 @@ export default function App() {
       if (!fbUser) {
         clearSupabaseBridgeToken();
         api.clearCachedProfile();
+        clearWorkspaceSnapshot();
         setSessionUserId(null);
         setProfile(null);
         setAuthStatus('UNAUTHENTICATED');
@@ -760,7 +967,12 @@ export default function App() {
 
       const cachedProfile = api.readCachedProfile(fbUser.uid);
       if (cachedProfile) {
-        setProfile(cachedProfile);
+        const cachedCoin = readCachedCoinSnapshot(cachedProfile.id);
+        setProfile(
+          cachedCoin ? { ...cachedProfile, coins: cachedCoin.balance, shards: cachedCoin.shards } : cachedProfile
+        );
+        setCoinBalanceConfirmed(Boolean(cachedCoin?.confirmed));
+        setCoinBalanceSyncing(true);
         setSessionUserId(cachedProfile.id);
       }
 
@@ -777,7 +989,26 @@ export default function App() {
       }
 
       const synced = await api.syncFirebaseSessionWithBackend(fbUser);
-      setProfile(synced.profile);
+      setBannedNotice(null);
+      const syncedSnap =
+        typeof synced.profile.coins === 'number'
+          ? recordConfirmedCoinBalance(synced.profile.id, synced.profile.coins, {
+              shards: typeof synced.profile.shards === 'number' ? synced.profile.shards : undefined,
+              updatedAt:
+                (synced.profile as Profile & { updated_at?: string }).updated_at ||
+                new Date().toISOString(),
+              source: 'fast_balance',
+            })
+          : readCachedCoinSnapshot(synced.profile.id);
+      if (syncedSnap?.confirmed) {
+        setCoinBalanceConfirmed(true);
+        setCoinBalanceSyncing(false);
+      }
+      setProfile(
+        syncedSnap
+          ? { ...synced.profile, coins: syncedSnap.balance, shards: syncedSnap.shards }
+          : synced.profile
+      );
       setSessionUserId(synced.profile.id);
       setAuthRestoreError(null);
       setAuthStatus('AUTHENTICATED');
@@ -786,6 +1017,11 @@ export default function App() {
       }
       await loadWorkspaceDataRef.current(synced.profile.id);
     } catch (err) {
+      if (err instanceof api.AccountBannedError) {
+        setBannedNotice(err.ban);
+        setAuthRestoreError(null);
+        return;
+      }
       const formatted = api.formatWorkspaceAuthError(err, null);
       if (profileRef.current) {
         setGlobalNotice(formatted);
@@ -854,6 +1090,10 @@ export default function App() {
             if (!mounted || auth.currentUser) return;
             clearSupabaseBridgeToken();
             api.clearCachedProfile();
+            clearCachedCoinSnapshot();
+            clearWorkspaceSnapshot();
+            setCoinBalanceConfirmed(false);
+            setCoinBalanceSyncing(false);
             setSessionUserId(null);
             setProfile(null);
             setAuthRestoreError(null);
@@ -873,7 +1113,12 @@ export default function App() {
           // users open Home directly while the backend verifies/refreshes in the background.
           const cachedProfile = api.readCachedProfile(fbUser.uid);
           if (cachedProfile) {
-            setProfile(cachedProfile);
+            const cachedCoin = readCachedCoinSnapshot(cachedProfile.id);
+            setProfile(
+              cachedCoin ? { ...cachedProfile, coins: cachedCoin.balance, shards: cachedCoin.shards } : cachedProfile
+            );
+            setCoinBalanceConfirmed(Boolean(cachedCoin?.confirmed));
+            setCoinBalanceSyncing(true);
             setSessionUserId(cachedProfile.id);
             setAuthStatus('AUTHENTICATED');
           } else {
@@ -900,7 +1145,27 @@ export default function App() {
           try {
             const synced = await api.syncFirebaseSessionWithBackend(fbUser);
             if (!mounted || pendingAuthSuccessRef.current) return;
-            setProfile(synced.profile);
+            setBannedNotice(null);
+            const syncedSnap =
+              typeof synced.profile.coins === 'number'
+                ? recordConfirmedCoinBalance(synced.profile.id, synced.profile.coins, {
+                    shards:
+                      typeof synced.profile.shards === 'number' ? synced.profile.shards : undefined,
+                    updatedAt:
+                      (synced.profile as Profile & { updated_at?: string }).updated_at ||
+                      new Date().toISOString(),
+                    source: 'fast_balance',
+                  })
+                : readCachedCoinSnapshot(synced.profile.id);
+            if (syncedSnap?.confirmed) {
+              setCoinBalanceConfirmed(true);
+              setCoinBalanceSyncing(false);
+            }
+            setProfile(
+              syncedSnap
+                ? { ...synced.profile, coins: syncedSnap.balance, shards: syncedSnap.shards }
+                : synced.profile
+            );
             setSessionUserId(synced.profile.id);
             setAuthRestoreError(null);
             setAuthStatus('AUTHENTICATED');
@@ -911,6 +1176,11 @@ export default function App() {
             await loadWorkspaceDataRef.current(synced.profile.id);
           } catch (err) {
             if (!mounted || pendingAuthSuccessRef.current) return;
+            if (err instanceof api.AccountBannedError) {
+              setBannedNotice(err.ban);
+              setAuthRestoreError(null);
+              return;
+            }
             const formatted = api.formatWorkspaceAuthError(err, claimErrorNotice);
             console.error('[FLICK GoogleAuth] Backend session sync failed in onAuthStateChanged:', formatted);
             setGlobalNotice(formatted);
@@ -1006,6 +1276,7 @@ export default function App() {
           try {
             const synced = await api.syncFirebaseSessionWithBackend(firebaseAuth.currentUser);
             if (!mounted) return;
+            setBannedNotice(null);
             setProfile(synced.profile);
             setSessionUserId(synced.profile.id);
             setAuthRestoreError(null);
@@ -1013,6 +1284,11 @@ export default function App() {
             await loadWorkspaceDataRef.current(synced.profile.id);
           } catch (err) {
             if (!mounted) return;
+            if (err instanceof api.AccountBannedError) {
+              setBannedNotice(err.ban);
+              setAuthRestoreError(null);
+              return;
+            }
             const formatted = api.formatWorkspaceAuthError(err, null);
             setGlobalNotice(formatted);
             if (!profileRef.current) {
@@ -1046,15 +1322,32 @@ export default function App() {
         setActiveChannelByConv((prev) => ({ ...prev, [convId]: channelId }));
       }
 
-      setLoadingMessages(true);
+      const existingMsgs = messagesByConvRef.current[convId];
+      const cachedMsgs =
+        existingMsgs && existingMsgs.length > 0
+          ? existingMsgs
+          : readCachedMessages(convId, channelId);
+      if (cachedMsgs && cachedMsgs.length > 0) {
+        if (!existingMsgs || existingMsgs.length === 0) {
+          setMessagesByConv((prev) => ({ ...prev, [convId]: cachedMsgs }));
+        }
+        setLoadingMessages(false);
+      } else {
+        setLoadingMessages(true);
+      }
       try {
         const msgs = dedupeById(await api.fetchMessages(convId, 40, undefined, channelId));
         setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
         setHasMoreByConv((prev) => ({ ...prev, [convId]: msgs.length === 40 }));
+        writeCachedMessages(convId, msgs, channelId);
         if (channelId) {
           void api.markChannelRead(channelId, sessionUserId);
         }
-        const targetConv = conversationsRef.current.find((c) => c.id === convId);
+        let targetConv = conversationsRef.current.find((c) => c.id === convId);
+        if (!targetConv) {
+          await loadWorkspaceData(sessionUserId);
+          targetConv = conversationsRef.current.find((c) => c.id === convId);
+        }
         if (targetConv?.type === 'dm' && firebaseAuth?.currentUser) {
           void api
             .fetchChatStreak(convId)
@@ -1065,7 +1358,7 @@ export default function App() {
         }
         if (opts?.isGroup || targetConv?.type === 'group') {
           void api
-            .fetchGroupWorkspace(convId)
+            .fetchGroupWorkspace(convId, { lite: true })
             .then((ws) => {
               if (Array.isArray(ws.categories)) {
                 setGroupCategoriesByConv((prev) => ({
@@ -1105,7 +1398,9 @@ export default function App() {
                             channels: Array.isArray(ws.channels)
                               ? dedupeById(ws.channels)
                               : c.channels,
-                            members: c.members,
+                            members: Array.isArray(ws.group?.members)
+                              ? ws.group.members
+                              : c.members,
                           }
                         : c
                     )
@@ -1262,20 +1557,52 @@ export default function App() {
       if (!sessionUserId) return;
       setActiveChannelByConv((prev) => ({ ...prev, [convId]: channelId }));
       activeChannelByConvRef.current = { ...activeChannelByConvRef.current, [convId]: channelId };
-      setLoadingMessages(true);
+      const cached = readCachedMessages(convId, channelId);
+      if (cached && cached.length > 0) {
+        setMessagesByConv((prev) => ({ ...prev, [convId]: cached }));
+        setLoadingMessages(false);
+      } else {
+        setLoadingMessages(true);
+      }
       try {
         const msgs = dedupeById(await api.fetchMessages(convId, 40, undefined, channelId));
         setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
         setHasMoreByConv((prev) => ({ ...prev, [convId]: msgs.length === 40 }));
+        writeCachedMessages(convId, msgs, channelId);
         void api.markChannelRead(channelId, sessionUserId);
       } catch (err) {
-        setGlobalNotice(api.extractApiErrorMessage(err, 'Failed to load channel messages.'));
+        if (!cached || cached.length === 0) {
+          setGlobalNotice(api.extractApiErrorMessage(err, 'Failed to load channel messages.'));
+        }
       } finally {
         setLoadingMessages(false);
       }
     },
     [sessionUserId]
   );
+
+  useEffect(() => {
+    const unreadGift = notifications.find(
+      (n) => !n.is_read && n.metadata?.gift_kind === 'shards_plan_gifted'
+    );
+    if (!unreadGift || !sessionUserId) return;
+    const md = (unreadGift.metadata ?? {}) as Record<string, any>;
+    const giftKey = String(md.gift_id || unreadGift.entity_id || unreadGift.id);
+    if (!giftKey || shownShardsGiftPopupIdsRef.current.has(giftKey)) return;
+    shownShardsGiftPopupIdsRef.current.add(giftKey);
+    void refreshShardsState();
+    setShardsPlanGiftPopup({
+      giftId: giftKey,
+      planName: String(md.plan_name || 'Shards Plan'),
+      shardsQuantity: Number(md.shards_quantity ?? 0),
+      giftedBy: String(md.gifted_by || 'Owner'),
+      durationDays: typeof md.duration_days === 'number' ? md.duration_days : null,
+      expiresAt: typeof md.expires_at === 'string' ? md.expires_at : null,
+      giftMessage: typeof md.gift_message === 'string' ? md.gift_message : '',
+      benefits: Array.isArray(md.benefits) ? md.benefits : [],
+    });
+    void api.markNotificationRead(unreadGift.id).catch(() => null);
+  }, [notifications, sessionUserId, refreshShardsState]);
 
   // Realtime Subscriptions (User-level + Active Conversation-level, deduplicated & cleaned up)
   const typingTimeoutsRef = useRef<Record<string, number>>({});
@@ -1325,9 +1652,32 @@ export default function App() {
 
     const globalChannel = supabase
       .channel(`flick-user:${sessionUserId}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'friendships' }, () => {
-        debouncedProfiles.schedule();
-      })
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'friendships',
+          filter: `requester_id=eq.${sessionUserId}`,
+        },
+        () => {
+          api.invalidatePublicProfileCache();
+          debouncedProfiles.schedule();
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'friendships',
+          filter: `addressee_id=eq.${sessionUserId}`,
+        },
+        () => {
+          api.invalidatePublicProfileCache();
+          debouncedProfiles.schedule();
+        }
+      )
       .on(
         'postgres_changes',
         {
@@ -1338,7 +1688,36 @@ export default function App() {
         },
         (payload) => {
           debouncedNotifs.schedule();
-          const row = payload.new as { type?: string; title?: string } | null;
+          const row = payload.new as {
+            id?: string;
+            type?: string;
+            title?: string;
+            metadata?: Record<string, any> | null;
+          } | null;
+          if (row?.metadata?.gift_kind === 'shards_plan_gifted') {
+            void refreshShardsState();
+            void loadWorkspaceData(sessionUserId);
+            const giftKey = String(row.metadata.gift_id || row.id || '');
+            if (payload.eventType === 'INSERT' && giftKey && !shownShardsGiftPopupIdsRef.current.has(giftKey)) {
+              shownShardsGiftPopupIdsRef.current.add(giftKey);
+              setShardsPlanGiftPopup({
+                giftId: giftKey,
+                planName: String(row.metadata.plan_name || 'Shards Plan'),
+                shardsQuantity: Number(row.metadata.shards_quantity ?? 0),
+                giftedBy: String(row.metadata.gifted_by || 'Owner'),
+                durationDays:
+                  typeof row.metadata.duration_days === 'number'
+                    ? row.metadata.duration_days
+                    : null,
+                expiresAt:
+                  typeof row.metadata.expires_at === 'string' ? row.metadata.expires_at : null,
+                giftMessage:
+                  typeof row.metadata.gift_message === 'string' ? row.metadata.gift_message : '',
+                benefits: Array.isArray(row.metadata.benefits) ? row.metadata.benefits : [],
+              });
+            }
+            return;
+          }
           if (
             row?.type === 'gift_received' ||
             (typeof row?.title === 'string' && row.title.toLowerCase().includes('gift'))
@@ -1375,12 +1754,37 @@ export default function App() {
           void refreshShopGifts();
         }
       )
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, () => {
-        debouncedConvs.schedule();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, () => {
-        debouncedProfiles.schedule();
-      })
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'conversation_members',
+          filter: `user_id=eq.${sessionUserId}`,
+        },
+        () => {
+          debouncedConvs.schedule();
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'profiles',
+          filter: `id=eq.${sessionUserId}`,
+        },
+        (payload) => {
+          api.invalidatePublicProfileCache(sessionUserId);
+          const nextRow = payload.new as Partial<Profile> | null;
+          if (nextRow && nextRow.id === sessionUserId) {
+            if (typeof nextRow.coins === 'number') {
+              recordConfirmedCoinBalance(sessionUserId, nextRow.coins, { source: 'realtime' });
+            }
+            setProfile((prev) => (prev ? { ...prev, ...nextRow } : prev));
+          }
+        }
+      )
       .on(
         'postgres_changes',
         {
@@ -1392,20 +1796,49 @@ export default function App() {
         (payload) => {
           const nextRow = payload.new as { balance?: number } | null;
           if (typeof nextRow?.balance === 'number') {
+            recordConfirmedCoinBalance(sessionUserId, nextRow.balance, { source: 'realtime' });
             setProfile((prev) => (prev ? { ...prev, coins: nextRow.balance } : prev));
           }
         }
       )
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_streaks' }, () => {
-        debouncedStreaks.schedule();
-      })
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'chat_streaks' },
+        (payload) => {
+          const streakConvId =
+            (payload.new as { conversation_id?: string } | null)?.conversation_id ||
+            (payload.old as { conversation_id?: string } | null)?.conversation_id ||
+            '';
+          const isMyDm =
+            streakConvId &&
+            conversationsRef.current.some(
+              (c) => c.id === streakConvId && c.type === 'dm'
+            );
+          if (!isMyDm) return;
+          if (!perfDiagnostics.recordRealtimeEvent('chat_streaks', streakConvId)) {
+            return;
+          }
+          debouncedStreaks.schedule();
+        }
+      )
       .subscribe();
+
+    const unsubCoinSnap = subscribeCoinSnapshot(sessionUserId, (snap) => {
+      setCoinBalanceConfirmed(snap.confirmed);
+      setCoinBalanceSyncing(snap.syncing);
+      setProfile((prev) =>
+        prev && prev.id === snap.userId
+          ? { ...prev, coins: snap.balance, shards: snap.shards ?? prev.shards }
+          : prev
+      );
+    });
 
     return () => {
       debouncedNotifs.cancel();
       debouncedConvs.cancel();
       debouncedProfiles.cancel();
       debouncedStreaks.cancel();
+      unsubCoinSnap();
       void globalChannel.unsubscribe();
     };
   }, [sessionUserId, refreshShopGifts]);
@@ -1434,7 +1867,149 @@ export default function App() {
     };
   }, [profile?.id]);
 
-  // Global 1:1 Voice & Video Call session + incoming call inbox + pending call recovery + push action routing
+  const showForegroundNotificationToast = useCallback(
+    (raw: Record<string, unknown>, title?: string, body?: string) => {
+      const normalized = capturePendingNotification(raw);
+      // Clear from pending queue since user hasn't tapped yet — toast holds payload locally
+      if (normalized) {
+        consumePendingNotification();
+      }
+      const nextTitle = title || (typeof raw.senderName === 'string' ? raw.senderName : 'FLICK CHAT');
+      const nextBody =
+        body ||
+        (raw.type === 'incoming_call'
+          ? 'Incoming call'
+          : raw.type === 'announcement'
+          ? 'New update available'
+          : 'New notification');
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setForegroundToast({ id, title: nextTitle, body: nextBody, payload: normalized });
+      if (fgToastTimerRef.current) window.clearTimeout(fgToastTimerRef.current);
+      fgToastTimerRef.current = window.setTimeout(() => {
+        setForegroundToast((prev) => (prev?.id === id ? null : prev));
+      }, 2200);
+    },
+    []
+  );
+
+  const executeNotificationTarget = useCallback(
+    (payload: PendingNotificationPayload | null, currentProfile: Profile) => {
+      if (!payload) return;
+      const target = resolveNotificationTarget(payload);
+      if (target.kind === 'incoming_call') {
+        void callManager.recoverPendingCalls(currentProfile);
+        return;
+      }
+      if (target.kind === 'conversation') {
+        setActiveTab('home');
+        void handleSelectConversation(target.conversationId).catch(() => {
+          setActiveTab('home');
+        });
+        return;
+      }
+      if (target.kind === 'friend_requests') {
+        setActiveTab('notification');
+        return;
+      }
+      if (target.kind === 'invite') {
+        savePendingInviteToken(target.inviteToken);
+        setInviteRouteToken(target.inviteToken);
+        return;
+      }
+      if (target.kind === 'poll') {
+        setActivePollId(target.pollId);
+        return;
+      }
+      if (target.kind === 'announcement') {
+        const loader = target.announcementId
+          ? api.fetchPublishedAnnouncementById(target.announcementId)
+          : api.fetchActiveAnnouncements().then((list) => list[0] ?? null);
+        void loader
+          .then((ann) => {
+            if (ann) setActiveAnnouncementModal(ann);
+          })
+          .catch(() => undefined);
+        return;
+      }
+      if (target.kind === 'tag_assigned') {
+        void authApiFetch('/api/me/pending-tag-celebration')
+          .then((res) => (res.ok ? res.json() : null))
+          .then((json: { event?: TagAssignmentEvent | null } | null) => {
+            if (json?.event) setPendingTagEvent(json.event);
+          })
+          .catch(() => undefined);
+        setActiveTab('profile');
+        return;
+      }
+      setActiveTab('home');
+    },
+    [handleSelectConversation]
+  );
+
+  // Fetch one-time tag congratulations popup ONLY after verified auth & profile load
+  useEffect(() => {
+    if (authStatus !== 'AUTHENTICATED' || !profile?.id) return;
+    let active = true;
+    void authApiFetch('/api/me/pending-tag-celebration')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: { event?: TagAssignmentEvent | null } | null) => {
+        if (active && json?.event) {
+          setPendingTagEvent(json.event);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [authStatus, profile?.id]);
+
+  // Capture notification taps unconditionally on mount (survives cold start & auth race)
+  useEffect(() => {
+    let stopPushEarly = () => {};
+    void subscribePushNotificationActions({
+      onForegroundReceived: (data) => {
+        const activeProfile = profileRef.current;
+        if (data.type === 'incoming_call' && activeProfile) {
+          void callManager.recoverPendingCalls(activeProfile);
+        }
+        showForegroundNotificationToast(
+          data as unknown as Record<string, unknown>,
+          data.title,
+          data.body
+        );
+        if (activeProfile) {
+          void api
+            .fetchNotifications(activeProfile.id)
+            .then((list) => setNotifications(dedupeById(list)))
+            .catch(() => {});
+        }
+      },
+      onActionPerformed: (data) => {
+        const captured = capturePendingNotification(data as unknown as Record<string, unknown>);
+        const activeProfile = profileRef.current;
+        if (activeProfile && captured) {
+          const consumed = consumePendingNotification();
+          executeNotificationTarget(consumed, activeProfile);
+        }
+      },
+    }).then((fn) => {
+      stopPushEarly = fn;
+    });
+    return () => {
+      stopPushEarly();
+    };
+  }, [executeNotificationTarget, showForegroundNotificationToast]);
+
+  // Safely consume any buffered cold-start notification payload once auth & profile are ready
+  useEffect(() => {
+    if (authStatus !== 'AUTHENTICATED' || !profile) return;
+    const pending = consumePendingNotification();
+    if (pending) {
+      executeNotificationTarget(pending, profile);
+    }
+  }, [authStatus, profile, executeNotificationTarget]);
+
+  // Global 1:1 Voice & Video Call session + incoming call inbox + pending call recovery + app resume sync
   useEffect(() => {
     const unsubSession = callManager.subscribe(setCallSession);
     if (!profile) {
@@ -1447,9 +2022,9 @@ export default function App() {
     void callManager.recoverPendingCalls(profile);
 
     let stopResume = () => {};
-    let stopPushActions = () => {};
     void subscribeAppResume(() => {
       void callManager.recoverPendingCalls(profile);
+      void dedupeCoinBalanceRefresh(profile.id, () => api.fetchFastCoinBalance()).catch(() => null);
       // Silently refresh Firebase ID token on Android WebView resume without flashing AuthGate
       const currentFbUser = firebaseAuth?.currentUser;
       if (currentFbUser && !pendingAuthSuccessRef.current) {
@@ -1467,43 +2042,13 @@ export default function App() {
     }).then((fn) => {
       stopResume = fn;
     });
-    void subscribePushNotificationActions({
-      onForegroundReceived: (data) => {
-        if (data.type === 'incoming_call') {
-          void callManager.recoverPendingCalls(profile);
-        }
-        void api.fetchNotifications(profile.id).then((list) => setNotifications(dedupeById(list))).catch(() => {});
-      },
-      onActionPerformed: (data) => {
-        if (data.type === 'incoming_call') {
-          void callManager.recoverPendingCalls(profile);
-          return;
-        }
-        if (data.type === 'dm_message' && data.conversationId) {
-          setActiveTab('home');
-          void handleSelectConversation(String(data.conversationId));
-          return;
-        }
-        if (data.type === 'group_invite') {
-          if (data.inviteToken) {
-            savePendingInviteToken(String(data.inviteToken));
-            setInviteRouteToken(String(data.inviteToken));
-          } else {
-            setActiveTab('notification');
-          }
-        }
-      },
-    }).then((fn) => {
-      stopPushActions = fn;
-    });
 
     return () => {
       unsubSession();
       stopInbox();
       stopResume();
-      stopPushActions();
     };
-  }, [profile, handleSelectConversation]);
+  }, [profile]);
 
   const profileStatusRef = useRef(profile?.status);
   useEffect(() => {
@@ -1559,9 +2104,129 @@ export default function App() {
     const refetchCurrentChannelMessages = () => {
       const channelId = resolveActiveChannelId(convId);
       void api.fetchMessages(convId, 40, undefined, channelId).then((msgs) => {
-        setMessagesByConv((prev) => ({ ...prev, [convId]: dedupeById(msgs) }));
+        setMessagesByConv((prev) => ({
+          ...prev,
+          [convId]: mergeMessagesGapRecovery(
+            (prev[convId] ?? []).filter((m) => m.id.startsWith('optimistic:')),
+            dedupeById(msgs),
+            sessionUserId
+          ),
+        }));
       });
     };
+
+    const recoverGapAndFlushQueue = () => {
+      const channelId = resolveActiveChannelId(convId);
+      const current = messagesByConvRef.current[convId] ?? [];
+      const confirmed = current.filter((m) => !m.id.startsWith('optimistic:'));
+      const lastConfirmed = confirmed[confirmed.length - 1];
+      if (lastConfirmed?.created_at) {
+        void api
+          .fetchMessagesSince(convId, lastConfirmed.created_at, channelId)
+          .then((missed) => {
+            if (missed.length === 0) return;
+            setMessagesByConv((prev) => ({
+              ...prev,
+              [convId]: mergeMessagesGapRecovery(prev[convId] ?? [], missed, sessionUserId),
+            }));
+          })
+          .catch(() => {
+            refetchCurrentChannelMessages();
+          });
+      } else {
+        refetchCurrentChannelMessages();
+      }
+
+      if (offlineSendQueueRef.current && offlineSendQueueRef.current.size > 0) {
+        void offlineSendQueueRef.current.flush(async (task) => {
+          try {
+            const created = await api.sendMessage({
+              conversationId: task.conversationId,
+              senderId: sessionUserId,
+              content: task.content,
+              messageType:
+                task.messageType === 'announcement' ||
+                task.messageType === 'gif' ||
+                task.messageType === 'sticker'
+                  ? task.messageType
+                  : 'text',
+              replyToId: task.replyToId ?? null,
+              channelId: task.channelId ?? null,
+              clientNonce: task.nonce,
+            });
+            setMessagesByConv((prev) => ({
+              ...prev,
+              [task.conversationId]: mergeMessageRealtime(
+                prev[task.conversationId] ?? [],
+                {
+                  ...created,
+                  clientNonce: task.nonce,
+                  deliveryStatus: 'sent',
+                  sender: profileRef.current ?? undefined,
+                  reactions: [],
+                  reads: [],
+                },
+                sessionUserId
+              ),
+            }));
+            return true;
+          } catch {
+            return false;
+          }
+        });
+      }
+    };
+
+    const debouncedChannelRefetch = createDebouncedTask(() => {
+      refetchCurrentChannelMessages();
+    }, 200);
+    const debouncedConvRefresh = createDebouncedTask(() => {
+      api.invalidateConversationsCache(sessionUserId);
+      void api.fetchConversations(sessionUserId, { force: true }).then((res) => {
+        const unique = dedupeById(res.memberConversations);
+        conversationsRef.current = unique;
+        setConversations(unique);
+      });
+    }, 250);
+    const debouncedWorkspaceLiteRefresh = createDebouncedTask(() => {
+      api.invalidateGroupWorkspaceCache(convId);
+      void api
+        .fetchGroupWorkspace(convId, { lite: true, force: true })
+        .then((ws) => {
+          if (Array.isArray(ws.categories)) {
+            setGroupCategoriesByConv((prev) => ({
+              ...prev,
+              [convId]: dedupeById(ws.categories ?? []),
+            }));
+          }
+          if (Array.isArray(ws.roles)) {
+            setGroupRolesByConv((prev) => ({
+              ...prev,
+              [convId]: dedupeById(ws.roles ?? []),
+            }));
+          }
+          if (Array.isArray(ws.permissionOverrides)) {
+            setGroupOverridesByConv((prev) => ({
+              ...prev,
+              [convId]: dedupeById(ws.permissionOverrides ?? []),
+            }));
+          }
+          if (ws.myPermissions) {
+            setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
+          }
+          if (Array.isArray(ws.channels)) {
+            const uniqueChannels = dedupeById(ws.channels);
+            setConversations((prev) => {
+              const updated = prev.map((c) =>
+                c.id === convId ? { ...c, channels: uniqueChannels } : c
+              );
+              conversationsRef.current = updated;
+              return updated;
+            });
+          }
+        })
+        .catch(() => {});
+    }, 250);
 
     const channel = supabase
       .channel(`conv:${convId}`)
@@ -1573,8 +2238,46 @@ export default function App() {
           table: 'messages',
           filter: `conversation_id=eq.${convId}`,
         },
-        () => {
-          refetchCurrentChannelMessages();
+        (payload) => {
+          if (payload.eventType === 'DELETE') {
+            const deletedId = (payload.old as { id?: string } | null)?.id;
+            if (deletedId) {
+              setMessagesByConv((prev) => {
+                const current = prev[convId];
+                if (!current) return prev;
+                return { ...prev, [convId]: current.filter((m) => m.id !== deletedId) };
+              });
+            }
+            return;
+          }
+
+          const rawRow = payload.new as Record<string, any> | null;
+          if (!rawRow?.id) {
+            debouncedChannelRefetch.schedule();
+            return;
+          }
+
+          const activeChId = resolveActiveChannelId(convId);
+          if (activeChId && rawRow.channel_id && rawRow.channel_id !== activeChId) {
+            return;
+          }
+
+          if (!perfDiagnostics.recordRealtimeEvent('messages', `${payload.eventType}:${rawRow.id}`)) {
+            return;
+          }
+
+          void api
+            .hydrateRealtimeMessage(rawRow)
+            .then((hydrated) => {
+              setMessagesByConv((prev) => ({
+                ...prev,
+                [convId]: mergeMessageRealtime(prev[convId] ?? [], hydrated, sessionUserId),
+              }));
+            })
+            .catch(() => {
+              debouncedChannelRefetch.schedule();
+            });
+
           const targetConv = conversationsRef.current.find((c) => c.id === convId);
           if (targetConv?.type === 'dm' && firebaseAuth?.currentUser) {
             void api
@@ -1595,6 +2298,7 @@ export default function App() {
           filter: `conversation_id=eq.${convId}`,
         },
         () => {
+          if (!perfDiagnostics.recordRealtimeEvent('chat_streaks', convId)) return;
           if (firebaseAuth?.currentUser) {
             void api
               .fetchChatStreak(convId)
@@ -1614,6 +2318,7 @@ export default function App() {
           filter: `conversation_id=eq.${convId}`,
         },
         () => {
+          if (!perfDiagnostics.recordRealtimeEvent('chat_streak_daily_activity', convId)) return;
           if (firebaseAuth?.currentUser) {
             void api
               .fetchChatStreak(convId)
@@ -1624,8 +2329,23 @@ export default function App() {
           }
         }
       )
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reactions' }, refetchCurrentChannelMessages)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reactions' }, (payload) => {
+        const msgId =
+          (payload.new as { message_id?: string } | null)?.message_id ||
+          (payload.old as { message_id?: string } | null)?.message_id;
+        const current = messagesByConvRef.current[convId] ?? [];
+        if (msgId && !current.some((m) => m.id === msgId)) return;
+        if (!perfDiagnostics.recordRealtimeEvent('message_reactions', `${convId}:${msgId ?? 'any'}`)) {
+          return;
+        }
+        debouncedChannelRefetch.schedule();
+      })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reads' }, (payload) => {
+        const msgId =
+          (payload.new as { message_id?: string } | null)?.message_id ||
+          (payload.old as { message_id?: string } | null)?.message_id;
+        const currentMsgs = messagesByConvRef.current[convId] ?? [];
+        if (msgId && !currentMsgs.some((m) => m.id === msgId)) return;
         if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
           const row = payload.new as { message_id?: string; user_id?: string; read_at?: string } | null;
           if (row?.message_id && row?.user_id) {
@@ -1644,7 +2364,10 @@ export default function App() {
             return;
           }
         }
-        refetchCurrentChannelMessages();
+        if (!perfDiagnostics.recordRealtimeEvent('message_reads', `${convId}:${msgId ?? 'any'}`)) {
+          return;
+        }
+        debouncedChannelRefetch.schedule();
       })
       .on(
         'postgres_changes',
@@ -1655,11 +2378,8 @@ export default function App() {
           filter: `conversation_id=eq.${convId}`,
         },
         () => {
-          void api.fetchConversations(sessionUserId).then((res) => {
-            const unique = dedupeById(res.memberConversations);
-            conversationsRef.current = unique;
-            setConversations(unique);
-          });
+          if (!perfDiagnostics.recordRealtimeEvent('conversation_members', convId)) return;
+          debouncedConvRefresh.schedule();
         }
       )
       .on(
@@ -1671,11 +2391,8 @@ export default function App() {
           filter: `conversation_id=eq.${convId}`,
         },
         () => {
-          void api.fetchConversations(sessionUserId).then((res) => {
-            const unique = dedupeById(res.memberConversations);
-            conversationsRef.current = unique;
-            setConversations(unique);
-          });
+          if (!perfDiagnostics.recordRealtimeEvent('group_channels', convId)) return;
+          debouncedWorkspaceLiteRefresh.schedule();
         }
       )
       .on(
@@ -1687,17 +2404,8 @@ export default function App() {
           filter: `conversation_id=eq.${convId}`,
         },
         () => {
-          void api
-            .fetchGroupWorkspace(convId)
-            .then((ws) => {
-              if (Array.isArray(ws.categories)) {
-                setGroupCategoriesByConv((prev) => ({
-                  ...prev,
-                  [convId]: dedupeById(ws.categories ?? []),
-                }));
-              }
-            })
-            .catch(() => {});
+          if (!perfDiagnostics.recordRealtimeEvent('group_categories', convId)) return;
+          debouncedWorkspaceLiteRefresh.schedule();
         }
       )
       .on(
@@ -1709,30 +2417,8 @@ export default function App() {
           filter: `conversation_id=eq.${convId}`,
         },
         () => {
-          void api
-            .fetchGroupWorkspace(convId)
-            .then((ws) => {
-              if (Array.isArray(ws.permissionOverrides)) {
-                setGroupOverridesByConv((prev) => ({
-                  ...prev,
-                  [convId]: dedupeById(ws.permissionOverrides ?? []),
-                }));
-              }
-              if (ws.myPermissions) {
-                setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
-              }
-              if (Array.isArray(ws.channels)) {
-                setConversations((prev) => {
-                  const uniqueChannels = dedupeById(ws.channels ?? []);
-                  const updated = prev.map((c) =>
-                    c.id === convId ? { ...c, channels: uniqueChannels } : c
-                  );
-                  conversationsRef.current = updated;
-                  return updated;
-                });
-              }
-            })
-            .catch(() => {});
+          if (!perfDiagnostics.recordRealtimeEvent('channel_permission_overrides', convId)) return;
+          debouncedWorkspaceLiteRefresh.schedule();
         }
       )
       .on(
@@ -1744,20 +2430,8 @@ export default function App() {
           filter: `conversation_id=eq.${convId}`,
         },
         () => {
-          void api
-            .fetchGroupWorkspace(convId)
-            .then((ws) => {
-              if (Array.isArray(ws.roles)) {
-                setGroupRolesByConv((prev) => ({
-                  ...prev,
-                  [convId]: dedupeById(ws.roles ?? []),
-                }));
-              }
-              if (ws.myPermissions) {
-                setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
-              }
-            })
-            .catch(() => {});
+          if (!perfDiagnostics.recordRealtimeEvent('group_roles', convId)) return;
+          debouncedWorkspaceLiteRefresh.schedule();
         }
       )
       .on(
@@ -1769,11 +2443,9 @@ export default function App() {
           filter: `conversation_id=eq.${convId}`,
         },
         () => {
-          void api.fetchConversations(sessionUserId).then((res) => {
-            const unique = dedupeById(res.memberConversations);
-            conversationsRef.current = unique;
-            setConversations(unique);
-          });
+          if (!perfDiagnostics.recordRealtimeEvent('community_boosts', convId)) return;
+          api.invalidateServerBoostCache(convId);
+          debouncedConvRefresh.schedule();
         }
       )
       .on(
@@ -1831,7 +2503,7 @@ export default function App() {
             return { ...prev, [convId]: next };
           });
         } else {
-          refetchCurrentChannelMessages();
+          debouncedChannelRefetch.schedule();
         }
       })
       .on('broadcast', { event: 'typing' }, ({ payload }) => {
@@ -1853,7 +2525,7 @@ export default function App() {
       })
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
-          refetchCurrentChannelMessages();
+          recoverGapAndFlushQueue();
         }
       });
 
@@ -1865,21 +2537,33 @@ export default function App() {
       }));
     });
 
+    let lastResumeSyncAt = 0;
     const handleResumeSync = () => {
       if (document.visibilityState !== 'visible') return;
-      refetchCurrentChannelMessages();
+      const now = Date.now();
+      if (now - lastResumeSyncAt < 2500) return;
+      lastResumeSyncAt = now;
+      recoverGapAndFlushQueue();
       void api.fetchConversations(sessionUserId).then((res) => {
         const unique = dedupeById(res.memberConversations);
         conversationsRef.current = unique;
         setConversations(unique);
       });
     };
+    const handleOnlineReconnect = () => {
+      recoverGapAndFlushQueue();
+    };
     document.addEventListener('visibilitychange', handleResumeSync);
     window.addEventListener('focus', handleResumeSync);
+    window.addEventListener('online', handleOnlineReconnect);
 
     return () => {
+      debouncedChannelRefetch.cancel();
+      debouncedConvRefresh.cancel();
+      debouncedWorkspaceLiteRefresh.cancel();
       document.removeEventListener('visibilitychange', handleResumeSync);
       window.removeEventListener('focus', handleResumeSync);
+      window.removeEventListener('online', handleOnlineReconnect);
       activeChannelRef.current = null;
       void channel.unsubscribe();
     };
@@ -1983,60 +2667,204 @@ export default function App() {
   ) => {
     if (!profile) return;
     const targetChannelId = params.channelId ?? resolveActiveChannelId(convId);
-    const created = await api.sendMessage({
+    const clientNonce = generateClientNonce();
+    const existingList = messagesByConvRef.current[convId] ?? [];
+    const replyTarget = params.replyToId
+      ? existingList.find((m) => m.id === params.replyToId) ?? null
+      : null;
+
+    const optimisticMsg = buildOptimisticMessage({
       conversationId: convId,
-      senderId: profile.id,
-      content: params.content,
-      messageType: params.messageType,
-      mediaUrl: params.mediaUrl,
-      mediaTitle: params.mediaTitle,
-      replyToId: params.replyToId,
-      attachmentFile: params.attachmentFile,
-      maxUploadBytes: shardsState?.uploadLimitBytes,
-      uploadTierLabel:
-        shardsState?.effectiveTier === 'shards'
-          ? 'Shards'
-          : shardsState?.effectiveTier === 'basic'
-          ? 'Shards Basic'
-          : 'Free',
-      onUploadProgress: params.onUploadProgress,
-      voiceBlob: params.voiceBlob,
       channelId: targetChannelId,
+      senderId: profile.id,
+      senderProfile: profile,
+      content: params.content,
+      messageType: params.voiceBlob
+        ? 'voice'
+        : params.attachmentFile
+        ? params.attachmentFile.type.startsWith('image/')
+          ? 'image'
+          : params.attachmentFile.type.startsWith('video/')
+          ? 'video'
+          : 'file'
+        : params.messageType ?? 'text',
+      replyTo: replyTarget,
+      attachmentName: params.attachmentFile?.name ?? params.mediaTitle ?? null,
+      attachmentMime: params.attachmentFile?.type ?? null,
+      attachmentSize: params.attachmentFile?.size ?? null,
+      attachmentPreviewUrl: params.mediaUrl ?? null,
+      clientNonce,
     });
-    setMessagesByConv((prev) => {
-      const list = prev[convId] ?? [];
-      if (list.some((m) => m.id === created.id)) return prev;
-      return {
+
+    setMessagesByConv((prev) => ({
+      ...prev,
+      [convId]: mergeMessageRealtime(prev[convId] ?? [], optimisticMsg, profile.id),
+    }));
+
+    try {
+      const targetGroupConv = conversationsRef.current.find((c) => c.id === convId);
+      const effectiveMaxUploadBytes =
+        targetGroupConv?.type === 'group'
+          ? getEffectiveServerUploadLimitBytes(
+              targetGroupConv.activated_boost_level,
+              shardsState?.effectiveTier ?? 'free'
+            )
+          : shardsState?.uploadLimitBytes;
+
+      const created = await api.sendMessage({
+        conversationId: convId,
+        senderId: profile.id,
+        content: params.content,
+        messageType: params.messageType,
+        mediaUrl: params.mediaUrl,
+        mediaTitle: params.mediaTitle,
+        replyToId: params.replyToId,
+        attachmentFile: params.attachmentFile,
+        maxUploadBytes: effectiveMaxUploadBytes,
+        uploadTierLabel:
+          shardsState?.effectiveTier === 'shards'
+            ? 'Shards'
+            : shardsState?.effectiveTier === 'basic'
+            ? 'Shards Basic'
+            : targetGroupConv?.type === 'group' && (targetGroupConv.activated_boost_level ?? 0) >= 2
+            ? `Boost Lv.${targetGroupConv.activated_boost_level}`
+            : 'Free',
+        onUploadProgress: params.onUploadProgress,
+        voiceBlob: params.voiceBlob,
+        channelId: targetChannelId,
+        clientNonce,
+      });
+      setMessagesByConv((prev) => ({
         ...prev,
-        [convId]: [...list, { ...created, sender: profile, reactions: [], reads: [] }],
-      };
-    });
+        [convId]: mergeMessageRealtime(
+          prev[convId] ?? [],
+          {
+            ...created,
+            clientNonce,
+            deliveryStatus: 'sent',
+            sender: profile,
+            reactions: [],
+            reads: [],
+          },
+          profile.id
+        ),
+      }));
 
-    // Refresh DM streak immediately after sending a message
-    const sentConv = conversationsRef.current.find((c) => c.id === convId);
-    if (sentConv?.type === 'dm' && firebaseAuth?.currentUser) {
-      void api
-        .fetchChatStreak(convId)
-        .then((streakState) => {
-          setStreaksByConv((prev) => ({ ...prev, [convId]: streakState }));
-        })
-        .catch(() => {});
-    }
+      // Refresh DM streak asynchronously without blocking message confirmation
+      const sentConv = conversationsRef.current.find((c) => c.id === convId);
+      if (sentConv?.type === 'dm' && firebaseAuth?.currentUser) {
+        void api
+          .fetchChatStreak(convId)
+          .then((streakState) => {
+            setStreaksByConv((prev) => ({ ...prev, [convId]: streakState }));
+          })
+          .catch(() => {});
+      }
 
-    // Replying in a conversation confirms the sender viewed incoming messages currently loaded.
-    const unreadIncomingIds = (messagesByConv[convId] ?? [])
-      .filter(
-        (m) =>
-          m.sender_id !== profile.id &&
-          !m.deleted_at &&
-          m.message_type !== 'system' &&
-          !(m.reads ?? []).some((r) => r.user_id === profile.id)
-      )
-      .map((m) => m.id);
-    if (unreadIncomingIds.length > 0) {
-      handleMessagesViewed(convId, unreadIncomingIds);
+      const unreadIncomingIds = (messagesByConvRef.current[convId] ?? [])
+        .filter(
+          (m) =>
+            m.sender_id !== profile.id &&
+            !m.deleted_at &&
+            m.message_type !== 'system' &&
+            !(m.reads ?? []).some((r) => r.user_id === profile.id)
+        )
+        .map((m) => m.id);
+      if (unreadIncomingIds.length > 0) {
+        handleMessagesViewed(convId, unreadIncomingIds);
+      }
+    } catch (err) {
+      const errorText = api.extractApiErrorMessage(err, 'Failed to send message.');
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [convId]: (prev[convId] ?? []).map((m) =>
+          m.id === optimisticMsg.id || m.clientNonce === clientNonce
+            ? { ...m, deliveryStatus: 'failed', errorMessage: errorText }
+            : m
+        ),
+      }));
+
+      if (
+        !params.attachmentFile &&
+        !params.voiceBlob &&
+        typeof navigator !== 'undefined' &&
+        !navigator.onLine &&
+        offlineSendQueueRef.current
+      ) {
+        offlineSendQueueRef.current.enqueue({
+          nonce: clientNonce,
+          conversationId: convId,
+          channelId: targetChannelId,
+          content: params.content,
+          messageType: params.messageType ?? 'text',
+          replyToId: params.replyToId ?? null,
+          createdAt: Date.now(),
+        });
+      }
+      throw err;
     }
   };
+
+  const handleRetryMessage = useCallback(
+    async (convId: string, failedMsg: Message) => {
+      if (!profile) return;
+      const clientNonce = failedMsg.clientNonce || failedMsg.client_nonce || generateClientNonce();
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [convId]: (prev[convId] ?? []).map((m) =>
+          m.id === failedMsg.id
+            ? { ...m, deliveryStatus: 'sending', errorMessage: null, clientNonce }
+            : m
+        ),
+      }));
+
+      try {
+        const created = await api.sendMessage({
+          conversationId: convId,
+          senderId: profile.id,
+          content: failedMsg.content,
+          messageType:
+            failedMsg.message_type === 'announcement' ||
+            failedMsg.message_type === 'gif' ||
+            failedMsg.message_type === 'sticker'
+              ? failedMsg.message_type
+              : 'text',
+          mediaUrl: failedMsg.attachment_url,
+          mediaTitle: failedMsg.attachment_name,
+          replyToId: failedMsg.reply_to_id,
+          channelId: failedMsg.channel_id ?? resolveActiveChannelId(convId),
+          clientNonce,
+        });
+        offlineSendQueueRef.current?.remove(clientNonce);
+        setMessagesByConv((prev) => ({
+          ...prev,
+          [convId]: mergeMessageRealtime(
+            prev[convId] ?? [],
+            {
+              ...created,
+              clientNonce,
+              deliveryStatus: 'sent',
+              sender: profile,
+              reactions: [],
+              reads: [],
+            },
+            profile.id
+          ),
+        }));
+      } catch (err) {
+        const errorText = api.extractApiErrorMessage(err, 'Retry failed.');
+        setMessagesByConv((prev) => ({
+          ...prev,
+          [convId]: (prev[convId] ?? []).map((m) =>
+            m.id === failedMsg.id || m.clientNonce === clientNonce
+              ? { ...m, deliveryStatus: 'failed', errorMessage: errorText }
+              : m
+          ),
+        }));
+      }
+    },
+    [profile, resolveActiveChannelId]
+  );
 
   const handleLeaveVoice = useCallback(async () => {
     if (voiceSessionRef.current) {
@@ -2122,10 +2950,16 @@ export default function App() {
         await voiceSessionRef.current.leave();
         voiceSessionRef.current = null;
       }
+      const boostCaps = getServerBoostEntitlements(targetConv?.activated_boost_level);
       const session = await joinGroupVoiceRoom({
         conversationId: convId,
         channelId: voiceCh?.id ?? channelId ?? null,
         userId: profile.id,
+        audioBitrateKbps: Math.min(
+          boostCaps.voiceAudioBitrateKbps,
+          targetConv?.voice_bitrate_kbps ?? boostCaps.voiceAudioBitrateKbps
+        ),
+        hdScreenShare: boostCaps.hdStreaming || Boolean(targetConv?.hd_streaming_enabled),
         onSpeakingChange: (speaking) => {
           setIsSpeaking(speaking);
           setVoiceByConv((prev) => ({
@@ -2225,6 +3059,11 @@ export default function App() {
     [conversations, settingsGroupId]
   );
 
+  const boostScreenGroup = useMemo(
+    () => conversations.find((c) => c.id === boostScreenGroupId) ?? null,
+    [conversations, boostScreenGroupId]
+  );
+
   const communityOverviewGroup = useMemo(
     () => conversations.find((c) => c.id === communityOverviewGroupId) ?? null,
     [conversations, communityOverviewGroupId]
@@ -2283,24 +3122,118 @@ export default function App() {
     }
   }, []);
 
-  const handleBoostCommunity = useCallback(
-    async (grp: Conversation) => {
-      if (!profile) return;
-      try {
-        const res = await api.boostCommunity(grp.id, 1);
-        setConversations((prev) =>
-          prev.map((c) =>
-            c.id === grp.id
-              ? { ...c, boost_count: res.boost_count, boost_level: res.boost_level }
-              : c
-          )
-        );
-        setGlobalNotice(`Boosted ${grp.name || 'community'} to Level ${res.boost_level}!`);
-      } catch (err) {
-        setGlobalNotice(api.extractApiErrorMessage(err, 'Unable to boost community.'));
+  const refreshGroupWorkspaceLocal = useCallback(
+    async (convId: string, opts?: { force?: boolean; lite?: boolean }) => {
+      if (!convId) return;
+      if (opts?.force) {
+        api.invalidateGroupWorkspaceCache(convId);
+      }
+      const ws = await api.fetchGroupWorkspace(convId, {
+        lite: opts?.lite ?? true,
+        force: opts?.force,
+      });
+      if (Array.isArray(ws.categories)) {
+        setGroupCategoriesByConv((prev) => ({
+          ...prev,
+          [convId]: dedupeById(ws.categories ?? []),
+        }));
+      }
+      if (ws.myPermissions) {
+        setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
+      }
+      if (Array.isArray(ws.roles)) {
+        setGroupRolesByConv((prev) => ({ ...prev, [convId]: dedupeById(ws.roles ?? []) }));
+      }
+      if (Array.isArray(ws.permissionOverrides)) {
+        setGroupOverridesByConv((prev) => ({
+          ...prev,
+          [convId]: dedupeById(ws.permissionOverrides ?? []),
+        }));
+      }
+      if (typeof ws.migration028Applied === 'boolean') {
+        setGroupMigration028ByConv((prev) => ({
+          ...prev,
+          [convId]: Boolean(ws.migration028Applied),
+        }));
+      }
+      if (ws.group || Array.isArray(ws.channels) || Array.isArray(ws.categories)) {
+        setConversations((prev) => {
+          const updated = dedupeById(
+            prev.map((c) =>
+              c.id === convId
+                ? {
+                    ...c,
+                    ...(ws.group ? ws.group : {}),
+                    categories: Array.isArray(ws.categories)
+                      ? dedupeById(ws.categories)
+                      : c.categories,
+                    channels: Array.isArray(ws.channels) ? dedupeById(ws.channels) : c.channels,
+                    members: Array.isArray(ws.group?.members) ? ws.group.members : c.members,
+                  }
+                : c
+            )
+          );
+          conversationsRef.current = updated;
+          return updated;
+        });
       }
     },
-    [profile]
+    []
+  );
+
+  const handleOpenServerBoosts = useCallback((grp: Conversation) => {
+    if (!grp?.id) {
+      perfDiagnostics.recordNavigationFailure('openServerBoosts', 'Missing target server ID');
+      return;
+    }
+    const now = Date.now();
+    if (now - lastBoostNavAtRef.current < 220) {
+      return;
+    }
+    lastBoostNavAtRef.current = now;
+    void loadServerBoostsScreen();
+    setCommunityOverviewGroupId(null);
+    setSettingsGroupId(null);
+    setInviteGroupId(null);
+    setCommunityEventsGroupId(null);
+    setInspectedProfile(null);
+    setShopOpen(false);
+    setCoinCenterOpen(false);
+    setShardsOpen(false);
+    setActiveTab('home');
+    setActiveConversationId(grp.id);
+    setBoostScreenGroupId(grp.id);
+    if (typeof window !== 'undefined' && window.history?.pushState) {
+      try {
+        window.history.pushState(
+          { tab: 'home', serverBoostsGroupId: grp.id },
+          '',
+          window.location.pathname
+        );
+      } catch {
+        // Ignore history restrictions in constrained WebViews
+      }
+    }
+  }, []);
+
+  const handleBoostOverviewUpdated = useCallback(
+    (ov: import('./types/flick').ServerBoostOverviewPayload) => {
+      setConversations((prev) => {
+        const updated = prev.map((c) =>
+          c.id === ov.groupId
+            ? {
+                ...c,
+                boost_count: ov.boostCount,
+                boost_level: ov.eligibleLevel,
+                activated_boost_level: ov.activatedLevel,
+              }
+            : c
+        );
+        conversationsRef.current = updated;
+        return updated;
+      });
+    },
+    []
   );
 
   const handleExecuteCommand = useCallback(
@@ -2401,15 +3334,23 @@ export default function App() {
     void refreshShardsState();
   }, [refreshShardsState]);
 
+  // Always hide native splash cleanly when auth resolves OR after a hard 6s cold-start failsafe
   useEffect(() => {
     if (canHideNativeSplash(authStatus, isNativeGoogleBridgeRoute)) {
       void hideNativeSplashScreen();
+      return;
     }
+    const splashFailsafe = window.setTimeout(() => {
+      void hideNativeSplashScreen();
+      setAuthStatus((prev) => {
+        if (prev !== 'INITIALIZING' && prev !== 'RESTORING_SESSION') return prev;
+        if (profileRef.current) return 'AUTHENTICATED';
+        if (firebaseAuth?.currentUser) return 'ERROR';
+        return 'UNAUTHENTICATED';
+      });
+    }, 6_000);
+    return () => window.clearTimeout(splashFailsafe);
   }, [authStatus, isNativeGoogleBridgeRoute]);
-
-  if (isNativeGoogleBridgeRoute) {
-    return <NativeGoogleLoginBridge />;
-  }
 
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeConversationId) ?? null,
@@ -2427,6 +3368,10 @@ export default function App() {
       window.history.replaceState({}, '', profile ? pathForTab(activeTab) : '/');
     }
   }, [profile, activeTab]);
+
+  if (isNativeGoogleBridgeRoute) {
+    return <NativeGoogleLoginBridge />;
+  }
 
   const authScreenView = deriveAuthScreenView({
     status: authStatus,
@@ -2447,6 +3392,24 @@ export default function App() {
           reducedMotion={motionPrefs.reducedMotion}
         />
       </div>
+    );
+  }
+
+  if (bannedNotice) {
+    return (
+      <BanLockOverlay
+        ban={bannedNotice}
+        onSignOut={async () => {
+          callManager.cleanup();
+          callManager.stopListeningForIncomingCalls();
+          await api.signOutAccount().catch(() => {});
+          setBannedNotice(null);
+          setProfile(null);
+          setSessionUserId(null);
+          setAuthRestoreError(null);
+          setAuthStatus('UNAUTHENTICATED');
+        }}
+      />
     );
   }
 
@@ -2508,13 +3471,19 @@ export default function App() {
     );
   }
 
-  if (authScreenView === 'auth' || !profile || pendingAuthSuccess) {
+  if (authScreenView === 'auth' || !profile || pendingAuthSuccess || addAccountMode) {
     return (
       <AuthGate
         reducedMotion={motionPrefs.reducedMotion}
         initialSuccessKind={redirectSuccessKind}
         initialAuthError={redirectAuthError}
         initialPendingLink={redirectPendingLink}
+        addAccountMode={addAccountMode && Boolean(profile)}
+        onCancelAddAccount={() => {
+          setAddAccountMode(false);
+          setRedirectAuthError(null);
+          setPendingAuthSuccess(false);
+        }}
         onPendingAuthSuccess={(pending) => {
           pendingAuthSuccessRef.current = pending;
           setPendingAuthSuccess(pending);
@@ -2522,6 +3491,7 @@ export default function App() {
         onAuthConfirmed={async (confirmedProfile) => {
           pendingAuthSuccessRef.current = false;
           setPendingAuthSuccess(false);
+          setAddAccountMode(false);
           setRedirectSuccessKind(null);
           setRedirectAuthError(null);
           setRedirectPendingLink(null);
@@ -2549,6 +3519,7 @@ export default function App() {
               let claimErrorNotice: string | null = null;
               try {
                 const synced = await api.syncFirebaseSessionWithBackend(firebaseAuth.currentUser);
+                setBannedNotice(null);
                 setProfile(synced.profile);
                 setSessionUserId(synced.profile.id);
                 setAuthStatus('AUTHENTICATED');
@@ -2558,6 +3529,11 @@ export default function App() {
                 }
                 await loadWorkspaceData(synced.profile.id);
               } catch (err) {
+                if (err instanceof api.AccountBannedError) {
+                  setBannedNotice(err.ban);
+                  setAuthRestoreError(null);
+                  return;
+                }
                 const formatted = api.formatWorkspaceAuthError(err, claimErrorNotice);
                 setGlobalNotice(formatted);
                 setAuthRestoreError(formatted);
@@ -2665,6 +3641,8 @@ export default function App() {
                   redGlowBorders={motionPrefs.redGlowBorders}
                   shardsState={shardsState}
                   streaksByConv={streaksByConv}
+                  coinSyncing={coinBalanceSyncing}
+                  coinConfirmed={coinBalanceConfirmed}
                   onOpenShards={() => setShardsOpen(true)}
                   onOpenCoinCenter={() => setCoinCenterOpen(true)}
                   onSelectConversation={(id) => void handleSelectConversation(id)}
@@ -2698,6 +3676,7 @@ export default function App() {
                     setHasMoreByConv((prev) => ({ ...prev, [convId]: older.length === 40 }));
                   }}
                   onSendMessage={handleSendMessage}
+                  onRetryMessage={handleRetryMessage}
                   onEditMessage={async (convId, msgId, newContent) => {
                     await api.editMessage(msgId, newContent);
                     const channelId = resolveActiveChannelId(convId);
@@ -2802,7 +3781,7 @@ export default function App() {
                   onDuplicateChannel={async (convId, channel) => {
                     try {
                       const copy = await api.duplicateGroupChannel(convId, channel.id);
-                      await loadWorkspaceData(profile.id);
+                      await refreshGroupWorkspaceLocal(convId, { force: true, lite: true });
                       setGlobalNotice(`Duplicated as #${copy.name}.`);
                     } catch (err) {
                       setGlobalNotice(api.extractApiErrorMessage(err));
@@ -2811,7 +3790,7 @@ export default function App() {
                   onDeleteChannel={async (convId, channel) => {
                     try {
                       await api.deleteGroupChannel(convId, channel.id);
-                      await loadWorkspaceData(profile.id);
+                      await refreshGroupWorkspaceLocal(convId, { force: true, lite: true });
                       setGlobalNotice(`Deleted #${channel.name}.`);
                     } catch (err) {
                       setGlobalNotice(api.extractApiErrorMessage(err));
@@ -2820,15 +3799,7 @@ export default function App() {
                   onSyncCategoryPermissions={async (convId, category) => {
                     try {
                       const res = await api.syncCategoryPermissions(convId, category.id);
-                      const ws = await api.fetchGroupWorkspace(convId);
-                      setGroupCategoriesByConv((prev) => ({
-                        ...prev,
-                        [convId]: dedupeById(ws.categories ?? []),
-                      }));
-                      setGroupOverridesByConv((prev) => ({
-                        ...prev,
-                        [convId]: dedupeById(ws.permissionOverrides ?? []),
-                      }));
+                      await refreshGroupWorkspaceLocal(convId, { force: true, lite: true });
                       setGlobalNotice(
                         `Synced ${category.name} permissions to ${res.syncedChannels} channel(s).`
                       );
@@ -2839,12 +3810,7 @@ export default function App() {
                   onDeleteCategory={async (convId, category) => {
                     try {
                       await api.deleteGroupCategory(convId, category.id);
-                      const ws = await api.fetchGroupWorkspace(convId);
-                      setGroupCategoriesByConv((prev) => ({
-                        ...prev,
-                        [convId]: dedupeById(ws.categories ?? []),
-                      }));
-                      await loadWorkspaceData(profile.id);
+                      await refreshGroupWorkspaceLocal(convId, { force: true, lite: true });
                       setGlobalNotice(`Deleted category ${category.name}.`);
                     } catch (err) {
                       setGlobalNotice(api.extractApiErrorMessage(err));
@@ -2859,11 +3825,7 @@ export default function App() {
                     [ids[idx], ids[swapIdx]] = [ids[swapIdx], ids[idx]];
                     try {
                       await api.reorderGroupCategories(convId, ids);
-                      const ws = await api.fetchGroupWorkspace(convId);
-                      setGroupCategoriesByConv((prev) => ({
-                        ...prev,
-                        [convId]: dedupeById(ws.categories ?? []),
-                      }));
+                      await refreshGroupWorkspaceLocal(convId, { force: true, lite: true });
                     } catch (err) {
                       setGlobalNotice(api.extractApiErrorMessage(err));
                     }
@@ -2878,7 +3840,7 @@ export default function App() {
                     [ids[idx], ids[swapIdx]] = [ids[swapIdx], ids[idx]];
                     try {
                       await api.reorderGroupChannels(convId, ids);
-                      await loadWorkspaceData(profile.id);
+                      await refreshGroupWorkspaceLocal(convId, { force: true, lite: true });
                     } catch (err) {
                       setGlobalNotice(api.extractApiErrorMessage(err));
                     }
@@ -2888,7 +3850,7 @@ export default function App() {
                     setCommunityEventsInitialCreate(false);
                     setCommunityEventsGroupId(grp.id);
                   }}
-                  onBoostCommunity={handleBoostCommunity}
+                  onBoostCommunity={handleOpenServerBoosts}
                   onCopyInviteLink={handleCopyInviteLink}
                   onCreateChannel={(grp) => {
                     setGroupSettingsInitialSection('channels');
@@ -2900,48 +3862,18 @@ export default function App() {
                   }}
                   onRefreshChannels={async (convId) => {
                     try {
-                      const ws = await api.fetchGroupWorkspace(convId);
-                      setGroupCategoriesByConv((prev) => ({
-                        ...prev,
-                        [convId]: dedupeById(ws.categories ?? []),
-                      }));
-                      setGroupRolesByConv((prev) => ({
-                        ...prev,
-                        [convId]: dedupeById(ws.roles ?? []),
-                      }));
-                      setGroupOverridesByConv((prev) => ({
-                        ...prev,
-                        [convId]: dedupeById(ws.permissionOverrides ?? []),
-                      }));
-                      if (ws.myPermissions) {
-                        setGroupPermissionsByConv((prev) => ({ ...prev, [convId]: ws.myPermissions }));
-                      }
-                      if (Array.isArray(ws.channels)) {
-                        const uniqueChannels = dedupeById(ws.channels);
-                        const uniqueCategories = ws.categories ? dedupeById(ws.categories) : undefined;
-                        setConversations((prev) => {
-                          const updated = prev.map((c) =>
-                            c.id === convId
-                              ? {
-                                  ...c,
-                                  categories: uniqueCategories ?? c.categories,
-                                  channels: uniqueChannels,
-                                }
-                              : c
-                          );
-                          conversationsRef.current = updated;
-                          return updated;
-                        });
-                        if (!activeChannelByConvRef.current[convId] && ws.channels.length > 0) {
-                          const firstText =
-                            ws.channels.find((ch) => ch.channel_type !== 'voice')?.id ?? ws.channels[0].id;
-                          if (firstText) {
-                            setActiveChannelByConv((prev) => ({ ...prev, [convId]: firstText }));
-                            activeChannelByConvRef.current = {
-                              ...activeChannelByConvRef.current,
-                              [convId]: firstText,
-                            };
-                          }
+                      await refreshGroupWorkspaceLocal(convId, { lite: true });
+                      const updated = conversationsRef.current.find((c) => c.id === convId);
+                      const chs = updated?.channels ?? [];
+                      if (!activeChannelByConvRef.current[convId] && chs.length > 0) {
+                        const firstText =
+                          chs.find((ch) => ch.channel_type !== 'voice')?.id ?? chs[0].id;
+                        if (firstText) {
+                          setActiveChannelByConv((prev) => ({ ...prev, [convId]: firstText }));
+                          activeChannelByConvRef.current = {
+                            ...activeChannelByConvRef.current,
+                            [convId]: firstText,
+                          };
                         }
                       }
                     } catch (err) {
@@ -3027,6 +3959,13 @@ export default function App() {
                     await api.clearAllNotifications(profile.id);
                   }}
                   onOpenEntity={(notif) => {
+                    if (notif.type === 'poll' || notif.type === 'poll_announcement') {
+                      const pid = String(notif.metadata?.poll_id || notif.entity_id || '').trim();
+                      if (pid) {
+                        setActivePollId(pid);
+                        return;
+                      }
+                    }
                     if (notif.type === 'group_invite') {
                       const token =
                         notif.metadata?.invite_token ||
@@ -3041,6 +3980,22 @@ export default function App() {
                         void handleSelectConversation(notif.entity_id, { isGroup: true });
                         return;
                       }
+                    }
+                    if (notif.metadata?.gift_kind === 'shards_plan_gifted') {
+                      const md = notif.metadata as Record<string, any>;
+                      void refreshShardsState();
+                      setShardsPlanGiftPopup({
+                        giftId: String(md.gift_id || notif.entity_id || notif.id),
+                        planName: String(md.plan_name || 'Shards Plan'),
+                        shardsQuantity: Number(md.shards_quantity ?? 0),
+                        giftedBy: String(md.gifted_by || 'Owner'),
+                        durationDays:
+                          typeof md.duration_days === 'number' ? md.duration_days : null,
+                        expiresAt: typeof md.expires_at === 'string' ? md.expires_at : null,
+                        giftMessage: typeof md.gift_message === 'string' ? md.gift_message : '',
+                        benefits: Array.isArray(md.benefits) ? md.benefits : [],
+                      });
+                      return;
                     }
                     if (
                       notif.type === 'gift_received' ||
@@ -3154,8 +4109,12 @@ export default function App() {
                 className="h-full w-full"
               >
                 {shopOpen ? (
-                  <Suspense fallback={<FullViewSkeleton />}>
-                  <ShopView
+                  <AppErrorBoundary
+                    fallbackTitle="Unable to open Shop"
+                    onReset={() => setShopOpen(false)}
+                  >
+                    <Suspense fallback={<FullViewSkeleton />}>
+                    <ShopView
                     profile={profile}
                     catalog={shopCatalog}
                     profileEffectsCatalog={profileEffectsCatalog}
@@ -3165,6 +4124,8 @@ export default function App() {
                     equippedDecorationId={profile.equipped_decoration_id ?? null}
                     equippedProfileEffectId={profile.equipped_profile_effect_id ?? null}
                     lastCoinClaimAt={lastCoinClaimAt ?? profile.last_coin_claim_at ?? null}
+                    coinSyncing={coinBalanceSyncing}
+                    coinConfirmed={coinBalanceConfirmed}
                     reducedMotion={motionPrefs.reducedMotion}
                     initialView={shopInitialView}
                     initialDecorationId={shopInitialDecorationId}
@@ -3177,6 +4138,7 @@ export default function App() {
                       const res = await api.purchaseDecoration(decorationId);
                       setOwnedDecorationIds(res.ownedDecorationIds);
                       setOwnedDecorationRecords(Array.isArray(res.inventory) ? res.inventory : []);
+                      recordConfirmedCoinBalance(profile.id, res.coins, { source: 'transaction' });
                       setProfile((prev) =>
                         prev
                           ? {
@@ -3201,6 +4163,7 @@ export default function App() {
                       setOwnedProfileEffectRecords(
                         Array.isArray(res.inventory) ? res.inventory : []
                       );
+                      recordConfirmedCoinBalance(profile.id, res.coins, { source: 'transaction' });
                       setProfile((prev) =>
                         prev
                           ? {
@@ -3232,6 +4195,7 @@ export default function App() {
                         message,
                         idempotencyKey,
                       });
+                      recordConfirmedCoinBalance(profile.id, res.coins, { source: 'transaction' });
                       setProfile((prev) => (prev ? { ...prev, coins: res.coins } : prev));
                       setShopGifts((prev) => dedupeById([res.gift, ...prev]));
                       setGlobalNotice(
@@ -3248,6 +4212,7 @@ export default function App() {
                     onClaimCoins={async () => {
                       const res = await api.claimDailyCoins();
                       setLastCoinClaimAt(res.lastCoinClaimAt);
+                      recordConfirmedCoinBalance(profile.id, res.coins, { source: 'transaction' });
                       setProfile((prev) =>
                         prev
                           ? {
@@ -3265,6 +4230,7 @@ export default function App() {
                     }}
                   />
                   </Suspense>
+                  </AppErrorBoundary>
                 ) : (
                   <ProfileView
                     profile={profile}
@@ -3302,6 +4268,9 @@ export default function App() {
                     }}
                     onOpenCoinCenter={() => setCoinCenterOpen(true)}
                     onOpenShards={() => setShardsOpen(true)}
+                    onOpenAddAccount={() => setAddAccountMode(true)}
+                    onOpenShayari={() => setShayariOpen(true)}
+                    onOpenShorts={() => setShortsOpen(true)}
                     onProfileUpdated={(updated) => setProfile(updated)}
                     onSaveCountry={async (country, country_code) => {
                       const updated = await api.updateMyProfile(profile.id, { country, country_code });
@@ -3348,6 +4317,7 @@ export default function App() {
                     }}
                     onSavePushToken={async (token) => {
                       await api.updateMyProfile(profile.id, { push_token: token });
+                      await api.registerDevicePushToken(token, isNativeAndroid() ? 'android' : 'web');
                     }}
                     onChangePassword={async (pw) => {
                       await api.updatePassword(pw);
@@ -3367,6 +4337,7 @@ export default function App() {
                       setOwnedProfileEffectRecords([]);
                       setProfile(null);
                       setSessionUserId(null);
+                      setBannedNotice(null);
                       setAuthRestoreError(null);
                       setAuthStatus('UNAUTHENTICATED');
                     }}
@@ -3385,6 +4356,7 @@ export default function App() {
                       setOwnedProfileEffectRecords([]);
                       setProfile(null);
                       setSessionUserId(null);
+                      setBannedNotice(null);
                       setAuthRestoreError(null);
                       setAuthStatus('UNAUTHENTICATED');
                     }}
@@ -3554,73 +4526,93 @@ export default function App() {
         }}
       />
 
-      <GroupSettingsModal
-        open={Boolean(settingsGroup)}
-        onClose={() => setSettingsGroupId(null)}
-        reducedMotion={motionPrefs.reducedMotion}
-        group={settingsGroup}
-        currentUserId={profile.id}
-        friends={friendships}
-        isPlatformAdmin={isPlatformAdmin}
-        developerMode={developerMode}
-        initialSection={groupSettingsInitialSection}
-        onWorkspaceUpdated={async () => {
-          await loadWorkspaceData(profile.id);
-          if (settingsGroupId) {
-            void api
-              .fetchGroupWorkspace(settingsGroupId)
-              .then((ws) => {
-                if (Array.isArray(ws.categories)) {
-                  setGroupCategoriesByConv((prev) => ({
-                    ...prev,
-                    [settingsGroupId]: dedupeById(ws.categories ?? []),
-                  }));
+      {settingsGroup && (
+        <AppErrorBoundary
+          fallbackTitle="Unable to open Server Settings"
+          onReset={() => setSettingsGroupId(null)}
+        >
+          <Suspense fallback={<FullViewSkeleton />}>
+            <GroupSettingsModal
+              open={Boolean(settingsGroup)}
+              onClose={() => setSettingsGroupId(null)}
+              reducedMotion={motionPrefs.reducedMotion}
+              group={settingsGroup}
+              currentUserId={profile.id}
+              friends={friendships}
+              isPlatformAdmin={isPlatformAdmin}
+              developerMode={developerMode}
+              initialSection={groupSettingsInitialSection}
+              onWorkspaceUpdated={async () => {
+                if (settingsGroupId) {
+                  await refreshGroupWorkspaceLocal(settingsGroupId, { force: true, lite: true }).catch(() => {});
                 }
-                if (ws.myPermissions) {
-                  setGroupPermissionsByConv((prev) => ({
-                    ...prev,
-                    [settingsGroupId]: ws.myPermissions,
-                  }));
+              }}
+              onInviteFriend={async (groupId, friendUserId) => {
+                await api.inviteFriendToGroup(groupId, friendUserId);
+                await refreshGroupWorkspaceLocal(groupId, { force: true, lite: true });
+              }}
+              onUpdateGroup={async (groupId, updates) => {
+                await api.updateGroupSettings(groupId, updates);
+                await refreshGroupWorkspaceLocal(groupId, { force: true, lite: true });
+              }}
+              onChangeRole={async (groupId, userId, role: GroupRole) => {
+                await api.updateMemberRole(groupId, userId, role);
+                await refreshGroupWorkspaceLocal(groupId, { force: true, lite: true });
+              }}
+              onKickMember={async (groupId, userId) => {
+                await api.removeGroupMember(groupId, userId);
+                await refreshGroupWorkspaceLocal(groupId, { force: true, lite: true });
+              }}
+              onLeaveGroup={async (groupId) => {
+                try {
+                  await api.leaveGroupCommunity(groupId);
+                } catch {
+                  await api.removeGroupMember(groupId, profile.id);
                 }
-              })
-              .catch(() => {});
-          }
-        }}
-        onInviteFriend={async (groupId, friendUserId) => {
-          await api.inviteFriendToGroup(groupId, friendUserId);
-          await loadWorkspaceData(profile.id);
-        }}
-        onUpdateGroup={async (groupId, updates) => {
-          await api.updateGroupSettings(groupId, updates);
-          await loadWorkspaceData(profile.id);
-        }}
-        onChangeRole={async (groupId, userId, role: GroupRole) => {
-          await api.updateMemberRole(groupId, userId, role);
-          await loadWorkspaceData(profile.id);
-        }}
-        onKickMember={async (groupId, userId) => {
-          await api.removeGroupMember(groupId, userId);
-          await loadWorkspaceData(profile.id);
-        }}
-        onLeaveGroup={async (groupId) => {
-          try {
-            await api.leaveGroupCommunity(groupId);
-          } catch {
-            await api.removeGroupMember(groupId, profile.id);
-          }
-          if (activeConversationId === groupId) setActiveConversationId(null);
-          await loadWorkspaceData(profile.id);
-        }}
-        onDeleteGroup={async (groupId) => {
-          if (activeConversationId === groupId) setActiveConversationId(null);
-          setSettingsGroupId(null);
-          await loadWorkspaceData(profile.id);
-        }}
-        onOpenPermissions={(targetType, targetId) => {
-          if (!settingsGroupId) return;
-          setPermModalTarget({ groupId: settingsGroupId, targetType, targetId });
-        }}
-      />
+                if (activeConversationId === groupId) setActiveConversationId(null);
+                await loadWorkspaceData(profile.id);
+              }}
+              onDeleteGroup={async (groupId) => {
+                if (activeConversationId === groupId) setActiveConversationId(null);
+                setSettingsGroupId(null);
+                await loadWorkspaceData(profile.id);
+              }}
+              onOpenPermissions={(targetType, targetId) => {
+                if (!settingsGroupId) return;
+                setPermModalTarget({ groupId: settingsGroupId, targetType, targetId });
+              }}
+            />
+          </Suspense>
+        </AppErrorBoundary>
+      )}
+
+      {boostScreenGroup && (
+        <AppErrorBoundary
+          fallbackTitle="Unable to open Server Boosts"
+          onReset={() => setBoostScreenGroupId(null)}
+        >
+          <Suspense fallback={<FullViewSkeleton />}>
+            <ServerBoostsScreen
+              group={boostScreenGroup}
+              onBack={() => setBoostScreenGroupId(null)}
+              onClose={() => setBoostScreenGroupId(null)}
+              onOpenServerTagSettings={() => {
+                const targetId = boostScreenGroup.id;
+                setBoostScreenGroupId(null);
+                setGroupSettingsInitialSection('server_tag');
+                setSettingsGroupId(targetId);
+              }}
+              onOpenSoundboardSettings={() => {
+                const targetId = boostScreenGroup.id;
+                setBoostScreenGroupId(null);
+                setGroupSettingsInitialSection('soundboard');
+                setSettingsGroupId(targetId);
+              }}
+              onOverviewUpdated={handleBoostOverviewUpdated}
+            />
+          </Suspense>
+        </AppErrorBoundary>
+      )}
 
       {permModalTarget && (() => {
         const permConv = conversations.find((c) => c.id === permModalTarget.groupId);
@@ -3639,59 +4631,40 @@ export default function App() {
           permConv.created_by === profile.id ||
           permConv.members?.find((m) => m.user_id === profile.id)?.role === 'owner';
         return (
-          <Suspense fallback={null}>
-          <ChannelPermissionsModal
-            open={Boolean(target)}
-            onClose={() => setPermModalTarget(null)}
-            groupId={permConv.id}
-            targetType={permModalTarget.targetType}
-            target={target}
-            parentCategory={parentCat}
-            roles={groupRolesByConv[permConv.id] ?? []}
-            members={permConv.members ?? []}
-            overrides={groupOverridesByConv[permConv.id] ?? []}
-            isOwner={ownerMatch}
-            currentUserId={profile.id}
-            migration028Applied={groupMigration028ByConv[permConv.id] ?? true}
-            onUpdated={async () => {
-              const ws = await api.fetchGroupWorkspace(permConv.id);
-              setGroupCategoriesByConv((prev) => ({
-                ...prev,
-                [permConv.id]: dedupeById(ws.categories ?? []),
-              }));
-              setGroupRolesByConv((prev) => ({
-                ...prev,
-                [permConv.id]: dedupeById(ws.roles ?? []),
-              }));
-              setGroupOverridesByConv((prev) => ({
-                ...prev,
-                [permConv.id]: dedupeById(ws.permissionOverrides ?? []),
-              }));
-              if (ws.myPermissions) {
-                setGroupPermissionsByConv((prev) => ({
-                  ...prev,
-                  [permConv.id]: ws.myPermissions,
-                }));
-              }
-              if (Array.isArray(ws.channels)) {
-                const uniqueChannels = dedupeById(ws.channels);
-                setConversations((prev) => {
-                  const updated = prev.map((c) =>
-                    c.id === permConv.id ? { ...c, channels: uniqueChannels } : c
-                  );
-                  conversationsRef.current = updated;
-                  return updated;
-                });
-              }
-            }}
-          />
-          </Suspense>
+          <AppErrorBoundary
+            fallbackTitle="Unable to open Channel Permissions"
+            onReset={() => setPermModalTarget(null)}
+          >
+            <Suspense fallback={null}>
+            <ChannelPermissionsModal
+              open={Boolean(target)}
+              onClose={() => setPermModalTarget(null)}
+              groupId={permConv.id}
+              targetType={permModalTarget.targetType}
+              target={target}
+              parentCategory={parentCat}
+              roles={groupRolesByConv[permConv.id] ?? []}
+              members={permConv.members ?? []}
+              overrides={groupOverridesByConv[permConv.id] ?? []}
+              isOwner={ownerMatch}
+              currentUserId={profile.id}
+              migration028Applied={groupMigration028ByConv[permConv.id] ?? true}
+              onUpdated={async () => {
+                await refreshGroupWorkspaceLocal(permConv.id, { force: true, lite: true });
+              }}
+            />
+            </Suspense>
+          </AppErrorBoundary>
         );
       })()}
 
       {communityOverviewGroup && (
-        <Suspense fallback={null}>
-        <CommunityOverviewModal
+        <AppErrorBoundary
+          fallbackTitle="Unable to open Community Overview"
+          onReset={() => setCommunityOverviewGroupId(null)}
+        >
+          <Suspense fallback={null}>
+          <CommunityOverviewModal
           group={communityOverviewGroup}
           myPermissions={groupPermissionsByConv[communityOverviewGroup.id] ?? null}
           isOwner={
@@ -3708,7 +4681,7 @@ export default function App() {
           developerMode={developerMode}
           hideMutedChannels={Boolean(hideMutedChannelsByConv[communityOverviewGroup.id])}
           onClose={() => setCommunityOverviewGroupId(null)}
-          onBoost={() => handleBoostCommunity(communityOverviewGroup)}
+          onBoost={() => handleOpenServerBoosts(communityOverviewGroup)}
           onInvite={() => {
             const targetId = communityOverviewGroup.id;
             setCommunityOverviewGroupId(null);
@@ -3767,7 +4740,7 @@ export default function App() {
           onUpdatePrivacyToggle={async (key, next) => {
             try {
               await api.patchGroupSettings(communityOverviewGroup.id, { [key]: next });
-              await loadWorkspaceData(profile.id);
+              await refreshGroupWorkspaceLocal(communityOverviewGroup.id, { force: true, lite: true });
             } catch (err) {
               setGlobalNotice(api.extractApiErrorMessage(err, 'Unable to update privacy setting.'));
             }
@@ -3786,60 +4759,79 @@ export default function App() {
           }}
         />
         </Suspense>
+        </AppErrorBoundary>
       )}
 
       {inviteGroup && (
         <div className="fixed inset-0 z-[92] bg-[#050505] light:bg-[#F5F5F7]">
-          <Suspense fallback={<FullViewSkeleton />}>
-            <ServerInviteView
-              group={inviteGroup}
-              friendships={friendships}
-              currentUserId={profile.id}
-              canCreateInvites={
-                inviteGroup.created_by === profile.id ||
-                inviteGroup.members?.find((m) => m.user_id === profile.id)?.role === 'owner' ||
-                groupPermissionsByConv[inviteGroup.id]?.invite_members !== false ||
-                Boolean(groupPermissionsByConv[inviteGroup.id]?.manage_invites)
-              }
-              onBack={() => setInviteGroupId(null)}
-            />
-          </Suspense>
+          <AppErrorBoundary
+            fallbackTitle="Unable to open Server Invites"
+            onReset={() => setInviteGroupId(null)}
+          >
+            <Suspense fallback={<FullViewSkeleton />}>
+              <ServerInviteView
+                group={inviteGroup}
+                friendships={friendships}
+                currentUserId={profile.id}
+                canCreateInvites={
+                  inviteGroup.created_by === profile.id ||
+                  inviteGroup.members?.find((m) => m.user_id === profile.id)?.role === 'owner' ||
+                  groupPermissionsByConv[inviteGroup.id]?.invite_members !== false ||
+                  Boolean(groupPermissionsByConv[inviteGroup.id]?.manage_invites)
+                }
+                onBack={() => setInviteGroupId(null)}
+              />
+            </Suspense>
+          </AppErrorBoundary>
         </div>
       )}
 
       {overviewReportTarget && (
-        <Suspense fallback={null}>
-          <ReportModal
-            open={Boolean(overviewReportTarget)}
-            onClose={() => setOverviewReportTarget(null)}
-            groupId={overviewReportTarget.groupId}
-            currentUserId={profile.id}
-            targetType="group"
-            targetLabel={overviewReportTarget.targetLabel}
-            reducedMotion={motionPrefs.reducedMotion}
-          />
-        </Suspense>
+        <AppErrorBoundary
+          fallbackTitle="Unable to open Report"
+          onReset={() => setOverviewReportTarget(null)}
+        >
+          <Suspense fallback={null}>
+            <ReportModal
+              open={Boolean(overviewReportTarget)}
+              onClose={() => setOverviewReportTarget(null)}
+              groupId={overviewReportTarget.groupId}
+              currentUserId={profile.id}
+              targetType="group"
+              targetLabel={overviewReportTarget.targetLabel}
+              reducedMotion={motionPrefs.reducedMotion}
+            />
+          </Suspense>
+        </AppErrorBoundary>
       )}
 
       {communityEventsGroup && (
-        <Suspense fallback={null}>
-        <CommunityEventsModal
-          groupId={communityEventsGroup.id}
-          groupName={communityEventsGroup.name || 'Community'}
-          canManageEvents={
-            communityEventsGroup.created_by === profile.id ||
-            ['owner', 'admin'].includes(
-              communityEventsGroup.members?.find((m) => m.user_id === profile.id)?.role || ''
-            ) ||
-            Boolean(groupPermissionsByConv[communityEventsGroup.id]?.manage_events)
-          }
-          initialShowCreate={communityEventsInitialCreate}
-          onClose={() => {
+        <AppErrorBoundary
+          fallbackTitle="Unable to open Community Events"
+          onReset={() => {
             setCommunityEventsGroupId(null);
             setCommunityEventsInitialCreate(false);
           }}
-        />
-        </Suspense>
+        >
+          <Suspense fallback={null}>
+          <CommunityEventsModal
+            groupId={communityEventsGroup.id}
+            groupName={communityEventsGroup.name || 'Community'}
+            canManageEvents={
+              communityEventsGroup.created_by === profile.id ||
+              ['owner', 'admin'].includes(
+                communityEventsGroup.members?.find((m) => m.user_id === profile.id)?.role || ''
+              ) ||
+              Boolean(groupPermissionsByConv[communityEventsGroup.id]?.manage_events)
+            }
+            initialShowCreate={communityEventsInitialCreate}
+            onClose={() => {
+              setCommunityEventsGroupId(null);
+              setCommunityEventsInitialCreate(false);
+            }}
+          />
+          </Suspense>
+        </AppErrorBoundary>
       )}
 
       <ForwardMessageModal
@@ -3919,9 +4911,11 @@ export default function App() {
         }}
       />
 
-      <Suspense fallback={null}>
-        <CallOverlay session={callSession} currentUser={profile} />
-      </Suspense>
+      <AppErrorBoundary fallbackTitle="Call overlay paused">
+        <Suspense fallback={null}>
+          <CallOverlay session={callSession} currentUser={profile} />
+        </Suspense>
+      </AppErrorBoundary>
 
       <AnimatePresence>
         {coinCenterOpen && (
@@ -3933,29 +4927,38 @@ export default function App() {
             transition={{ duration: motionPrefs.reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
             className="fixed inset-0 z-[65] bg-[#000000] light:bg-[#F5F5F7]"
           >
-            <Suspense fallback={<FullViewSkeleton />}>
-            <CoinCenterView
-              currentBalance={profile.coins ?? 0}
-              lastCoinClaimAt={lastCoinClaimAt ?? profile.last_coin_claim_at ?? null}
-              reducedMotion={motionPrefs.reducedMotion}
-              onBalanceUpdated={(nextBalance) => {
-                setProfile((prev) => (prev ? { ...prev, coins: nextBalance } : prev));
-              }}
-              onDailyClaimed={({ coins: nextBalance, lastCoinClaimAt: claimedAt }) => {
-                setLastCoinClaimAt(claimedAt);
-                setProfile((prev) =>
-                  prev ? { ...prev, coins: nextBalance, last_coin_claim_at: claimedAt } : prev
-                );
-              }}
-              onClose={() => setCoinCenterOpen(false)}
-              onOpenShop={() => {
-                setCoinCenterOpen(false);
-                setShopInitialView('home');
-                navigateToTab('profile');
-                setShopOpen(true);
-              }}
-            />
-            </Suspense>
+            <AppErrorBoundary
+              fallbackTitle="Unable to open Coin Center"
+              onReset={() => setCoinCenterOpen(false)}
+            >
+              <Suspense fallback={<FullViewSkeleton />}>
+              <CoinCenterView
+                currentBalance={profile.coins ?? 0}
+                lastCoinClaimAt={lastCoinClaimAt ?? profile.last_coin_claim_at ?? null}
+                coinSyncing={coinBalanceSyncing}
+                coinConfirmed={coinBalanceConfirmed}
+                reducedMotion={motionPrefs.reducedMotion}
+                onBalanceUpdated={(nextBalance) => {
+                  recordConfirmedCoinBalance(profile.id, nextBalance, { source: 'transaction' });
+                  setProfile((prev) => (prev ? { ...prev, coins: nextBalance } : prev));
+                }}
+                onDailyClaimed={({ coins: nextBalance, lastCoinClaimAt: claimedAt }) => {
+                  setLastCoinClaimAt(claimedAt);
+                  recordConfirmedCoinBalance(profile.id, nextBalance, { source: 'transaction' });
+                  setProfile((prev) =>
+                    prev ? { ...prev, coins: nextBalance, last_coin_claim_at: claimedAt } : prev
+                  );
+                }}
+                onClose={() => setCoinCenterOpen(false)}
+                onOpenShop={() => {
+                  setCoinCenterOpen(false);
+                  setShopInitialView('home');
+                  navigateToTab('profile');
+                  setShopOpen(true);
+                }}
+              />
+              </Suspense>
+            </AppErrorBoundary>
           </motion.div>
         )}
       </AnimatePresence>
@@ -3970,15 +4973,20 @@ export default function App() {
             transition={{ duration: motionPrefs.reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
             className="fixed inset-0 z-[60] bg-[#050608] light:bg-[#F5F5F7]"
           >
-            <Suspense fallback={<FullViewSkeleton />}>
-            <ShardsView
-              profile={profile}
-              shardsState={shardsState}
-              reducedMotion={motionPrefs.reducedMotion}
-              onClose={() => setShardsOpen(false)}
-              onRefreshState={refreshShardsState}
-            />
-            </Suspense>
+            <AppErrorBoundary
+              fallbackTitle="Unable to open Shards"
+              onReset={() => setShardsOpen(false)}
+            >
+              <Suspense fallback={<FullViewSkeleton />}>
+              <ShardsView
+                profile={profile}
+                shardsState={shardsState}
+                reducedMotion={motionPrefs.reducedMotion}
+                onClose={() => setShardsOpen(false)}
+                onRefreshState={refreshShardsState}
+              />
+              </Suspense>
+            </AppErrorBoundary>
           </motion.div>
         )}
       </AnimatePresence>
@@ -4007,6 +5015,147 @@ export default function App() {
           navigateToTab('profile');
         }}
       />
+
+      <ShardsPlanGiftPopup
+        gift={shardsPlanGiftPopup}
+        reducedMotion={motionPrefs.reducedMotion}
+        onClose={() => setShardsPlanGiftPopup(null)}
+        onOpenShards={() => {
+          setShardsPlanGiftPopup(null);
+          setShardsOpen(true);
+        }}
+      />
+
+      {/* Non-blocking Foreground Push Notification Toast (~2s) */}
+      <AnimatePresence>
+        {foregroundToast && (
+          <motion.button
+            key={foregroundToast.id}
+            type="button"
+            initial={motionPrefs.reducedMotion ? false : { opacity: 0, y: -16 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={motionPrefs.reducedMotion ? undefined : { opacity: 0, y: -16 }}
+            transition={{ duration: 0.18 }}
+            onClick={() => {
+              const target = foregroundToast.payload;
+              setForegroundToast(null);
+              if (target && profile) {
+                executeNotificationTarget(target, profile);
+              }
+            }}
+            className="fixed top-4 left-1/2 -translate-x-1/2 z-[240] w-[calc(100%-24px)] max-w-sm rounded-[18px] bg-[#0B0B0B]/95 backdrop-blur-md border-[1.5px] border-white px-4 py-3 text-left shadow-[0_18px_50px_rgba(0,0,0,0.85)] cursor-pointer"
+          >
+            <p className="font-display text-xs font-bold text-white truncate">
+              {foregroundToast.title}
+            </p>
+            <p className="text-[11px] text-[#D4D4D8] truncate mt-0.5">
+              {foregroundToast.body}
+            </p>
+            {(foregroundToast.payload?.type === 'poll' ||
+              foregroundToast.payload?.type === 'poll_announcement' ||
+              Boolean(foregroundToast.payload?.pollId)) && (
+              <span className="mt-2 inline-flex rounded-lg bg-white px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wide text-black">
+                VOTE NOW
+              </span>
+            )}
+          </motion.button>
+        )}
+      </AnimatePresence>
+
+      {/* Poll Voting Modal (deep-linked from notifications, foreground toast & push taps) */}
+      {activePollId && (
+        <AppErrorBoundary
+          fallbackTitle="Unable to load poll"
+          onReset={() => setActivePollId(null)}
+        >
+          <Suspense fallback={null}>
+            <PollVoteModal
+              pollId={activePollId}
+              onClose={() => setActivePollId(null)}
+              onVoted={(updatedPoll) => {
+                setNotifications((prev) =>
+                  prev.map((n) =>
+                    (n.type === 'poll' || n.type === 'poll_announcement') &&
+                    (n.entity_id === updatedPoll.id || n.metadata?.poll_id === updatedPoll.id)
+                      ? {
+                          ...n,
+                          is_read: true,
+                          metadata: {
+                            ...(n.metadata || {}),
+                            poll_completed: true,
+                            poll_total_votes: updatedPoll.total_votes,
+                          },
+                        }
+                      : n
+                  )
+                );
+              }}
+              onOpenConversation={(convId, chId) => {
+                setActiveTab('home');
+                void handleSelectConversation(convId, chId ? { isGroup: true } : undefined).catch(() => undefined);
+              }}
+            />
+          </Suspense>
+        </AppErrorBoundary>
+      )}
+
+      {/* Published Announcement Display Modal */}
+      {activeAnnouncementModal && (
+        <AnnouncementDisplayBox
+          announcement={activeAnnouncementModal}
+          mode="modal"
+          reducedMotion={motionPrefs.reducedMotion}
+          onDismiss={() => setActiveAnnouncementModal(null)}
+        />
+      )}
+
+      {/* One-Time VIP Tag Assignment Congratulations Popup */}
+      <TagCongratulationsPopup
+        event={pendingTagEvent}
+        reducedMotion={motionPrefs.reducedMotion}
+        onDismiss={async (eventId) => {
+          setPendingTagEvent(null);
+          try {
+            await authApiFetch(`/api/me/tag-celebrations/${encodeURIComponent(eventId)}/dismiss`, {
+              method: 'POST',
+            });
+          } catch {
+            // Non-fatal; will not spam during this session
+          }
+        }}
+      />
+
+      {/* Dedicated Shayari View (strictly separate from Chat & Shorts) */}
+      {shayariOpen && (
+        <div className="fixed inset-0 z-[180] bg-black overflow-y-auto pt-safe pb-safe">
+          <AppErrorBoundary
+            fallbackTitle="Unable to load Shayari"
+            onReset={() => setShayariOpen(false)}
+          >
+            <Suspense fallback={<FullViewSkeleton />}>
+              <ShayariView profile={profile} onBack={() => setShayariOpen(false)} />
+            </Suspense>
+          </AppErrorBoundary>
+        </div>
+      )}
+
+      {/* Dedicated Shorts View (strictly separate from Chat & Shayari) */}
+      {shortsOpen && (
+        <div className="fixed inset-0 z-[180] bg-black overflow-y-auto pt-safe pb-safe">
+          <AppErrorBoundary
+            fallbackTitle="Unable to load Shorts"
+            onReset={() => setShortsOpen(false)}
+          >
+            <Suspense fallback={<FullViewSkeleton />}>
+              <ShortsView
+                profile={profile}
+                shardsTier={shardsState?.effectiveTier ?? 'free'}
+                onBack={() => setShortsOpen(false)}
+              />
+            </Suspense>
+          </AppErrorBoundary>
+        </div>
+      )}
     </div>
   );
 }

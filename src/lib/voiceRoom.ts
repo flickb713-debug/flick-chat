@@ -90,6 +90,8 @@ export async function joinGroupVoiceRoom(params: {
   conversationId: string;
   channelId?: string | null;
   userId: string;
+  audioBitrateKbps?: number;
+  hdScreenShare?: boolean;
   onSpeakingChange: (speaking: boolean) => void;
   onError: (msg: string) => void;
   onRemoteScreenStream?: (peerId: string, stream: MediaStream) => void;
@@ -213,7 +215,20 @@ export async function joinGroupVoiceRoom(params: {
     peers.set(remoteUserId, pc);
     params.onPeerStateChange?.(remoteUserId, 'connecting');
 
-    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+    localStream.getTracks().forEach((track) => {
+      const sender = pc.addTrack(track, localStream);
+      if (track.kind === 'audio' && params.audioBitrateKbps && typeof sender.getParameters === 'function') {
+        try {
+          const current = sender.getParameters();
+          if (current && Array.isArray(current.encodings) && current.encodings.length > 0) {
+            current.encodings[0].maxBitrate = Math.max(64000, params.audioBitrateKbps * 1000);
+            void sender.setParameters(current).catch(() => {});
+          }
+        } catch {
+          // Ignore browsers without RTCRtpSender.setParameters support
+        }
+      }
+    });
     if (screenTrack && screenTrack.readyState === 'live' && screenSession) {
       pc.addTrack(screenTrack, screenSession.stream);
     }
@@ -464,6 +479,7 @@ export async function joinGroupVoiceRoom(params: {
       }
 
       const capture = await startScreenShareCapture({
+        hd: Boolean(params.hdScreenShare),
         onSystemStop: (reason) => {
           void stopScreenShareInternal(reason || 'system_stopped');
         },

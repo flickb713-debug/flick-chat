@@ -16,6 +16,7 @@ import {
   evaluateDailyLoginStatus,
   INITIAL_STARTER_COINS as SHARED_INITIAL_STARTER_COINS,
 } from '../src/lib/dailyLoginReward.ts';
+import { loadPlatformOwnerSettings } from './ownerExtensionRouter.ts';
 
 export interface CoinsVerifiedUser {
   uid: string;
@@ -1236,6 +1237,122 @@ export function createCoinsRouter(deps: {
   router.use(deps.authMiddleware);
 
   // --------------------------------------------------------------------------
+  // FAST LIGHTWEIGHT COIN BALANCE FETCH (No daily task generation overhead)
+  // GET /api/coins/balance
+  // --------------------------------------------------------------------------
+  router.get('/balance', async (req: CoinsAuthenticatedRequest, res) => {
+    try {
+      const supabaseAdmin = deps.resolveSupabaseAdmin();
+      const fbUser = req.firebaseUser;
+      if (!supabaseAdmin || !fbUser) {
+        res.status(503).json({ error: 'Database or authentication unavailable.' });
+        return;
+      }
+
+      const byUid = await supabaseAdmin
+        .from('profiles')
+        .select('id, coins, shards, updated_at')
+        .eq('firebase_uid', fbUser.uid)
+        .maybeSingle();
+
+      let row: any = byUid.data;
+      if (byUid.error && isMissingCoinsSchemaError(byUid.error)) {
+        const fb = await supabaseAdmin
+          .from('profiles')
+          .select('id, coins')
+          .eq('firebase_uid', fbUser.uid)
+          .maybeSingle();
+        row = fb.data;
+      }
+
+      if (!row && fbUser.email) {
+        const byEmail = await supabaseAdmin
+          .from('profiles')
+          .select('id, coins, shards, updated_at')
+          .eq('email', fbUser.email.trim().toLowerCase())
+          .maybeSingle();
+        row = byEmail.data;
+      }
+
+      if (!row) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+
+      const balance =
+        typeof row.coins === 'number' && Number.isFinite(row.coins)
+          ? Math.max(0, Math.floor(row.coins))
+          : INITIAL_STARTER_COINS;
+      const shards =
+        typeof row.shards === 'number' && Number.isFinite(row.shards)
+          ? Math.max(0, Math.floor(row.shards))
+          : 0;
+
+      res.set('Cache-Control', 'no-store');
+      res.json({
+        userId: row.id,
+        balance,
+        shards,
+        updatedAt: typeof row.updated_at === 'string' ? row.updated_at : new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch coin balance.',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // USER COIN TRANSACTION HISTORY (Paginated & filterable by txType)
+  // GET /api/coins/transactions
+  // --------------------------------------------------------------------------
+  router.get('/transactions', async (req: CoinsAuthenticatedRequest, res) => {
+    try {
+      const supabaseAdmin = deps.resolveSupabaseAdmin();
+      const fbUser = req.firebaseUser;
+      if (!supabaseAdmin || !fbUser) {
+        res.status(503).json({ error: 'Database or authentication unavailable.' });
+        return;
+      }
+
+      const profile = await resolveProfileByFirebaseUid(supabaseAdmin, fbUser);
+      if (!profile) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+
+      const limit = Math.min(100, Math.max(5, Number(req.query.limit) || 40));
+      const txType = typeof req.query.txType === 'string' ? req.query.txType.trim() : '';
+
+      let query = supabaseAdmin
+        .from('coin_transactions')
+        .select('*')
+        .eq('user_id', profile.id)
+        .order('created_at', { ascending: false })
+        .limit(limit);
+
+      if (txType && txType !== 'all') {
+        query = query.eq('tx_type', txType);
+      }
+
+      const txRes = await query;
+      const balance =
+        typeof profile.coins === 'number' && Number.isFinite(profile.coins)
+          ? Math.max(0, Math.floor(profile.coins))
+          : INITIAL_STARTER_COINS;
+
+      res.json({
+        balance,
+        transactions: Array.isArray(txRes.data) ? (txRes.data as CoinTransactionRecord[]) : [],
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load coin transactions.',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
   // MODULE 1 & 4: COIN CENTER STATE + ASIA/KARACHI DAILY TASKS
   // GET /api/coins/center
   // --------------------------------------------------------------------------
@@ -1332,6 +1449,12 @@ export function createCoinsRouter(deps: {
       const me = await resolveProfileByFirebaseUid(supabaseAdmin, fbUser);
       if (!me) {
         res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+
+      const ownerCfg = await loadPlatformOwnerSettings(supabaseAdmin);
+      if (!ownerCfg.settings.coins.leaderboardEnabled) {
+        res.status(403).json({ error: 'Coin leaderboard is currently disabled by application settings.' });
         return;
       }
 

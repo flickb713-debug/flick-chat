@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   AtSign,
+  BarChart2,
   Bell,
   Check,
   CheckCheck,
@@ -20,6 +21,7 @@ import {
 import { Avatar } from './Avatar';
 import { BrandLogo } from './BrandLogo';
 import { LoadingSpinner } from './LoadingSpinner';
+import { PollIconDisplay } from './polls/PollIconDisplay';
 import { dedupeById } from '../lib/dedupe';
 import { formatRelativeTime } from '../lib/validation';
 import { useI18n } from '../lib/i18n';
@@ -27,6 +29,7 @@ import type { AppNotification, DmMessageRequest } from '../types/flick';
 
 type NotifCategory =
   | 'all'
+  | 'polls'
   | 'messages'
   | 'message_requests'
   | 'friend_requests'
@@ -56,6 +59,7 @@ interface NotificationsViewProps {
 
 const CATEGORIES: Array<{ id: NotifCategory; labelKey: string; fallbackLabel?: string }> = [
   { id: 'all', labelKey: 'notif.all' },
+  { id: 'polls', labelKey: 'notif.polls', fallbackLabel: 'Polls' },
   { id: 'messages', labelKey: 'notif.messages' },
   { id: 'message_requests', labelKey: 'notif.messageRequests', fallbackLabel: 'Message Requests' },
   { id: 'friend_requests', labelKey: 'notif.friendRequests' },
@@ -109,7 +113,16 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
     if (category === 'message_requests') return [];
     return dedupeById(
       notifications.filter((n) => {
+        // Hide completed poll notifications from the active notification view without deleting poll/history
+        if (
+          (n.type === 'poll' || n.type === 'poll_announcement') &&
+          Boolean(n.metadata?.poll_completed)
+        ) {
+          return false;
+        }
         if (category === 'all') return true;
+        if (category === 'polls')
+          return n.type === 'poll' || n.type === 'poll_announcement';
         if (category === 'messages') return n.type === 'dm_message';
         if (category === 'friend_requests')
           return n.type === 'friend_request' || n.type === 'friend_accepted';
@@ -120,7 +133,8 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
             n.type === 'system' ||
             n.type === 'group_role' ||
             n.type === 'voice_started' ||
-            n.type === 'gift_received'
+            n.type === 'gift_received' ||
+            n.type === 'announcement'
           );
         return true;
       })
@@ -129,6 +143,9 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
 
   const getIcon = (type: AppNotification['type']) => {
     switch (type) {
+      case 'poll':
+      case 'poll_announcement':
+        return <BarChart2 className="w-4 h-4 text-white light:text-[#0A0A0A]" />;
       case 'gift_received':
         return <Gift className="w-4 h-4 text-white light:text-[#0A0A0A]" />;
       case 'friend_request':
@@ -144,6 +161,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
       case 'group_role':
         return <Shield className="w-4 h-4 text-[#B3B3B3] light:text-[#555555]" />;
       case 'system':
+      case 'announcement':
         return <Info className="w-4 h-4 text-[#B3B3B3] light:text-[#555555]" />;
       default:
         return <MessageSquare className="w-4 h-4 text-white light:text-[#0A0A0A]" />;
@@ -395,6 +413,75 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           <div className="space-y-2.5">
             {filtered.map((notif, idx) => {
               const isBusy = busyNotifId === notif.id;
+              const isPollNotif = notif.type === 'poll' || notif.type === 'poll_announcement';
+              if (isPollNotif) {
+                const pollTitle = String(notif.metadata?.poll_title || notif.title);
+                const pollDesc = String(notif.metadata?.poll_description || cleanNotifBody(notif.body));
+                const pollEmoji = String(notif.metadata?.poll_icon || '📊');
+                const pollIconUrl =
+                  typeof notif.metadata?.poll_icon_url === 'string'
+                    ? notif.metadata.poll_icon_url
+                    : null;
+                const pollTotalVotes = Number(notif.metadata?.poll_total_votes ?? 0);
+                return (
+                  <motion.article
+                    key={notif.id}
+                    initial={reducedMotion ? false : { opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{
+                      duration: reducedMotion ? 0 : 0.18,
+                      delay: reducedMotion ? 0 : Math.min(idx * 0.03, 0.2),
+                    }}
+                    className={`p-4 rounded-[20px] border transition-colors ${
+                      notif.is_read
+                        ? 'bg-[#111111] border-[#292929] light:bg-white light:border-black/10'
+                        : 'bg-[#141414] border-white/45 light:bg-white light:border-[#0A0A0A]/45'
+                    }`}
+                  >
+                    <div className="flex items-start gap-3.5">
+                      <PollIconDisplay
+                        iconEmoji={pollEmoji}
+                        iconUrl={pollIconUrl}
+                        alt={pollTitle}
+                        sizeClass="w-12 h-12 rounded-2xl"
+                        textClass="text-2xl"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <h2 className="text-sm font-bold text-white light:text-[#0A0A0A] truncate flex items-center gap-2">
+                            {!notif.is_read && (
+                              <span className="w-2 h-2 rounded-full bg-white light:bg-[#0A0A0A] shrink-0" />
+                            )}
+                            <span className="truncate">{pollTitle}</span>
+                          </h2>
+                          <span className="text-[11px] font-mono-tabular text-[#777777] light:text-[#666666] shrink-0">
+                            {formatRelativeTime(notif.created_at)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#B3B3B3] light:text-[#555555] mt-1 leading-relaxed">
+                          {pollDesc}
+                        </p>
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 light:border-black/10 pt-2.5">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold tabular-nums text-white/85 light:text-[#222222]">
+                            <BarChart2 className="w-3.5 h-3.5" />
+                            Total Votes: {pollTotalVotes}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void onMarkRead(notif.id);
+                              onOpenEntity(notif);
+                            }}
+                            className="min-h-[34px] px-4 rounded-xl bg-white text-black light:bg-[#0A0A0A] light:text-white text-xs font-extrabold uppercase tracking-wide hover:opacity-90 cursor-pointer press-scale"
+                          >
+                            VOTE NOW
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </motion.article>
+                );
+              }
               const isGroupInvite = notif.type === 'group_invite';
               const inviteToken = isGroupInvite ? extractInviteTokenFromNotif(notif) : null;
               const inviteGroupId = notif.metadata?.group_id || notif.entity_id || null;

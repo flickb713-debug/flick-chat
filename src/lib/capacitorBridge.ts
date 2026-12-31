@@ -281,25 +281,85 @@ export async function pickNativeImageAsFile(): Promise<File | null> {
 
 export interface PushNotificationActionData {
   type?: string;
+  category?: string;
+  title?: string;
+  body?: string;
   callId?: string;
   callerId?: string;
   callType?: string;
   conversationId?: string;
   inviteToken?: string;
   groupId?: string;
+  announcementId?: string;
+  pollId?: string;
+  channelId?: string;
+  version?: string;
+  idempotencyKey?: string;
+}
+
+/**
+ * Safely opens an external http:// or https:// URL outside the WebView.
+ * Blocks javascript:, data:, file:, vbscript:, and malformed URLs.
+ */
+export async function openExternalValidatedUrl(rawUrl: string): Promise<boolean> {
+  try {
+    const parsed = new URL((rawUrl || '').trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return false;
+    }
+    const safeUrl = parsed.toString();
+    if (isNativeAndroid()) {
+      const openedViaPlugin = await openNativeExternalAuthUrl(safeUrl);
+      if (openedViaPlugin) return true;
+    }
+    if (typeof window !== 'undefined') {
+      window.open(safeUrl, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export async function subscribePushNotificationActions(handlers: {
   onForegroundReceived?: (data: PushNotificationActionData) => void;
   onActionPerformed?: (data: PushNotificationActionData) => void;
 }): Promise<() => void> {
-  if (!Capacitor.isNativePlatform()) {
-    return () => {};
-  }
   const cleanups: Array<() => void> = [];
+
+  if (typeof window !== 'undefined') {
+    const winAny = window as unknown as { __FLICK_PENDING_NOTIF__?: PushNotificationActionData };
+    if (winAny.__FLICK_PENDING_NOTIF__) {
+      const initialData = winAny.__FLICK_PENDING_NOTIF__;
+      delete winAny.__FLICK_PENDING_NOTIF__;
+      handlers.onActionPerformed?.(initialData);
+    }
+
+    const onWindowNotifTap = (event: Event) => {
+      const detail = (event as CustomEvent<PushNotificationActionData>).detail;
+      if (detail) handlers.onActionPerformed?.(detail);
+    };
+    window.addEventListener('flick:notification-tap', onWindowNotifTap);
+    cleanups.push(() => {
+      window.removeEventListener('flick:notification-tap', onWindowNotifTap);
+    });
+  }
+
+  if (!Capacitor.isNativePlatform()) {
+    return () => {
+      cleanups.forEach((fn) => fn());
+    };
+  }
+
   try {
     const recv = await PushNotifications.addListener('pushNotificationReceived', (notif) => {
-      handlers.onForegroundReceived?.((notif.data ?? {}) as PushNotificationActionData);
+      const raw = (notif.data ?? {}) as PushNotificationActionData;
+      handlers.onForegroundReceived?.({
+        ...raw,
+        title: raw.title || notif.title,
+        body: raw.body || notif.body,
+      });
     });
     cleanups.push(() => {
       void recv.remove();
@@ -401,15 +461,31 @@ export async function registerPushNotifications(
     }
 
     return new Promise((resolve) => {
-      const regListener = PushNotifications.addListener('registration', async (token) => {
-        await onToken(token.value);
+      let settled = false;
+      const finish = (result: { status: 'granted' | 'denied' | 'unsupported'; token?: string }) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
         void regListener.then((l) => l.remove());
-        resolve({ status: 'granted', token: token.value });
+        void errListener.then((l) => l.remove());
+        resolve(result);
+      };
+
+      const timeoutId = window.setTimeout(() => {
+        finish({ status: 'denied' });
+      }, 10_000);
+
+      const regListener = PushNotifications.addListener('registration', async (token) => {
+        try {
+          await onToken(token.value);
+        } catch {
+          // Non-fatal; caller retries later
+        }
+        finish({ status: 'granted', token: token.value });
       });
 
       const errListener = PushNotifications.addListener('registrationError', () => {
-        void errListener.then((l) => l.remove());
-        resolve({ status: 'denied' });
+        finish({ status: 'denied' });
       });
 
       void PushNotifications.register();

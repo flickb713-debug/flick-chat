@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
+import { buildCanonicalInviteUrl } from '../lib/inviteLinks';
 import {
   ArrowLeft,
   ArrowRight,
@@ -274,9 +275,9 @@ export function CreateCommunityWizard({
 
   const activeInviteUrl = useMemo(() => {
     if (createdResult?.inviteLink) return createdResult.inviteLink;
-    if (createdResult?.inviteCode) return `https://flick-chat.app/invite/${createdResult.inviteCode}`;
+    if (createdResult?.inviteCode) return buildCanonicalInviteUrl(createdResult.inviteCode);
     return createdResult?.conversationId
-      ? `https://flick-chat.app/invite/${createdResult.conversationId.slice(0, 8)}`
+      ? buildCanonicalInviteUrl(createdResult.conversationId.slice(0, 8))
       : '';
   }, [createdResult]);
 
@@ -403,7 +404,7 @@ export function CreateCommunityWizard({
           ? {
               ...prev,
               inviteCode: inv.token,
-              inviteLink: `https://flick-chat.app/invite/${inv.token}`,
+              inviteLink: buildCanonicalInviteUrl(inv.token),
             }
           : prev
       );

@@ -49,8 +49,14 @@ import {
 import { AssignMembersModal } from './AssignMembersModal';
 import { Avatar } from './Avatar';
 import { CompactHexColorPicker } from './CompactHexColorPicker';
+import { CommunitySetupPanel } from './groupSettings/CommunitySetupPanel';
 import { EditRolePanel } from './groupSettings/EditRolePanel';
+import { EditRoleFullScreenPage } from './groupSettings/EditRoleFullScreenPage';
 import { ExpressionsPanel } from './groupSettings/ExpressionsPanel';
+import { ServerTemplatesPanel } from './groupSettings/ServerTemplatesPanel';
+import { SoundboardPanel } from './groupSettings/SoundboardPanel';
+import { ServerBoostsScreen } from './ServerBoostsScreen';
+import { ServerTagSettingsPanel } from './ServerTagSettingsPanel';
 import {
   AutoModPanel,
   ModerationQueuePanel,
@@ -60,6 +66,8 @@ import {
   NotificationsAndVoicePrefsPanel,
   WelcomeScreenPanel,
 } from './groupSettings/WelcomeAndPrefsPanel';
+import { GroupMessageSettingsPanel } from './groupSettings/GroupMessageSettingsPanel';
+import { renderRoleIcon } from './RoleBadge';
 import { RoleCreationWizard } from './RoleCreationWizard';
 import {
   computeRealRoleMemberCounts,
@@ -68,6 +76,10 @@ import {
   isValidHexColor,
   normalizeHexColor,
 } from '../lib/rolePermissions';
+import {
+  getNextBoostLevelInfo,
+  getServerBoostEntitlements,
+} from '../lib/serverBoostConfig';
 import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { isSafeMediaUrl } from '../lib/validation';
 import * as api from '../services/flickApi';
@@ -86,6 +98,7 @@ import type {
 export type GroupSettingsSectionId =
   | 'menu'
   | 'overview'
+  | 'messages'
   | 'personalization'
   | 'customization'
   | 'integrations'
@@ -93,6 +106,7 @@ export type GroupSettingsSectionId =
   | 'server_template'
   | 'emoji'
   | 'stickers'
+  | 'soundboard'
   | 'roles'
   | 'permissions'
   | 'members'
@@ -218,6 +232,14 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   const [iconEmoji, setIconEmoji] = useState(group?.icon_emoji || '');
   const [iconUrl, setIconUrl] = useState<string | null>(group?.icon_url ?? null);
   const [bannerUrl, setBannerUrl] = useState<string | null>(group?.banner_url ?? null);
+  const [inviteBannerUrl, setInviteBannerUrl] = useState<string | null>(group?.invite_banner_url ?? null);
+  const [customInviteSlug, setCustomInviteSlug] = useState<string>(group?.custom_invite_slug || '');
+  const [voiceAudioBitrateKbps, setVoiceAudioBitrateKbps] = useState<number>(
+    group?.voice_bitrate_kbps ?? 64
+  );
+  const [hdStreamingEnabled, setHdStreamingEnabled] = useState<boolean>(
+    Boolean(group?.hd_streaming_enabled)
+  );
   const [serverTag, setServerTag] = useState(group?.server_tag || '');
   const [serverTemplate, setServerTemplate] = useState(group?.server_template || 'gaming');
   const [themePreset, setThemePreset] = useState(group?.theme_preset || 'monochrome');
@@ -303,12 +325,10 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
   const [assignMembersRole, setAssignMembersRole] = useState<GroupRoleDef | null>(null);
   const [assignMembersDismissLabel, setAssignMembersDismissLabel] = useState<string>('Cancel');
-  const [newRoleName, setNewRoleName] = useState('');
-  const [newRoleIcon, setNewRoleIcon] = useState('');
-  const [newRoleColor, setNewRoleColor] = useState('#FFFFFF');
-  const [newRoleColorPickerOpen, setNewRoleColorPickerOpen] = useState(false);
   const [reorderingRoles, setReorderingRoles] = useState(false);
   const [roleWizardOpen, setRoleWizardOpen] = useState(false);
+  const [roleWizardMode, setRoleWizardMode] = useState<'standard' | 'booster'>('standard');
+  const [editingRoleFullScreen, setEditingRoleFullScreen] = useState<GroupRoleDef | null>(null);
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const [boostingServer, setBoostingServer] = useState(false);
 
@@ -373,6 +393,10 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
     setIconEmoji(g.icon_emoji || '');
     setIconUrl(g.icon_url ?? null);
     setBannerUrl(g.banner_url ?? null);
+    setInviteBannerUrl(g.invite_banner_url ?? null);
+    setCustomInviteSlug(g.custom_invite_slug || '');
+    setVoiceAudioBitrateKbps(g.voice_bitrate_kbps ?? 64);
+    setHdStreamingEnabled(Boolean(g.hd_streaming_enabled));
     setServerTag(g.server_tag || '');
     setServerTemplate(g.server_template || 'gaming');
     setThemePreset(g.theme_preset || 'monochrome');
@@ -433,25 +457,35 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
 
   useEffect(() => {
     if (open && group) {
+      const nextSection =
+        initialSection === 'menu' ? 'overview' : initialSection || 'overview';
       if (initialSection === 'menu') {
         setMobileMenuOpen(true);
         setSection('overview');
       } else {
         setMobileMenuOpen(false);
-        setSection(initialSection || 'overview');
+        setSection(nextSection);
       }
       setWorkspace((prev) => (prev?.group?.id === group.id ? prev : null));
       syncFormFromGroup(group);
       setBannerError(null);
       setBannerNotice(null);
       setDeleteConfirmName('');
-      void loadWorkspace(group.id);
+      if (nextSection !== 'boost') {
+        void loadWorkspace(group.id);
+      }
     } else if (!open) {
       setBannerError(null);
       setBannerNotice(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, targetGroupId, initialSection]);
+
+  useEffect(() => {
+    if (open && group && section !== 'boost' && !workspace && !loadingWorkspace) {
+      void loadWorkspace(group.id);
+    }
+  }, [open, group, section, workspace, loadingWorkspace, loadWorkspace]);
 
   const effectiveGroup = workspace?.group ?? group;
   const members = useMemo(
@@ -522,6 +556,9 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
     rolesList.find((r) => r.id === selectedRoleId) ?? rolesList[0] ?? null;
   const everyoneRole: GroupRoleDef | null =
     rolesList.find((r) => isEveryoneRole(r)) ?? null;
+  const myActiveBoostsOnServer = workspace?.myActiveBoostsOnServer ?? 0;
+  const myBoosterRole: GroupRoleDef | null =
+    rolesList.find((r) => r.is_booster_role && r.booster_owner_id === currentUserId) ?? null;
 
   const categoriesList = dedupeById(workspace?.categories ?? effectiveGroup?.categories ?? []);
   const channelsList = dedupeById(workspace?.channels ?? effectiveGroup?.channels ?? []);
@@ -603,8 +640,31 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
     }
   };
 
-  const handleUploadAsset = async (kind: 'icon' | 'banner', file: File) => {
+  const activatedBoostLevel = effectiveGroup?.activated_boost_level ?? 0;
+  const boostEntitlements = useMemo(
+    () => getServerBoostEntitlements(activatedBoostLevel),
+    [activatedBoostLevel]
+  );
+
+  const handleUploadAsset = async (kind: 'icon' | 'banner' | 'invite_banner', file: File) => {
     if (!effectiveGroup) return;
+    const isGif = file.type === 'image/gif' || /\.gif$/i.test(file.name);
+    if (kind === 'icon' && isGif && !boostEntitlements.animatedServerIcon) {
+      setBannerError('Animated GIF Server Icon requires Server Boost Level 1 (2 boosts).');
+      return;
+    }
+    if (kind === 'banner' && !boostEntitlements.serverBanner) {
+      setBannerError('Custom Server Banner requires Server Boost Level 2 (5 boosts).');
+      return;
+    }
+    if (kind === 'banner' && isGif && !boostEntitlements.animatedServerBanner) {
+      setBannerError('Animated Server Banner requires Server Boost Level 2 (5 boosts).');
+      return;
+    }
+    if (kind === 'invite_banner' && !boostEntitlements.customInviteBanner) {
+      setBannerError('Custom Server Invite Banner requires Server Boost Level 1 (2 boosts).');
+      return;
+    }
     setSaving(true);
     setBannerError(null);
     setBannerNotice(null);
@@ -614,6 +674,9 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
       if (kind === 'icon') {
         setIconUrl(url);
         updated = await api.patchGroupSettings(effectiveGroup.id, { icon_url: url });
+      } else if (kind === 'invite_banner') {
+        setInviteBannerUrl(url);
+        updated = await api.patchGroupSettings(effectiveGroup.id, { invite_banner_url: url });
       } else {
         setBannerUrl(url);
         updated = await api.patchGroupSettings(effectiveGroup.id, { banner_url: url });
@@ -624,7 +687,13 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
           prev ? { ...prev, group: { ...prev.group, ...updated } } : prev
         );
       }
-      await notifySaved(`Group ${kind === 'icon' ? 'logo' : 'banner'} updated.`);
+      await notifySaved(
+        kind === 'icon'
+          ? 'Group logo updated.'
+          : kind === 'invite_banner'
+          ? 'Server invite banner updated.'
+          : 'Group banner updated.'
+      );
     } catch (err) {
       setBannerError(api.extractApiErrorMessage(err, `Unable to upload group ${kind}.`));
     } finally {
@@ -662,6 +731,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
       title: 'SETTINGS',
       items: [
         { id: 'overview', label: 'Overview', icon: <Settings className="w-5 h-5" />, visible: true },
+        { id: 'messages', label: 'Messages', icon: <Megaphone className="w-5 h-5" />, visible: canEditCommunity },
         {
           id: 'channels',
           label: 'Channels',
@@ -706,6 +776,12 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
           badge: expressionsList.filter((e) => e.kind === 'sticker').length || undefined,
           visible: isOwner || perms.manage_community || perms.edit_group_info || isModOrAbove,
         },
+        {
+          id: 'soundboard',
+          label: 'Soundboard',
+          icon: <Volume2 className="w-5 h-5" />,
+          visible: isOwner || perms.manage_community || perms.edit_group_info || isModOrAbove,
+        },
       ],
     },
     {
@@ -723,7 +799,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
           label: 'Roles',
           icon: <Crown className="w-5 h-5" />,
           badge: rolesList.length || undefined,
-          visible: canManageRolesPerm,
+          visible: canManageRolesPerm || myActiveBoostsOnServer >= 3 || Boolean(myBoosterRole),
         },
         {
           id: 'permissions',
@@ -740,9 +816,9 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
         },
         {
           id: 'boost',
-          label: 'Boost',
+          label: 'Server Boosts',
           icon: <Zap className="w-5 h-5" />,
-          badge: effectiveGroup?.boost_level || undefined,
+          badge: effectiveGroup?.activated_boost_level ?? effectiveGroup?.boost_level ?? undefined,
           visible: true,
         },
       ],
@@ -847,6 +923,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   const allSectionLabels: Record<GroupSettingsSectionId, string> = {
     menu: 'Server Settings',
     overview: 'Overview',
+    messages: 'Messages',
     personalization: 'Personalization',
     customization: 'Customization',
     integrations: 'Integrations',
@@ -854,11 +931,12 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
     server_template: 'Server Template',
     emoji: 'Emoji',
     stickers: 'Stickers',
+    soundboard: 'Soundboard',
     roles: 'Roles',
     permissions: 'Permissions',
     members: 'Members',
     invites: 'Invites',
-    boost: 'Boost',
+    boost: 'Server Boosts',
     channels: 'Channels',
     moderation: 'Moderation',
     automod: 'AutoMod',
@@ -1427,22 +1505,25 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                               />
                             </span>
                           </button>
-                          {showBoostProgressBar && (
-                            <div className="pt-1">
-                              <div className="flex justify-between text-[11px] text-[#A0A0A0] mb-1 tabular-nums">
-                                <span>Level {effectiveGroup.boost_level ?? 0}</span>
-                                <span>{effectiveGroup.boost_count ?? 0} Boosts</span>
+                          {showBoostProgressBar && (() => {
+                            const info = getNextBoostLevelInfo(effectiveGroup.boost_count ?? 0);
+                            return (
+                              <div className="pt-1">
+                                <div className="flex justify-between text-[11px] text-[#A0A0A0] mb-1 tabular-nums">
+                                  <span>Level {activatedBoostLevel} (Eligible Lv.{info.eligibleLevel})</span>
+                                  <span>{effectiveGroup.boost_count ?? 0} / {info.requiredForNext} ({info.progressPercent}%)</span>
+                                </div>
+                                <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                                  <div
+                                    className="h-full rounded-full bg-white transition-all duration-500 ease-out"
+                                    style={{
+                                      width: `${info.progressPercent}%`,
+                                    }}
+                                  />
+                                </div>
                               </div>
-                              <div className="h-2 rounded-full bg-white/10 overflow-hidden">
-                                <div
-                                  className="h-full rounded-full bg-white transition-all"
-                                  style={{
-                                    width: `${Math.min(100, (((effectiveGroup.boost_count ?? 0) % 5) / 5) * 100)}%`,
-                                  }}
-                                />
-                              </div>
-                            </div>
-                          )}
+                            );
+                          })()}
                         </div>
                       </div>
 
@@ -1616,6 +1697,20 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       </div>
                     )}
 
+                    {isSafeMediaUrl(inviteBannerUrl) && (
+                      <div className="space-y-1">
+                        <p className="px-1 text-[11px] text-[#A0A0A0]">Server Invite Banner Preview</p>
+                        <div className="h-24 rounded-[20px] overflow-hidden border border-[#303030]">
+                          <img
+                            src={inviteBannerUrl!}
+                            alt="Server invite banner"
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                      </div>
+                    )}
+
                     <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
                       <label
                         className={`px-4 py-3.5 flex items-center justify-between gap-3 ${
@@ -1627,14 +1722,20 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         <span className="flex items-center gap-3 min-w-0">
                           <Upload className="w-4 h-4 text-white shrink-0" />
                           <span className="min-w-0">
-                            <span className="block text-sm font-medium text-white">Upload Group Logo</span>
-                            <span className="block text-xs text-[#A0A0A0]">PNG, JPG, WEBP up to 10MB</span>
+                            <span className="block text-sm font-medium text-white">
+                              Upload Group Logo {boostEntitlements.animatedServerIcon ? '(GIF Unlocked)' : ''}
+                            </span>
+                            <span className="block text-xs text-[#A0A0A0]">
+                              {boostEntitlements.animatedServerIcon
+                                ? 'PNG, JPG, WEBP, or animated GIF (Lv.1+)'
+                                : 'PNG, JPG, WEBP (Boost Lv.1 unlocks animated GIF)'}
+                            </span>
                           </span>
                         </span>
                         <span className="text-xs text-[#A0A0A0] shrink-0">Choose &rsaquo;</span>
                         <input
                           type="file"
-                          accept="image/*"
+                          accept={boostEntitlements.animatedServerIcon ? 'image/*' : 'image/png,image/jpeg,image/webp'}
                           disabled={!perms.edit_group_info}
                           className="hidden"
                           onChange={(e) => {
@@ -1647,7 +1748,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
 
                       <label
                         className={`px-4 py-3.5 flex items-center justify-between gap-3 ${
-                          perms.edit_group_info
+                          perms.edit_group_info && boostEntitlements.customInviteBanner
                             ? 'hover:bg-[#1E1E1E]/60 cursor-pointer'
                             : 'opacity-50 cursor-not-allowed pointer-events-none'
                         }`}
@@ -1655,15 +1756,59 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         <span className="flex items-center gap-3 min-w-0">
                           <ImageIcon className="w-4 h-4 text-white shrink-0" />
                           <span className="min-w-0">
-                            <span className="block text-sm font-medium text-white">Upload Group Banner</span>
-                            <span className="block text-xs text-[#A0A0A0]">16:9 recommended cover</span>
+                            <span className="block text-sm font-medium text-white">
+                              Upload Server Invite Banner {!boostEntitlements.customInviteBanner && '· Lv.1 Boost'}
+                            </span>
+                            <span className="block text-xs text-[#A0A0A0]">
+                              {boostEntitlements.customInviteBanner
+                                ? 'Displayed on invite previews & cards'
+                                : 'Unlock at Boost Level 1 (2 boosts)'}
+                            </span>
                           </span>
                         </span>
-                        <span className="text-xs text-[#A0A0A0] shrink-0">Choose &rsaquo;</span>
+                        <span className="text-xs text-[#A0A0A0] shrink-0">
+                          {boostEntitlements.customInviteBanner ? 'Choose ›' : 'Locked'}
+                        </span>
                         <input
                           type="file"
-                          accept="image/*"
-                          disabled={!perms.edit_group_info}
+                          accept="image/png,image/jpeg,image/webp"
+                          disabled={!perms.edit_group_info || !boostEntitlements.customInviteBanner}
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handleUploadAsset('invite_banner', f);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+
+                      <label
+                        className={`px-4 py-3.5 flex items-center justify-between gap-3 ${
+                          perms.edit_group_info && boostEntitlements.serverBanner
+                            ? 'hover:bg-[#1E1E1E]/60 cursor-pointer'
+                            : 'opacity-50 cursor-not-allowed pointer-events-none'
+                        }`}
+                      >
+                        <span className="flex items-center gap-3 min-w-0">
+                          <ImageIcon className="w-4 h-4 text-white shrink-0" />
+                          <span className="min-w-0">
+                            <span className="block text-sm font-medium text-white">
+                              Upload Group Banner {!boostEntitlements.serverBanner && '· Lv.2 Boost'}
+                            </span>
+                            <span className="block text-xs text-[#A0A0A0]">
+                              {boostEntitlements.animatedServerBanner
+                                ? '16:9 image or animated GIF banner (Lv.2+)'
+                                : 'Unlock static & animated banners at Boost Level 2 (5 boosts)'}
+                            </span>
+                          </span>
+                        </span>
+                        <span className="text-xs text-[#A0A0A0] shrink-0">
+                          {boostEntitlements.serverBanner ? 'Choose ›' : 'Locked'}
+                        </span>
+                        <input
+                          type="file"
+                          accept={boostEntitlements.animatedServerBanner ? 'image/*' : 'image/png,image/jpeg,image/webp'}
+                          disabled={!perms.edit_group_info || !boostEntitlements.serverBanner}
                           className="hidden"
                           onChange={(e) => {
                             const f = e.target.files?.[0];
@@ -1672,6 +1817,65 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                           }}
                         />
                       </label>
+                    </div>
+
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
+                      <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-white">Voice Audio Bitrate</p>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">
+                            Boost levels unlock 128 / 256 / 384 kbps Opus voice clarity.
+                          </p>
+                        </div>
+                        <select
+                          value={voiceAudioBitrateKbps}
+                          disabled={!perms.edit_group_info}
+                          onChange={(e) => setVoiceAudioBitrateKbps(Number(e.target.value))}
+                          className="h-9 px-3 rounded-xl bg-black border border-[#303030] text-xs font-mono text-white"
+                        >
+                          <option value={64}>64 kbps (Base)</option>
+                          <option value={128} disabled={activatedBoostLevel < 1}>
+                            128 kbps {activatedBoostLevel < 1 ? '(Lv.1)' : ''}
+                          </option>
+                          <option value={256} disabled={activatedBoostLevel < 2}>
+                            256 kbps {activatedBoostLevel < 2 ? '(Lv.2)' : ''}
+                          </option>
+                          <option value={384} disabled={activatedBoostLevel < 3}>
+                            384 kbps {activatedBoostLevel < 3 ? '(Lv.3)' : ''}
+                          </option>
+                        </select>
+                      </div>
+
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={hdStreamingEnabled}
+                        disabled={!perms.edit_group_info || !boostEntitlements.hdStreaming}
+                        onClick={() => setHdStreamingEnabled((v) => !v)}
+                        className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer disabled:opacity-50"
+                      >
+                        <div>
+                          <div className="text-sm font-medium text-white">
+                            HD 1080p Streaming {!boostEntitlements.hdStreaming && '· Lv.2 Boost'}
+                          </div>
+                          <div className="text-[11px] text-[#A0A0A0] mt-0.5">
+                            Enable high-definition 1080p 30–60fps screen share in voice rooms.
+                          </div>
+                        </div>
+                        <span
+                          className={`w-11 h-6 rounded-full p-0.5 shrink-0 flex items-center transition ${
+                            hdStreamingEnabled && boostEntitlements.hdStreaming
+                              ? 'bg-white justify-end'
+                              : 'bg-[#1E1E1E] border border-[#303030] justify-start'
+                          }`}
+                        >
+                          <span
+                            className={`w-5 h-5 rounded-full ${
+                              hdStreamingEnabled && boostEntitlements.hdStreaming ? 'bg-black' : 'bg-[#A0A0A0]'
+                            }`}
+                          />
+                        </span>
+                      </button>
                     </div>
 
                     <div className="space-y-2">
@@ -1720,7 +1924,15 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         disabled={saving}
                         onClick={() =>
                           void handlePatchSettings(
-                            { accent_color: accentColor, icon_emoji: iconEmoji || null },
+                            {
+                              accent_color: accentColor,
+                              icon_emoji: iconEmoji || null,
+                              voice_bitrate_kbps: Math.min(
+                                boostEntitlements.voiceAudioBitrateKbps,
+                                voiceAudioBitrateKbps
+                              ),
+                              hd_streaming_enabled: boostEntitlements.hdStreaming ? hdStreamingEnabled : false,
+                            },
                             'Personalization updated.'
                           )
                         }
@@ -1747,241 +1959,268 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                     </div>
 
                     {perms.manage_roles && (
-                      <div className="space-y-4">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRoleWizardMode('standard');
+                          setRoleWizardOpen(true);
+                        }}
+                        className="w-full min-h-[48px] px-4 rounded-[18px] bg-white text-black text-sm font-bold flex items-center justify-center gap-2 hover:bg-neutral-200 transition cursor-pointer"
+                      >
+                        <Plus className="w-4 h-4" />
+                        CREATE ROLE
+                      </button>
+                    )}
+
+                    {/* Special 3x Server Booster Role Card */}
+                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-4 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-[14px] bg-black border border-[#303030] flex items-center justify-center overflow-hidden shrink-0">
+                          {myBoosterRole ? (
+                            renderRoleIcon(
+                              myBoosterRole.slug,
+                              myBoosterRole.icon_emoji,
+                              'w-5 h-5',
+                              myBoosterRole.icon_url
+                            ) || <Sparkles className="w-4 h-4 text-white" />
+                          ) : (
+                            <Zap className="w-4 h-4 text-white" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-bold text-white truncate">
+                              {myBoosterRole ? myBoosterRole.name : 'Special 3× Server Booster Role'}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-white/10 text-[10px] font-mono text-white shrink-0">
+                              {myActiveBoostsOnServer}/3 boosts
+                            </span>
+                          </div>
+                          <p className="text-xs text-[#A0A0A0] mt-0.5">
+                            {myActiveBoostsOnServer >= 3
+                              ? myBoosterRole
+                                ? 'Customize your personal booster role icon, colour, and display.'
+                                : 'Unlocked! Create your own custom booster role with icon & colour.'
+                              : 'Boost this server 3 times to unlock a custom personal booster role.'}
+                          </p>
+                        </div>
+                      </div>
+
+                      {myActiveBoostsOnServer >= 3 ? (
+                        myBoosterRole ? (
+                          <button
+                            type="button"
+                            onClick={() => setEditingRoleFullScreen(myBoosterRole)}
+                            className="h-9 px-3.5 rounded-[12px] bg-white hover:bg-neutral-200 text-black text-xs font-bold shrink-0 cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRoleWizardMode('booster');
+                              setRoleWizardOpen(true);
+                            }}
+                            className="h-9 px-3.5 rounded-[12px] bg-white hover:bg-neutral-200 text-black text-xs font-bold shrink-0 cursor-pointer"
+                          >
+                            CREATE CUSTOM BOOSTER ROLE
+                          </button>
+                        )
+                      ) : (
                         <button
                           type="button"
-                          onClick={() => setRoleWizardOpen(true)}
-                          className="w-full min-h-[46px] px-4 rounded-[18px] bg-white text-black text-sm font-bold flex items-center justify-center gap-2 hover:bg-neutral-200 transition cursor-pointer"
+                          onClick={() => {
+                            setSection('boost');
+                            setMobileMenuOpen(false);
+                          }}
+                          className="h-9 px-3.5 rounded-[12px] bg-black border border-[#303030] hover:border-white/50 text-white text-xs font-semibold shrink-0 cursor-pointer"
                         >
-                          <Plus className="w-4 h-4" />
-                          Create Role
+                          Boost ({myActiveBoostsOnServer}/3)
                         </button>
+                      )}
+                    </div>
 
-                        <form
-                          onSubmit={async (e) => {
-                            e.preventDefault();
-                            if (newRoleName.trim().length < 2) return;
-                            setSaving(true);
+                    {/* Rounded Role Cards List */}
+                    <div className="space-y-2.5">
+                      <div className="px-1 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0]">
+                        <span>Roles ({rolesList.length})</span>
+                        <span>Order & Actions</span>
+                      </div>
+                      {rolesList.length === 0 ? (
+                        <div className="rounded-[20px] bg-[#151515] border border-[#303030] px-4 py-6 text-xs text-[#A0A0A0] text-center">
+                          No roles loaded yet.
+                        </div>
+                      ) : (
+                        rolesList.map((r, idx) => {
+                          const displayName = formatRoleDisplayName(r);
+                          const count =
+                            typeof r.member_count === 'number'
+                              ? r.member_count
+                              : (roleMemberCounts[r.id] ?? 0);
+                          const canMoveUp =
+                            perms.manage_roles &&
+                            !reorderingRoles &&
+                            idx > 0 &&
+                            r.slug !== 'owner';
+                          const canMoveDown =
+                            perms.manage_roles &&
+                            !reorderingRoles &&
+                            idx < rolesList.length - 1 &&
+                            r.slug !== 'owner';
+                          const canOpenEdit =
+                            perms.manage_roles ||
+                            (Boolean(r.is_booster_role) && r.booster_owner_id === currentUserId);
+
+                          const moveRole = async (delta: -1 | 1) => {
+                            const nextIdx = idx + delta;
+                            if (nextIdx < 0 || nextIdx >= rolesList.length) return;
+                            const nextList = [...rolesList];
+                            const [moved] = nextList.splice(idx, 1);
+                            nextList.splice(nextIdx, 0, moved);
+                            setReorderingRoles(true);
                             setBannerError(null);
                             try {
-                              const safeHex = normalizeHexColor(newRoleColor, '#FFFFFF');
-                              const created = await api.createCustomGroupRole(effectiveGroup.id, {
-                                name: newRoleName.trim(),
-                                color: safeHex,
-                                icon_emoji: newRoleIcon.trim() || null,
-                                permissions: {},
-                              });
-                              setNewRoleName('');
-                              setNewRoleIcon('');
-                              setNewRoleColor('#FFFFFF');
-                              setSelectedRoleId(created.id);
-                              setAssignMembersDismissLabel('Skip for Now');
-                              setAssignMembersRole(created);
-                              await notifySaved(`Created role "${created.name}". Assign members now.`);
+                              await api.reorderGroupRoles(
+                                effectiveGroup.id,
+                                nextList.map((item) => item.id)
+                              );
+                              await notifySaved('Role hierarchy updated.');
                             } catch (err) {
                               setBannerError(api.extractApiErrorMessage(err));
                             } finally {
-                              setSaving(false);
+                              setReorderingRoles(false);
                             }
-                          }}
-                          className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden"
-                        >
-                          <div className="px-4 py-3 flex items-center justify-between gap-3">
-                            <span className="text-sm font-medium text-white shrink-0">Role Name</span>
-                            <input
-                              type="text"
-                              value={newRoleName}
-                              onChange={(e) => setNewRoleName(e.target.value)}
-                              placeholder="Enter role name"
-                              maxLength={32}
-                              className="flex-1 min-w-0 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
-                            />
-                          </div>
-                          <div className="px-4 py-3 flex items-center justify-between gap-3">
-                            <span className="text-sm font-medium text-white shrink-0">HEX Color Code</span>
-                            <div className="flex items-center gap-2">
-                              <input
-                                type="text"
-                                value={newRoleColor}
-                                onChange={(e) => {
-                                  const raw = e.target.value.startsWith('#')
-                                    ? e.target.value
-                                    : `#${e.target.value}`;
-                                  setNewRoleColor(raw.slice(0, 7).toUpperCase());
-                                }}
-                                placeholder="#FF2829"
-                                maxLength={7}
-                                aria-label="HEX Color Code"
-                                className="w-24 bg-black border border-[#303030] rounded-[10px] px-2.5 h-8 font-mono text-xs text-white text-right focus:outline-none focus:border-white"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => setNewRoleColorPickerOpen(true)}
-                                className="h-8 px-2.5 rounded-[10px] bg-[#1E1E1E] border border-[#303030] hover:border-white/50 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
-                              >
-                                <span
-                                  className="w-3.5 h-3.5 rounded-full border border-white/25"
-                                  style={{ backgroundColor: isValidHexColor(newRoleColor) ? newRoleColor : '#FFFFFF' }}
-                                />
-                                Picker
-                              </button>
-                            </div>
-                          </div>
-                          <div className="p-3 flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setNewRoleName('');
-                                setNewRoleIcon('');
-                                setNewRoleColor('#FFFFFF');
-                              }}
-                              className="h-10 px-4 rounded-[14px] bg-[#1E1E1E] border border-[#303030] text-xs font-semibold text-white cursor-pointer"
+                          };
+
+                          const iconNode = renderRoleIcon(
+                            r.slug,
+                            r.icon_emoji,
+                            'w-4 h-4',
+                            r.icon_url
+                          );
+
+                          return (
+                            <div
+                              key={r.id}
+                              onClick={() => setSelectedRoleId(r.id)}
+                              className={`rounded-[20px] border p-3.5 flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                                selectedRole?.id === r.id
+                                  ? 'bg-[#1E1E1E] border-white/35'
+                                  : 'bg-[#151515] border-[#303030] hover:border-white/25'
+                              }`}
                             >
-                              Cancel
-                            </button>
-                            <button
-                              type="submit"
-                              disabled={saving || newRoleName.trim().length < 2}
-                              className="flex-1 h-10 px-4 rounded-[14px] bg-white hover:bg-neutral-200 text-black text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
-                            >
-                              <Plus className="w-3.5 h-3.5" />
-                              Create Role
-                            </button>
-                          </div>
-                        </form>
-                      </div>
-                    )}
-
-                    {/* Role Hierarchy Display (Role Name, Color, Real Member Count, Reorder) */}
-                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                      <div className="lg:col-span-5 rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden self-start">
-                        <div className="px-4 py-2.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0]">
-                          <span>Roles ({rolesList.length})</span>
-                          <span>Members</span>
-                        </div>
-                        {rolesList.length === 0 ? (
-                          <p className="px-4 py-6 text-xs text-[#A0A0A0] text-center">
-                            No roles loaded yet. Run Migration 029 to initialize @everyone and custom roles.
-                          </p>
-                        ) : (
-                          rolesList.map((r, idx) => {
-                            const displayName = formatRoleDisplayName(r);
-                            const count = typeof r.member_count === 'number' ? r.member_count : (roleMemberCounts[r.id] ?? 0);
-                            const isActive = selectedRole?.id === r.id;
-                            const canMoveUp = perms.manage_roles && !reorderingRoles && idx > 0 && r.slug !== 'owner';
-                            const canMoveDown = perms.manage_roles && !reorderingRoles && idx < rolesList.length - 1 && r.slug !== 'owner';
-
-                            const moveRole = async (delta: -1 | 1) => {
-                              const nextIdx = idx + delta;
-                              if (nextIdx < 0 || nextIdx >= rolesList.length) return;
-                              const nextList = [...rolesList];
-                              const [moved] = nextList.splice(idx, 1);
-                              nextList.splice(nextIdx, 0, moved);
-                              setReorderingRoles(true);
-                              setBannerError(null);
-                              try {
-                                await api.reorderGroupRoles(
-                                  effectiveGroup.id,
-                                  nextList.map((item) => item.id)
-                                );
-                                await notifySaved('Role hierarchy updated.');
-                              } catch (err) {
-                                setBannerError(api.extractApiErrorMessage(err));
-                              } finally {
-                                setReorderingRoles(false);
-                              }
-                            };
-
-                            return (
-                              <div
-                                key={r.id}
-                                className={`px-3 py-2.5 flex items-center justify-between gap-2 transition-colors ${
-                                  isActive ? 'bg-[#1E1E1E]' : 'bg-[#151515] hover:bg-[#1E1E1E]/60'
-                                }`}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => setSelectedRoleId(r.id)}
-                                  className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer"
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div
+                                  className="w-10 h-10 rounded-[14px] border border-white/15 flex items-center justify-center overflow-hidden shrink-0"
+                                  style={{ backgroundColor: `${r.color || '#FFFFFF'}1A` }}
                                 >
-                                  <span
-                                    className="w-3 h-3 rounded-full shrink-0 border border-white/15"
-                                    style={{ backgroundColor: r.color || '#FFFFFF' }}
-                                  />
-                                  <div className="min-w-0">
-                                    <div className="text-xs font-semibold text-white truncate" style={{ color: r.color || '#FFFFFF' }}>
-                                      {displayName}
-                                    </div>
-                                    <div className="text-[10px] text-[#A0A0A0]">
-                                      {isEveryoneRole(r) ? 'Base role' : r.is_system ? 'System' : r.color}
-                                    </div>
-                                  </div>
-                                </button>
-
-                                <div className="flex items-center gap-1 shrink-0">
-                                  <span className="text-xs font-mono-tabular text-[#A0A0A0] mr-1">
-                                    {count}
-                                  </span>
-                                  {perms.manage_roles && r.slug !== 'owner' && (
-                                    <div className="flex items-center gap-0.5">
-                                      <button
-                                        type="button"
-                                        disabled={!canMoveUp}
-                                        onClick={() => void moveRole(-1)}
-                                        aria-label={`Move ${displayName} up`}
-                                        className="w-7 h-7 rounded-[9px] bg-black border border-[#303030] flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-30 cursor-pointer"
-                                      >
-                                        <ArrowUp className="w-3 h-3" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={!canMoveDown}
-                                        onClick={() => void moveRole(1)}
-                                        aria-label={`Move ${displayName} down`}
-                                        className="w-7 h-7 rounded-[9px] bg-black border border-[#303030] flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-30 cursor-pointer"
-                                      >
-                                        <ArrowDown className="w-3 h-3" />
-                                      </button>
-                                    </div>
+                                  {iconNode || (
+                                    <span
+                                      className="w-3.5 h-3.5 rounded-full border border-white/20"
+                                      style={{ backgroundColor: r.color || '#FFFFFF' }}
+                                    />
                                   )}
                                 </div>
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span
+                                      className="text-sm font-bold truncate"
+                                      style={{ color: r.color || '#FFFFFF' }}
+                                    >
+                                      {displayName}
+                                    </span>
+                                    {r.is_booster_role && (
+                                      <span className="px-1.5 py-0.5 rounded-md bg-white/10 text-[10px] font-mono text-white">
+                                        3× Booster
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-2 text-[11px] text-[#A0A0A0] mt-0.5">
+                                    <span className="inline-flex items-center gap-1 font-mono">
+                                      <span
+                                        className="w-2.5 h-2.5 rounded-full border border-white/20 inline-block"
+                                        style={{ backgroundColor: r.color || '#FFFFFF' }}
+                                      />
+                                      {r.color || '#FFFFFF'}
+                                    </span>
+                                    <span>·</span>
+                                    <span>
+                                      {count} {count === 1 ? 'member' : 'members'}
+                                    </span>
+                                  </div>
+                                </div>
                               </div>
-                            );
-                          })
-                        )}
-                      </div>
 
-                      {/* Redesigned Edit Role & Permissions Panel */}
-                      <div className="lg:col-span-7 space-y-3">
-                        {selectedRole ? (
-                          <EditRolePanel
-                            groupId={effectiveGroup.id}
-                            currentUserId={currentUserId}
-                            role={selectedRole}
-                            everyoneRole={everyoneRole}
-                            members={members}
-                            callerPermissions={perms}
-                            isOwner={isOwner}
-                            onOpenAssignMembers={(targetRole) => {
-                              setAssignMembersDismissLabel('Cancel');
-                              setAssignMembersRole(targetRole);
-                            }}
-                            onSaved={async (msg) => {
-                              await notifySaved(msg);
-                            }}
-                            onDeleted={async () => {
-                              setSelectedRoleId(null);
-                              await notifySaved('Custom role deleted.');
-                            }}
-                            onError={(msg) => setBannerError(msg)}
-                          />
-                        ) : (
-                          <div className="rounded-[20px] bg-[#151515] border border-[#303030] px-4 py-8 text-xs text-[#A0A0A0] text-center">
-                            Select a role on the left or create a new role to edit its permissions.
-                          </div>
-                        )}
-                      </div>
+                              <div
+                                className="flex items-center gap-1.5 shrink-0"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {canOpenEdit && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingRoleFullScreen(r)}
+                                    className="h-8 px-3 rounded-[11px] bg-white hover:bg-neutral-200 text-black text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Edit3 className="w-3 h-3" />
+                                    <span>Edit</span>
+                                  </button>
+                                )}
+                                {perms.manage_roles && r.slug !== 'owner' && (
+                                  <div className="flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      disabled={!canMoveUp}
+                                      onClick={() => void moveRole(-1)}
+                                      aria-label={`Move ${displayName} up`}
+                                      className="w-8 h-8 rounded-[10px] bg-black border border-[#303030] flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-30 cursor-pointer"
+                                    >
+                                      <ArrowUp className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={!canMoveDown}
+                                      onClick={() => void moveRole(1)}
+                                      aria-label={`Move ${displayName} down`}
+                                      className="w-8 h-8 rounded-[10px] bg-black border border-[#303030] flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-30 cursor-pointer"
+                                    >
+                                      <ArrowDown className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
                     </div>
+
+                    {/* Inline quick-inspector kept on wide screens for convenience */}
+                    {selectedRole && perms.manage_roles && (
+                      <div className="pt-2">
+                        <EditRolePanel
+                          groupId={effectiveGroup.id}
+                          currentUserId={currentUserId}
+                          role={selectedRole}
+                          everyoneRole={everyoneRole}
+                          members={members}
+                          callerPermissions={perms}
+                          isOwner={isOwner}
+                          onOpenAssignMembers={(targetRole) => {
+                            setAssignMembersDismissLabel('Cancel');
+                            setAssignMembersRole(targetRole);
+                          }}
+                          onSaved={async (msg) => {
+                            await notifySaved(msg);
+                          }}
+                          onDeleted={async () => {
+                            setSelectedRoleId(null);
+                            await notifySaved('Custom role deleted.');
+                          }}
+                          onError={(msg) => setBannerError(msg)}
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -2049,94 +2288,21 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                   </div>
                 )}
 
-                {/* 3c. BOOST SECTION */}
-                {section === 'boost' && (() => {
-                  const boostCount = effectiveGroup?.boost_count ?? 0;
-                  const boostLevel = effectiveGroup?.boost_level ?? (boostCount >= 14 ? 3 : boostCount >= 7 ? 2 : boostCount >= 2 ? 1 : 0);
-                  const nextTarget = boostLevel === 0 ? 2 : boostLevel === 1 ? 7 : 14;
-                  const progressPct = Math.min(100, Math.round((boostCount / nextTarget) * 100));
-                  return (
-                    <div className="space-y-4">
-                      <div className="px-1">
+                {/* 3c. SERVER BOOSTS SECTION (Fallback summary if viewed inline; Full-screen overlay below) */}
+                {section === 'boost' && (
+                  <div className="space-y-4">
+                    <div className="px-1 flex items-center justify-between gap-2">
+                      <div>
                         <h3 className="font-display text-base font-bold text-white">
-                          Group Boost
+                          Server Boosts
                         </h3>
                         <p className="text-xs text-[#A0A0A0] mt-0.5">
-                          Real community boost level and progress toward the next tier.
+                          Level {activatedBoostLevel} Activated · {effectiveGroup?.boost_count ?? 0} Active Boosts
                         </p>
                       </div>
-
-                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-5 space-y-4">
-                        <div className="flex items-center justify-between gap-3">
-                          <div>
-                            <div className="text-xs text-[#A0A0A0]">Current Level</div>
-                            <div className="font-display text-2xl font-bold text-white tabular-nums mt-0.5">
-                              Level {boostLevel}
-                            </div>
-                          </div>
-                          <div className="text-right">
-                            <div className="text-xs text-[#A0A0A0]">Total Boosts</div>
-                            <div className="font-display text-2xl font-bold text-white tabular-nums mt-0.5">
-                              {boostCount} / {nextTarget}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="space-y-1.5">
-                          <div className="w-full h-2.5 rounded-full bg-black border border-[#303030] overflow-hidden">
-                            <div
-                              className="h-full bg-white rounded-full transition-all duration-300"
-                              style={{ width: `${progressPct}%` }}
-                            />
-                          </div>
-                          <div className="flex justify-between text-[11px] text-[#A0A0A0] tabular-nums">
-                            <span>{progressPct}% to next level</span>
-                            <span>{Math.max(0, nextTarget - boostCount)} boosts needed</span>
-                          </div>
-                        </div>
-
-                        <button
-                          type="button"
-                          disabled={boostingServer}
-                          onClick={async () => {
-                            setBoostingServer(true);
-                            setBannerError(null);
-                            try {
-                              await api.boostCommunity(effectiveGroup.id);
-                              await notifySaved('Group boosted!');
-                            } catch (err) {
-                              setBannerError(api.extractApiErrorMessage(err));
-                            } finally {
-                              setBoostingServer(false);
-                            }
-                          }}
-                          className="w-full h-11 rounded-[16px] bg-white text-black text-sm font-bold flex items-center justify-center gap-2 hover:bg-neutral-200 disabled:opacity-50 cursor-pointer"
-                        >
-                          <Zap className="w-4 h-4" />
-                          {boostingServer ? 'Boosting...' : 'Boost Group'}
-                        </button>
-                      </div>
-
-                      <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                        {[
-                          { lvl: 1, req: 2, perks: 'Expanded emoji slots & custom invite background' },
-                          { lvl: 2, req: 7, perks: 'HD voice quality & banner personalization' },
-                          { lvl: 3, req: 14, perks: 'Max upload limits & VIP community badge' },
-                        ].map((tier) => (
-                          <div key={tier.lvl} className="px-4 py-3.5 flex items-center justify-between gap-3">
-                            <div>
-                              <div className="text-sm font-semibold text-white">Level {tier.lvl}</div>
-                              <div className="text-xs text-[#A0A0A0] mt-0.5">{tier.perks}</div>
-                            </div>
-                            <span className="text-xs font-mono-tabular text-[#A0A0A0] shrink-0">
-                              {boostCount >= tier.req ? 'Unlocked' : `${tier.req} boosts`}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
                     </div>
-                  );
-                })()}
+                  </div>
+                )}
 
                 {/* 4. MEMBERS */}
                 {section === 'members' && (
@@ -2483,6 +2649,57 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                         </div>
                       </div>
                     )}
+
+                    {/* Vanity Invite Link (Boost Level 2+) */}
+                    <div className="space-y-2">
+                      <div className="px-1 flex items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-xs font-semibold text-white">Custom Server Invite Link</h4>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">
+                            {boostEntitlements.customInviteLink
+                              ? 'Claim a clean vanity invite slug for your server.'
+                              : 'Requires Server Boost Level 2 (5 boosts) to unlock.'}
+                          </p>
+                        </div>
+                        <span className="text-[10px] font-mono text-[#A0A0A0]">
+                          {boostEntitlements.customInviteLink ? 'Unlocked' : 'Lv.2 Locked'}
+                        </span>
+                      </div>
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!boostEntitlements.customInviteLink) return;
+                          setSaving(true);
+                          setBannerError(null);
+                          try {
+                            await api.updateCustomInviteSlug(effectiveGroup.id, customInviteSlug.trim());
+                            await notifySaved('Custom server invite link updated.');
+                          } catch (err) {
+                            setBannerError(api.extractApiErrorMessage(err));
+                          } finally {
+                            setSaving(false);
+                          }
+                        }}
+                        className="rounded-[20px] bg-[#151515] border border-[#303030] p-3.5 flex flex-wrap items-center gap-2"
+                      >
+                        <input
+                          type="text"
+                          value={customInviteSlug}
+                          maxLength={32}
+                          disabled={!boostEntitlements.customInviteLink || saving}
+                          onChange={(e) => setCustomInviteSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))}
+                          placeholder="e.g. flick-gaming"
+                          className="flex-1 min-w-[160px] h-10 px-3.5 rounded-[12px] bg-black border border-[#303030] text-xs font-mono text-white placeholder:text-neutral-500 disabled:opacity-50"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!boostEntitlements.customInviteLink || saving || !customInviteSlug.trim()}
+                          className="h-10 px-4 rounded-[12px] bg-white text-black text-xs font-bold cursor-pointer disabled:opacity-45"
+                        >
+                          Save Link
+                        </button>
+                      </form>
+                    </div>
 
                     {perms.invite_members && (
                       <div className="space-y-2">
@@ -3767,6 +3984,49 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       mode="all"
                       expressions={expressionsList}
                       canManage={Boolean(perms.manage_community || perms.edit_group_info)}
+                      onExpressionCreated={(expr, notice) => {
+                        setWorkspace((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                expressions: [
+                                  expr,
+                                  ...(prev.expressions ?? []).filter((item) => item.id !== expr.id),
+                                ],
+                              }
+                            : prev
+                        );
+                        setBannerError(null);
+                        setBannerNotice(notice);
+                      }}
+                      onExpressionUpdated={(expr, notice) => {
+                        setWorkspace((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                expressions: (prev.expressions ?? []).map((item) =>
+                                  item.id === expr.id ? { ...item, ...expr } : item
+                                ),
+                              }
+                            : prev
+                        );
+                        setBannerError(null);
+                        setBannerNotice(notice);
+                      }}
+                      onExpressionDeleted={(exprId, notice) => {
+                        setWorkspace((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                expressions: (prev.expressions ?? []).filter(
+                                  (item) => item.id !== exprId
+                                ),
+                              }
+                            : prev
+                        );
+                        setBannerError(null);
+                        setBannerNotice(notice);
+                      }}
                       onChanged={async (notice) => {
                         await notifySaved(notice);
                       }}
@@ -3800,87 +4060,18 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
 
                 {/* COMMUNITY */}
                 {section === 'community' && (
-                  <div className="space-y-5">
-                    <div className="px-1">
-                      <h3 className="text-xs font-semibold text-white">
-                        Community Settings & Welcome Screen
-                      </h3>
-                      <p className="text-[11px] text-[#A0A0A0] mt-0.5">
-                        Configure server tag, member rules, discovery, and onboarding message.
-                      </p>
-                    </div>
-                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
-                      <div className="px-4 py-3.5 flex items-center justify-between gap-3">
-                        <span className="text-sm font-medium text-white shrink-0">Server Tag</span>
-                        <input
-                          type="text"
-                          maxLength={8}
-                          value={serverTag}
-                          disabled={!perms.manage_community && !perms.edit_group_info}
-                          onChange={(e) => setServerTag(e.target.value.toUpperCase())}
-                          placeholder="FLICK"
-                          className="w-32 bg-transparent text-sm text-white text-right placeholder:text-[#A0A0A0]/60 focus:outline-none"
-                        />
-                      </div>
-                      <div className="p-4 space-y-2">
-                        <label className="block text-xs font-medium text-[#A0A0A0]">Welcome Screen Message</label>
-                        <textarea
-                          rows={2}
-                          maxLength={500}
-                          value={welcomeMessage}
-                          disabled={!perms.manage_community && !perms.manage_group_settings}
-                          onChange={(e) => setWelcomeMessage(e.target.value)}
-                          placeholder="Welcome to our community! Pick a channel to start chatting."
-                          className="w-full p-3 rounded-[14px] bg-[#1E1E1E] border border-[#303030] text-sm text-white placeholder:text-[#A0A0A0]/60 resize-none focus:outline-none"
-                        />
-                      </div>
-                      <div className="p-4 space-y-2">
-                        <label className="block text-xs font-medium text-[#A0A0A0]">Member Rules</label>
-                        <textarea
-                          rows={4}
-                          maxLength={2000}
-                          value={memberRules}
-                          disabled={!perms.manage_community && !perms.manage_group_settings}
-                          onChange={(e) => setMemberRules(e.target.value)}
-                          placeholder="1. Be respectful&#10;2. No spam&#10;3. Stay on topic"
-                          className="w-full p-3 rounded-[14px] bg-[#1E1E1E] border border-[#303030] text-sm text-white placeholder:text-[#A0A0A0]/60 resize-none focus:outline-none"
-                        />
-                      </div>
-                      {developerMode && (
-                        <div className="px-4 py-3.5 flex items-center justify-between gap-3">
-                          <div className="min-w-0">
-                            <p className="text-[10px] uppercase tracking-wider text-[#A0A0A0]">Server ID</p>
-                            <p className="font-mono text-xs text-white truncate">{effectiveGroup.id}</p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => copyText(effectiveGroup.id, 'server-id')}
-                            className="h-9 px-3 rounded-[12px] bg-[#1E1E1E] border border-[#303030] text-white font-semibold text-xs cursor-pointer shrink-0"
-                          >
-                            {copiedCode === 'server-id' ? 'Copied' : 'Copy'}
-                          </button>
-                        </div>
-                      )}
-                      {(perms.manage_community || perms.manage_group_settings) && (
-                        <div className="p-3.5">
-                          <button
-                            type="button"
-                            disabled={saving}
-                            onClick={() =>
-                              void handlePatchSettings({
-                                server_tag: serverTag.trim() || null,
-                                welcome_message: welcomeMessage.trim(),
-                                member_rules: memberRules.trim(),
-                              })
-                            }
-                            className="w-full min-h-[44px] px-4 rounded-[16px] bg-white text-black text-sm font-bold cursor-pointer"
-                          >
-                            Save Community Settings
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
+                  <CommunitySetupPanel
+                    group={effectiveGroup}
+                    channels={workspace?.channels ?? effectiveGroup.channels ?? []}
+                    canManage={Boolean(isOwner || perms.manage_community || perms.manage_group_settings)}
+                    developerMode={developerMode}
+                    copiedCode={copiedCode}
+                    onCopyText={copyText}
+                    onActivated={async (notice) => {
+                      await notifySaved(notice);
+                    }}
+                    onError={(msg) => setBannerError(msg)}
+                  />
                 )}
 
                 {/* 7. MODERATION & AUTOMOD */}
@@ -4384,102 +4575,52 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
 
                 {/* SERVER TAG */}
                 {section === 'server_tag' && (
-                  <div className="space-y-4">
-                    <div>
-                      <h3 className="font-display text-lg font-bold text-white">Server Tag</h3>
-                      <p className="text-xs text-[#A0A0A0] mt-0.5">
-                        Short uppercase badge displayed beside your community name.
-                      </p>
-                    </div>
-                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-5 space-y-4">
-                      <div className="flex items-center gap-3 p-3.5 rounded-[16px] bg-black/50">
-                        <span className="text-sm font-semibold text-white">{effectiveGroup.name}</span>
-                        {serverTag.trim() && (
-                          <span className="px-2 py-0.5 rounded-md bg-white/15 text-[10px] font-bold tracking-wider text-white">
-                            {serverTag.trim().toUpperCase()}
-                          </span>
-                        )}
-                      </div>
-                      <input
-                        type="text"
-                        maxLength={8}
-                        value={serverTag}
-                        disabled={!canEditCommunity}
-                        onChange={(e) => setServerTag(e.target.value.toUpperCase())}
-                        placeholder="e.g. FLICK"
-                        className="w-full h-11 px-4 rounded-[14px] bg-[#1E1E1E] text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:ring-1 focus:ring-white/40"
-                      />
-                      {canEditCommunity && (
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() => void handlePatchSettings({ server_tag: serverTag.trim() || null }, 'Server tag updated.')}
-                          className="h-11 px-5 rounded-full bg-white text-black text-sm font-semibold hover:bg-neutral-200 transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          {saving ? 'Saving...' : 'Save Server Tag'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
+                  <ServerTagSettingsPanel
+                    groupId={effectiveGroup.id}
+                    initialServerName={effectiveGroup.name || ''}
+                    initialTagName={effectiveGroup.server_tag || ''}
+                    initialIconKey={effectiveGroup.server_tag_icon_key ?? null}
+                    initialIconUrl={effectiveGroup.server_tag_icon_url ?? null}
+                    initialBgColor={effectiveGroup.server_tag_bg_color ?? null}
+                    initialTextColor={effectiveGroup.server_tag_text_color ?? null}
+                    initialSizeConfig={effectiveGroup.server_tag_size_config ?? null}
+                    initialBadgePack={effectiveGroup.server_tag_badge_pack ?? null}
+                    activatedBoostLevel={activatedBoostLevel}
+                    canEdit={canEditCommunity}
+                    onSaved={async (patch) => {
+                      const updated = await api.patchGroupSettings(effectiveGroup.id, patch);
+                      if (updated) {
+                        syncFormFromGroup(updated);
+                        setWorkspace((prev) =>
+                          prev ? { ...prev, group: { ...prev.group, ...updated } } : prev
+                        );
+                      }
+                      await notifySaved('Server tag updated.');
+                    }}
+                    onError={(msg) => setBannerError(msg)}
+                  />
                 )}
 
                 {/* SERVER TEMPLATE */}
                 {section === 'server_template' && (
-                  <div className="space-y-4">
-                    <div>
-                      <h3 className="font-display text-lg font-bold text-white">Server Template</h3>
-                      <p className="text-xs text-[#A0A0A0] mt-0.5">
-                        Define the structure and visual preset used for this community.
-                      </p>
-                    </div>
-                    <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-5 space-y-4">
-                      <div>
-                        <label className="block text-xs text-[#A0A0A0] mb-1.5">Community Template</label>
-                        <select
-                          value={serverTemplate}
-                          disabled={!canEditCommunity}
-                          onChange={(e) => setServerTemplate(e.target.value)}
-                          className="w-full h-11 px-4 rounded-[14px] bg-[#1E1E1E] text-sm text-white"
-                        >
-                          <option value="tiktok">TikTok-style Community</option>
-                          <option value="friends">Friends Group Chat</option>
-                          <option value="gaming">Gaming Community</option>
-                          <option value="private">Private Group</option>
-                          <option value="public">Public Community</option>
-                          <option value="custom">Custom Community</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A0A0A0] mb-1.5">Theme Preset</label>
-                        <select
-                          value={themePreset}
-                          disabled={!canEditCommunity}
-                          onChange={(e) => setThemePreset(e.target.value)}
-                          className="w-full h-11 px-4 rounded-[14px] bg-[#1E1E1E] text-sm text-white"
-                        >
-                          <option value="monochrome">Monochrome Black</option>
-                          <option value="obsidian">Obsidian Matte</option>
-                          <option value="graphite">Graphite Minimal</option>
-                          <option value="contrast">High Contrast B&amp;W</option>
-                        </select>
-                      </div>
-                      {canEditCommunity && (
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() =>
-                            void handlePatchSettings(
-                              { server_template: serverTemplate, theme_preset: themePreset },
-                              'Server template updated.'
-                            )
-                          }
-                          className="h-11 px-5 rounded-full bg-white text-black text-sm font-semibold hover:bg-neutral-200 transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          {saving ? 'Saving...' : 'Save Template'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
+                  <ServerTemplatesPanel
+                    groupId={effectiveGroup.id}
+                    serverName={effectiveGroup.name ?? undefined}
+                    canManage={Boolean(isOwner || canEditCommunity)}
+                    themePreset={themePreset}
+                    onThemePresetChange={(val) => setThemePreset(val)}
+                    savingThemePreset={saving}
+                    onSaveThemePreset={async () => {
+                      await handlePatchSettings(
+                        { server_template: serverTemplate, theme_preset: themePreset },
+                        'Server theme preset updated.'
+                      );
+                    }}
+                    onApplied={async (notice) => {
+                      await notifySaved(notice);
+                    }}
+                    onError={(msg) => setBannerError(msg)}
+                  />
                 )}
 
                 {/* EMOJI & STICKERS */}
@@ -4488,11 +4629,73 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                     groupId={effectiveGroup.id}
                     mode={section === 'emoji' ? 'emoji' : 'sticker'}
                     expressions={expressionsList}
+                    maxSlots={
+                      section === 'emoji'
+                        ? boostEntitlements.maxEmojiSlots
+                        : boostEntitlements.maxStickerSlots
+                    }
+                    activatedBoostLevel={activatedBoostLevel}
                     canManage={Boolean(isOwner || perms.manage_community || perms.edit_group_info)}
+                    onExpressionCreated={(expr, notice) => {
+                      setWorkspace((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              expressions: [
+                                expr,
+                                ...(prev.expressions ?? []).filter((item) => item.id !== expr.id),
+                              ],
+                            }
+                          : prev
+                      );
+                      setBannerError(null);
+                      setBannerNotice(notice);
+                    }}
+                    onExpressionUpdated={(expr, notice) => {
+                      setWorkspace((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              expressions: (prev.expressions ?? []).map((item) =>
+                                item.id === expr.id ? { ...item, ...expr } : item
+                              ),
+                            }
+                          : prev
+                      );
+                      setBannerError(null);
+                      setBannerNotice(notice);
+                    }}
+                    onExpressionDeleted={(exprId, notice) => {
+                      setWorkspace((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              expressions: (prev.expressions ?? []).filter(
+                                (item) => item.id !== exprId
+                              ),
+                            }
+                          : prev
+                      );
+                      setBannerError(null);
+                      setBannerNotice(notice);
+                    }}
                     onChanged={async (notice) => {
                       await notifySaved(notice);
                     }}
                     onError={(err) => setBannerError(err)}
+                  />
+                )}
+
+                {/* SOUNDBOARD */}
+                {section === 'soundboard' && (
+                  <SoundboardPanel
+                    groupId={effectiveGroup.id}
+                    currentUserId={currentUserId}
+                    canManage={Boolean(isOwner || perms.manage_community || perms.edit_group_info || isModOrAbove)}
+                    maxSlots={boostEntitlements.maxSoundboardSlots}
+                    activatedBoostLevel={activatedBoostLevel}
+                    onError={(err) => setBannerError(err)}
+                    onNotice={(msg) => setBannerNotice(msg)}
                   />
                 )}
 
@@ -4612,6 +4815,27 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       )}
                     </div>
                   </div>
+                )}
+
+                {/* MESSAGES & ADVANCED AUTOMATION */}
+                {section === 'messages' && (
+                  <GroupMessageSettingsPanel
+                    groupId={effectiveGroup.id}
+                    group={effectiveGroup}
+                    channels={channelsList}
+                    canManage={canEditCommunity}
+                    onNotice={(msg) => {
+                      setBannerError(null);
+                      setBannerNotice(msg);
+                    }}
+                    onError={(err) => {
+                      setBannerError(err);
+                      setBannerNotice(null);
+                    }}
+                    onWorkspaceUpdated={async () => {
+                      if (effectiveGroup?.id) await loadWorkspace(effectiveGroup.id);
+                    }}
+                  />
                 )}
 
                 {/* WELCOME SCREEN */}
@@ -4740,16 +4964,84 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
         </motion.div>
       )}
       </AnimatePresence>
+      {open && effectiveGroup && section === 'boost' && !mobileMenuOpen && (
+        <ServerBoostsScreen
+          group={effectiveGroup}
+          onBack={() => {
+            setSection('overview');
+            setMobileMenuOpen(true);
+          }}
+          onClose={onClose}
+          onOpenServerTagSettings={() => {
+            setSection('server_tag');
+            setMobileMenuOpen(false);
+          }}
+          onOpenSoundboardSettings={() => {
+            setSection('soundboard');
+            setMobileMenuOpen(false);
+          }}
+          onOverviewUpdated={(ov) => {
+            setWorkspace((prev) =>
+              prev && prev.group.id === ov.groupId
+                ? {
+                    ...prev,
+                    group: {
+                      ...prev.group,
+                      boost_count: ov.boostCount,
+                      boost_level: ov.eligibleLevel,
+                      activated_boost_level: ov.activatedLevel,
+                    },
+                    myActiveBoostsOnServer: ov.myActiveBoostsOnServer,
+                  }
+                : prev
+            );
+            void onWorkspaceUpdated?.();
+          }}
+        />
+      )}
       {roleWizardOpen && effectiveGroup && (
         <RoleCreationWizard
           open={roleWizardOpen}
+          mode={roleWizardMode}
+          groupId={effectiveGroup.id}
           onClose={() => setRoleWizardOpen(false)}
           onSubmit={async (payload) => {
+            if (roleWizardMode === 'booster') {
+              const created = await api.createCustomBoosterRole(effectiveGroup.id, payload);
+              setSelectedRoleId(created.id);
+              await notifySaved(`Created booster role "${created.name}".`);
+              return;
+            }
             const created = await api.createCustomGroupRole(effectiveGroup.id, payload);
             setSelectedRoleId(created.id);
             setAssignMembersDismissLabel('Skip for Now');
             setAssignMembersRole(created);
             await notifySaved(`Created role "${created.name}". Assign members now.`);
+          }}
+        />
+      )}
+      {editingRoleFullScreen && effectiveGroup && (
+        <EditRoleFullScreenPage
+          open={Boolean(editingRoleFullScreen)}
+          groupId={effectiveGroup.id}
+          currentUserId={currentUserId}
+          role={editingRoleFullScreen}
+          everyoneRole={everyoneRole}
+          members={members}
+          callerPermissions={perms}
+          isOwner={isOwner}
+          customRoleIconsUnlocked={boostEntitlements.customRoleIcons}
+          onBack={() => setEditingRoleFullScreen(null)}
+          onOpenAssignMembers={(targetRole) => {
+            setAssignMembersDismissLabel('Cancel');
+            setAssignMembersRole(targetRole);
+          }}
+          onSaved={async (msg) => {
+            await notifySaved(msg);
+          }}
+          onDeleted={async () => {
+            setSelectedRoleId(null);
+            await notifySaved('Custom role deleted.');
           }}
         />
       )}
@@ -4767,13 +5059,6 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
           }}
         />
       )}
-      <CompactHexColorPicker
-        open={newRoleColorPickerOpen}
-        value={isValidHexColor(newRoleColor) ? newRoleColor : '#FFFFFF'}
-        previewName={newRoleName.trim() || 'New Role'}
-        onClose={() => setNewRoleColorPickerOpen(false)}
-        onSave={(hex) => setNewRoleColor(hex)}
-      />
     </>
   );
 };

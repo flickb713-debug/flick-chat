@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowLeft,
@@ -8,7 +8,9 @@ import {
   BellRing,
   Camera,
   ChevronRight,
+  Clapperboard,
   Coins,
+  Feather,
   Gamepad2,
   Gem,
   Gift,
@@ -42,10 +44,18 @@ import { ChangeProfileEffectSheet } from './ChangeProfileEffectSheet';
 import { GiftHistoryModal, GiftHistoryPanel } from './GiftHistoryModal';
 import { NavBoxCard } from './NavBoxCard';
 import { ProfileEffectOverlay } from './ProfileEffectOverlay';
-import { SettingsSystem, type SettingsPageId } from './settings/SettingsSystem';
-import { OwnerPanelDashboard } from './OwnerPanel/OwnerPanelDashboard';
+import type { SettingsPageId } from './settings/SettingsSystem';
 import { SwitchAccountModal, saveAccountToStorage, setSwitchAccountHint } from './SwitchAccountModal';
 import type { ShopSubView } from './ShopView';
+import { FullViewSkeleton } from './Skeletons';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
+
+const SettingsSystem = lazyWithRetry(() =>
+  import('./settings/SettingsSystem').then((m) => ({ default: m.SettingsSystem }))
+);
+const OwnerPanelDashboard = lazyWithRetry(() =>
+  import('./OwnerPanel/OwnerPanelDashboard').then((m) => ({ default: m.OwnerPanelDashboard }))
+);
 import {
   DEFAULT_AVATAR_DECORATIONS,
   formatCoins,
@@ -61,7 +71,14 @@ import {
 } from '../lib/capacitorBridge';
 import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { isSafeMediaUrl } from '../lib/validation';
-import { extractApiErrorMessage } from '../services/flickApi';
+import { extractApiErrorMessage, saveUserPreferencesFast } from '../services/flickApi';
+import { authApiFetch } from '../lib/authFetch';
+import { BadgeSelectorSheet } from './BadgeSelectorSheet';
+import { ProfileTagBadge, TagIconGlyph } from './ProfileTagBadge';
+import { ServerIcon } from './ServerIcon';
+import { ServerTagBadge } from './ServerTagBadge';
+import type { OfficialBadge, ServerBadge } from '../types/flick';
+import { StaffTeamBadge } from './RoleBadge';
 import type {
   AvatarDecoration,
   Friendship,
@@ -125,6 +142,9 @@ interface ProfileViewProps {
   onOpenShop?: (initialView?: ShopSubView, decorationId?: string | null) => void;
   onOpenCoinCenter?: () => void;
   onOpenShards?: () => void;
+  onOpenAddAccount?: () => void;
+  onOpenShayari?: () => void;
+  onOpenShorts?: () => void;
   onSelectAvatarPreset?: (avatarUrl: string) => Promise<void>;
   onEquipDecoration?: (decorationId: string | null) => Promise<void>;
   onEquipProfileEffect?: (effectId: string | null) => Promise<void>;
@@ -241,6 +261,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenShop,
   onOpenCoinCenter,
   onOpenShards,
+  onOpenAddAccount,
+  onOpenShayari,
+  onOpenShorts,
   onSelectAvatarPreset,
   onEquipDecoration,
   onEquipProfileEffect,
@@ -267,6 +290,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [settingsTab, setSettingsTab] = useState<SettingsSectionId | null>('account');
 
   const [friendSearchQuery, setFriendSearchQuery] = useState('');
+  const [friendsListFilter, setFriendsListFilter] = useState('');
+  const [visibleFriendsCount, setVisibleFriendsCount] = useState(40);
   const [friendSearchResults, setFriendSearchResults] = useState<Profile[]>([]);
   const [friendSearching, setFriendSearching] = useState(false);
   const [friendBusyId, setFriendBusyId] = useState<string | null>(null);
@@ -314,6 +339,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [selectAvatarOpen, setSelectAvatarOpen] = useState(false);
   const [changeDecorationSheetOpen, setChangeDecorationSheetOpen] = useState(false);
   const [changeEffectSheetOpen, setChangeEffectSheetOpen] = useState(false);
+  const [badgeSheetMode, setBadgeSheetMode] = useState<'official' | 'server' | null>(null);
+  const [officialBadges, setOfficialBadges] = useState<OfficialBadge[]>([]);
+  const [serverBadges, setServerBadges] = useState<ServerBadge[]>([]);
+  const [equippedOfficialBadgeId, setEquippedOfficialBadgeId] = useState<string | null>(
+    profile.equipped_official_badge_id ?? null
+  );
+  const [equippedServerBadgeId, setEquippedServerBadgeId] = useState<string | null>(
+    profile.equipped_server_badge_id ?? null
+  );
+  const [showAssignedOfficialTag, setShowAssignedOfficialTag] = useState<boolean>(true);
+  const [badgesLoading, setBadgesLoading] = useState(false);
+  const [badgesSaving, setBadgesSaving] = useState(false);
+  const [badgesError, setBadgesError] = useState<string | null>(null);
   const [editComingSoonRow, setEditComingSoonRow] = useState<
     'Profile Effect' | 'Profile Frame' | 'Nameplate' | null
   >(null);
@@ -346,6 +384,158 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
+
+  const [badgeLoadState, setBadgeLoadState] = useState<'loading' | 'loaded' | 'empty' | 'error'>(
+    'loading'
+  );
+  const badgeCacheRef = React.useRef<{
+    profileId: string;
+    fetchedAt: number;
+    officialBadges: OfficialBadge[];
+    serverBadges: ServerBadge[];
+    equippedOfficialBadgeId: string | null;
+    equippedServerBadgeId: string | null;
+    showAssignedOfficialTag: boolean;
+  } | null>(null);
+  const badgeInFlightRef = React.useRef<Promise<void> | null>(null);
+
+  const loadUserBadges = React.useCallback(
+    async (forceRefresh = false) => {
+      const now = Date.now();
+      const cached = badgeCacheRef.current;
+      if (
+        !forceRefresh &&
+        cached &&
+        cached.profileId === profile.id &&
+        now - cached.fetchedAt < 60_000
+      ) {
+        setOfficialBadges(cached.officialBadges);
+        setServerBadges(cached.serverBadges);
+        setEquippedOfficialBadgeId(cached.equippedOfficialBadgeId);
+        setEquippedServerBadgeId(cached.equippedServerBadgeId);
+        setShowAssignedOfficialTag(cached.showAssignedOfficialTag);
+        setBadgeLoadState(
+          cached.officialBadges.length > 0 || cached.serverBadges.length > 0 ? 'loaded' : 'empty'
+        );
+        setBadgesLoading(false);
+        return;
+      }
+
+      if (badgeInFlightRef.current) {
+        return badgeInFlightRef.current;
+      }
+
+      setBadgesLoading(true);
+      setBadgeLoadState((prev) => (prev === 'loaded' ? 'loaded' : 'loading'));
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
+
+      const reqPromise = (async () => {
+        try {
+          const res = await authApiFetch('/api/me/badges', { signal: controller.signal });
+          const json = (await res.json().catch(() => ({}))) as {
+            officialBadges?: OfficialBadge[];
+            serverBadges?: ServerBadge[];
+            equippedOfficialBadgeId?: string | null;
+            equippedServerBadgeId?: string | null;
+            showAssignedOfficialTag?: boolean;
+            error?: string;
+            warning?: string;
+          };
+          if (!res.ok) {
+            setBadgesError(json.error || 'Unable to load badges.');
+            setBadgeLoadState('error');
+            return;
+          }
+          const nextOfficial = Array.isArray(json.officialBadges) ? json.officialBadges : [];
+          const nextServer = Array.isArray(json.serverBadges) ? json.serverBadges : [];
+          const nextEqOfficial = json.equippedOfficialBadgeId ?? null;
+          const nextEqServer = json.equippedServerBadgeId ?? null;
+          const nextShowAssigned =
+            typeof json.showAssignedOfficialTag === 'boolean'
+              ? json.showAssignedOfficialTag
+              : true;
+
+          setOfficialBadges(nextOfficial);
+          setServerBadges(nextServer);
+          setEquippedOfficialBadgeId(nextEqOfficial);
+          setEquippedServerBadgeId(nextEqServer);
+          setShowAssignedOfficialTag(nextShowAssigned);
+          setBadgesError(json.warning || null);
+          setBadgeLoadState(nextOfficial.length > 0 || nextServer.length > 0 ? 'loaded' : 'empty');
+
+          badgeCacheRef.current = {
+            profileId: profile.id,
+            fetchedAt: Date.now(),
+            officialBadges: nextOfficial,
+            serverBadges: nextServer,
+            equippedOfficialBadgeId: nextEqOfficial,
+            equippedServerBadgeId: nextEqServer,
+            showAssignedOfficialTag: nextShowAssigned,
+          };
+        } catch (err) {
+          const msg =
+            err instanceof Error && err.name === 'AbortError'
+              ? 'Badge request timed out. Tap Retry to try again.'
+              : err instanceof Error
+              ? err.message
+              : 'Unable to load badges.';
+          setBadgesError(msg);
+          setBadgeLoadState('error');
+        } finally {
+          window.clearTimeout(timeoutId);
+          setBadgesLoading(false);
+          badgeInFlightRef.current = null;
+        }
+      })();
+
+      badgeInFlightRef.current = reqPromise;
+      return reqPromise;
+    },
+    [profile.id]
+  );
+
+  useEffect(() => {
+    void loadUserBadges(false);
+  }, [profile.id, loadUserBadges]);
+
+  useEffect(() => {
+    if (badgeSheetMode && !badgeInFlightRef.current) {
+      void loadUserBadges(false);
+    }
+  }, [badgeSheetMode, loadUserBadges]);
+
+  const handleEquipBadge = async (kind: 'official' | 'server', badgeId: string | null) => {
+    setBadgesSaving(true);
+    setBadgesError(null);
+    try {
+      const res = await authApiFetch('/api/me/badges/equip', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind, badgeId }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(json.error || 'Unable to update badge selection.');
+      }
+      if (kind === 'official') {
+        setEquippedOfficialBadgeId(badgeId);
+        setShowAssignedOfficialTag(
+          Boolean(badgeId && badgeId.startsWith('profile_display_tag:'))
+        );
+      } else {
+        setEquippedServerBadgeId(badgeId);
+      }
+      setBadgeSheetMode(null);
+    } catch (err) {
+      setBadgesError(err instanceof Error ? err.message : 'Unable to equip badge.');
+    } finally {
+      setBadgesSaving(false);
+    }
+  };
+
+  const activeOfficialBadge = officialBadges.find((b) => b.id === equippedOfficialBadgeId) ?? null;
+  const activeServerBadge = serverBadges.find((b) => b.id === equippedServerBadgeId) ?? null;
 
   useEffect(() => {
     setDisplayName(profile.display_name);
@@ -696,6 +886,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         <img
           src={profile.banner_url!}
           alt="Profile banner"
+          loading="lazy"
           decoding="async"
           referrerPolicy="no-referrer"
           onError={() => setBannerLoadFailed(true)}
@@ -709,6 +900,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         <img
           src={DEFAULT_PROFILE_BANNER}
           alt="Profile banner"
+          loading="lazy"
           decoding="async"
           referrerPolicy="no-referrer"
           onError={() => setDefaultBannerFailed(true)}
@@ -1153,7 +1345,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             decorationId={player.equipped_decoration_id}
           />
           <div className="min-w-0">
-            <p className="text-sm font-semibold text-white truncate">{player.display_name}</p>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <p className="text-sm font-semibold text-white truncate">{player.display_name}</p>
+              <StaffTeamBadge isStaff={player.is_staff} label={player.staff_badge_label} compact />
+              <ProfileTagBadge profile={player} compact />
+            </div>
             <p className="text-xs text-[#9E9EA8] truncate">
               {player.username ? `@${player.username}` : STATUS_LABEL[player.status]}
             </p>
@@ -1275,9 +1471,51 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <h1
                     className={`${
                       activeDecorationId ? 'mt-9 sm:mt-10' : 'mt-2.5'
-                    } font-display text-2xl sm:text-3xl font-bold tracking-tight text-white break-words max-w-full inline-flex items-center justify-center gap-2`}
+                    } font-display text-2xl sm:text-3xl font-bold tracking-tight text-white break-words max-w-full inline-flex flex-wrap items-center justify-center gap-2`}
                   >
                     <span>{profile.display_name}</span>
+                    <StaffTeamBadge isStaff={profile.is_staff} label={profile.staff_badge_label} />
+                    {showAssignedOfficialTag && <ProfileTagBadge profile={profile} />}
+                    {activeOfficialBadge && activeOfficialBadge.source !== 'display_tag' && (
+                      <span
+                        title={activeOfficialBadge.name}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-white/20 text-[10px] font-bold tracking-wide shrink-0"
+                        style={{
+                          backgroundColor: activeOfficialBadge.bg_color || '#FFFFFF',
+                          color: activeOfficialBadge.text_color || '#0B0B0B',
+                        }}
+                      >
+                        <TagIconGlyph iconKey={activeOfficialBadge.icon_key || 'badge-check'} className="w-3 h-3" />
+                        <span>{activeOfficialBadge.name}</span>
+                      </span>
+                    )}
+                    {activeServerBadge && (
+                      activeServerBadge.source === 'server_tag' ? (
+                        <ServerTagBadge
+                          serverId={activeServerBadge.conversation_id ?? activeServerBadge.id}
+                          serverName={activeServerBadge.server_name || activeServerBadge.name}
+                          label={activeServerBadge.server_tag || activeServerBadge.name}
+                          iconKey={activeServerBadge.server_tag_icon_key}
+                          iconUrl={activeServerBadge.server_tag_icon_url}
+                          bgColor={activeServerBadge.server_tag_bg_color ?? activeServerBadge.bg_color}
+                          textColor={activeServerBadge.server_tag_text_color ?? activeServerBadge.text_color}
+                          size="lg"
+                          sizeConfig={activeServerBadge.server_tag_size_config}
+                        />
+                      ) : (
+                        <span
+                          title={activeServerBadge.name}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-white/20 text-[10px] font-bold tracking-wide shrink-0"
+                          style={{
+                            backgroundColor: activeServerBadge.bg_color || '#16161A',
+                            color: activeServerBadge.text_color || '#FFFFFF',
+                          }}
+                        >
+                          <TagIconGlyph iconKey={activeServerBadge.icon_key || 'star'} className="w-3 h-3" />
+                          <span>{activeServerBadge.name}</span>
+                        </span>
+                      )
+                    )}
                     {shardsState && shardsState.effectiveTier !== 'free' && (
                       <span
                         title={
@@ -1479,6 +1717,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       decorationId={activeDecorationId}
                       name={profile.display_name}
                       size={74}
+                      fitWithinPx={116}
                       animated={!reduced}
                     />
                     <div className="min-w-0">
@@ -1506,6 +1745,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         decorationId={activeDecorationId ?? 'inferno_eternal_fire'}
                         name={profile.display_name}
                         size={60}
+                        fitWithinPx={96}
                         animated={!reduced}
                       />
                       <div className="min-w-0">
@@ -1808,49 +2048,97 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="space-y-2.5">
-                {acceptedFriends.map((f) => {
-                  const friend = f.peer!;
-                  return (
-                    <div
-                      key={f.id}
-                      className="p-3.5 rounded-2xl bg-[#111113] border border-[#242429] flex items-center justify-between gap-3"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onOpenFriendProfile?.(friend)}
-                        className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
-                      >
-                        <Avatar
-                          src={friend.avatar_url}
-                          name={friend.display_name}
-                          shape="circle"
-                          status={friend.status}
-                          showStatus
-                          decorationId={friend.equipped_decoration_id}
+              (() => {
+                const q = friendsListFilter.trim().toLowerCase();
+                const visibleList = q
+                  ? acceptedFriends.filter((f) => {
+                      const p = f.peer;
+                      return Boolean(
+                        p?.display_name.toLowerCase().includes(q) ||
+                          p?.username?.toLowerCase().includes(q)
+                      );
+                    })
+                  : acceptedFriends;
+                return (
+                  <div className="space-y-3">
+                    {acceptedFriends.length > 6 && (
+                      <div className="relative">
+                        <Search className="w-4 h-4 text-[#71717A] absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={friendsListFilter}
+                          onChange={(e) => {
+                            setFriendsListFilter(e.target.value);
+                            setVisibleFriendsCount(40);
+                          }}
+                          placeholder="Filter friends by name or @username..."
+                          className="w-full min-h-[42px] ps-10 pe-3 rounded-xl bg-[#111113] border border-[#242429] text-xs text-white placeholder:text-[#71717A] focus:outline-none focus:border-white/40"
                         />
-                        <div className="min-w-0">
-                          <p className="text-sm font-semibold text-white truncate">
-                            {friend.display_name}
-                          </p>
-                          <p className="text-xs text-[#9E9EA8] truncate">
-                            {friend.username ? `@${friend.username}` : STATUS_LABEL[friend.status]}
-                          </p>
-                        </div>
-                      </button>
+                      </div>
+                    )}
+                    <div className="space-y-2.5">
+                      {visibleList.slice(0, visibleFriendsCount).map((f) => {
+                        const friend = f.peer!;
+                        return (
+                          <div
+                            key={f.id}
+                            className="p-3.5 rounded-2xl bg-[#111113] border border-[#242429] flex items-center justify-between gap-3"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onOpenFriendProfile?.(friend)}
+                              className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                            >
+                              <Avatar
+                                src={friend.avatar_url}
+                                name={friend.display_name}
+                                shape="circle"
+                                status={friend.status}
+                                showStatus
+                                decorationId={friend.equipped_decoration_id}
+                              />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <p className="text-sm font-semibold text-white truncate">
+                                    {friend.display_name}
+                                  </p>
+                                  <StaffTeamBadge
+                                    isStaff={friend.is_staff}
+                                    label={friend.staff_badge_label}
+                                    compact
+                                  />
+                                  <ProfileTagBadge profile={friend} compact />
+                                </div>
+                                <p className="text-xs text-[#9E9EA8] truncate">
+                                  {friend.username ? `@${friend.username}` : STATUS_LABEL[friend.status]}
+                                </p>
+                              </div>
+                            </button>
 
-                      <button
-                        type="button"
-                        onClick={() => void onStartDm?.(friend.id)}
-                        className="min-h-[40px] px-3.5 rounded-xl bg-[#18181C] hover:bg-[#222229] border border-[#2C2C35] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer press-scale shrink-0"
-                      >
-                        <MessageSquare className="w-3.5 h-3.5 text-white" />
-                        <span>Message</span>
-                      </button>
+                            <button
+                              type="button"
+                              onClick={() => void onStartDm?.(friend.id)}
+                              className="min-h-[40px] px-3.5 rounded-xl bg-[#18181C] hover:bg-[#222229] border border-[#2C2C35] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer press-scale shrink-0"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5 text-white" />
+                              <span>Message</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                      {visibleList.length > visibleFriendsCount && (
+                        <button
+                          type="button"
+                          onClick={() => setVisibleFriendsCount((n) => n + 40)}
+                          className="w-full min-h-[42px] rounded-xl bg-[#16161B] border border-[#2A2A32] hover:border-white/35 text-xs font-semibold text-white cursor-pointer"
+                        >
+                          Show more ({visibleList.length - visibleFriendsCount} remaining)
+                        </button>
+                      )}
                     </div>
-                  );
-                })}
-              </div>
+                  </div>
+                );
+              })()
             )}
           </motion.div>
         )}
@@ -1916,9 +2204,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           decorationId={req.peer?.equipped_decoration_id}
                         />
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-white truncate">
-                            {req.peer?.display_name}
-                          </p>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <p className="text-sm font-semibold text-white truncate">
+                              {req.peer?.display_name}
+                            </p>
+                            <StaffTeamBadge
+                              isStaff={req.peer?.is_staff}
+                              label={req.peer?.staff_badge_label}
+                              compact
+                            />
+                            <ProfileTagBadge profile={req.peer} compact />
+                          </div>
                           {req.peer?.username && (
                             <p className="text-xs font-mono-tabular text-[#9E9EA8] truncate">
                               @{req.peer.username}
@@ -1973,9 +2269,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           decorationId={req.peer?.equipped_decoration_id}
                         />
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-white truncate">
-                            {req.peer?.display_name}
-                          </p>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <p className="text-sm font-semibold text-white truncate">
+                              {req.peer?.display_name}
+                            </p>
+                            <StaffTeamBadge
+                              isStaff={req.peer?.is_staff}
+                              label={req.peer?.staff_badge_label}
+                              compact
+                            />
+                            <ProfileTagBadge profile={req.peer} compact />
+                          </div>
                           {req.peer?.username && (
                             <p className="text-xs font-mono-tabular text-[#9E9EA8] truncate">
                               @{req.peer.username}
@@ -2204,6 +2508,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     decorationId={activeDecorationId}
                     name={displayName || profile.display_name}
                     size={96}
+                    fitWithinPx={148}
                     animated={!reduced}
                   />
                   <div className="space-y-1">
@@ -2377,15 +2682,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   className="group w-full min-h-[64px] px-4 py-3 rounded-2xl bg-[#111114] hover:bg-[#17171C] border border-[#26262E] hover:border-[#DC2626]/60 flex items-center justify-between gap-3.5 transition-colors cursor-pointer press-scale text-left"
                 >
                   <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-[#0A0A0D] border border-[#24242C] flex items-center justify-center shrink-0 overflow-hidden">
+                    <div className="w-11 h-11 rounded-xl bg-[#0A0A0D] border border-[#24242C] flex items-center justify-center shrink-0 overflow-visible">
                       {activeDecorationId ? (
                         <AnimatedAvatarDecoration
                           avatarUrl={profile.avatar_url}
                           centerMode="transparent"
                           decorationId={activeDecorationId}
                           name={activeDecoration?.name ?? 'Avatar Decoration'}
-                          size={30}
-                          fitWithinPx={38}
+                          size={28}
+                          fitWithinPx={36}
                           animated={!reduced}
                         />
                       ) : (
@@ -2503,7 +2808,186 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <ChevronRight className="w-5 h-5 text-[#8E8E98] group-hover:text-white transition-colors shrink-0" />
                 </button>
               </div>
+
+              {/* 5. Official Badges (Owner-assigned only — directly below Nameplate) */}
+              <div className="space-y-1.5">
+                <p className="text-xs font-semibold text-[#A1A1AA] px-1">
+                  Official Badges
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBadgesError(null);
+                    setBadgeSheetMode('official');
+                  }}
+                  className="group w-full min-h-[64px] px-4 py-3 rounded-2xl bg-[#111114] hover:bg-[#16161B] border border-[#26262E] hover:border-[#34343F] flex items-center justify-between gap-3.5 transition-colors cursor-pointer press-scale text-left"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    {activeOfficialBadge ? (
+                      <div
+                        className="w-10 h-10 rounded-xl border border-white/15 flex items-center justify-center shrink-0"
+                        style={{
+                          backgroundColor: activeOfficialBadge.bg_color || '#FFFFFF',
+                          color: activeOfficialBadge.text_color || '#0B0B0B',
+                        }}
+                      >
+                        <TagIconGlyph iconKey={activeOfficialBadge.icon_key || 'badge-check'} className="w-5 h-5" />
+                      </div>
+                    ) : (
+                      <div className="w-10 h-10 rounded-xl bg-[#0A0A0D] border border-[#24242C] flex items-center justify-center text-[#8E8E98] shrink-0">
+                        <ShieldCheck className="w-5 h-5" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <span className="block text-sm font-semibold text-white truncate">
+                        {activeOfficialBadge ? activeOfficialBadge.name : 'None'}
+                      </span>
+                      <span className="block text-[11px] text-[#8E8E98] truncate">
+                        {activeOfficialBadge
+                          ? activeOfficialBadge.description || 'Assigned by FLICK CHAT'
+                          : officialBadges.length > 0
+                          ? `${officialBadges.length} official badge${officialBadges.length === 1 ? '' : 's'} available`
+                          : 'Assigned exclusively by the owner'}
+                      </span>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-5 h-5 text-[#8E8E98] group-hover:text-white transition-colors shrink-0" />
+                </button>
+              </div>
+
+              {/* 6. Server Badges (Server-earned — directly below Official Badges) */}
+              <div className="space-y-1.5">
+                <p className="text-xs font-semibold text-[#A1A1AA] px-1">
+                  Server Badges
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBadgesError(null);
+                    setBadgeSheetMode('server');
+                  }}
+                  className="group w-full min-h-[64px] px-4 py-3 rounded-2xl bg-[#111114] hover:bg-[#16161B] border border-[#26262E] hover:border-[#34343F] flex items-center justify-between gap-3.5 transition-colors cursor-pointer press-scale text-left"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    {activeServerBadge ? (
+                      activeServerBadge.source === 'server_tag' ? (
+                        <div className="w-12 h-12 rounded-2xl bg-[#0A0A0D] border border-white/15 flex items-center justify-center shrink-0 overflow-hidden p-1.5">
+                          {activeServerBadge.server_tag_icon_url ? (
+                            <ServerIcon
+                              serverId={activeServerBadge.conversation_id ?? activeServerBadge.id}
+                              serverName={activeServerBadge.server_name || activeServerBadge.name}
+                              customIconUrl={activeServerBadge.server_tag_icon_url}
+                              presetIconKey={activeServerBadge.server_tag_icon_key}
+                              className="w-full h-full flex items-center justify-center"
+                            />
+                          ) : (
+                            <ServerTagBadge
+                              serverId={activeServerBadge.conversation_id ?? activeServerBadge.id}
+                              serverName={activeServerBadge.server_name || activeServerBadge.name}
+                              label={activeServerBadge.server_tag || activeServerBadge.name}
+                              iconKey={activeServerBadge.server_tag_icon_key}
+                              iconUrl={null}
+                              bgColor={activeServerBadge.server_tag_bg_color ?? activeServerBadge.bg_color}
+                              textColor={activeServerBadge.server_tag_text_color ?? activeServerBadge.text_color}
+                              size="md"
+                              sizeConfig={activeServerBadge.server_tag_size_config}
+                              className="!px-0 !py-0 !border-0 !bg-transparent"
+                            />
+                          )}
+                        </div>
+                      ) : (
+                        <div
+                          className="w-10 h-10 rounded-xl border border-white/15 flex items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: activeServerBadge.bg_color || '#16161A',
+                            color: activeServerBadge.text_color || '#FFFFFF',
+                          }}
+                        >
+                          <TagIconGlyph iconKey={activeServerBadge.icon_key || 'star'} className="w-5 h-5" />
+                        </div>
+                      )
+                    ) : (
+                      <div className="w-10 h-10 rounded-xl bg-[#0A0A0D] border border-[#24242C] flex items-center justify-center text-[#8E8E98] shrink-0">
+                        <Sparkles className="w-5 h-5" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <span className="block text-sm font-semibold text-white truncate">
+                        {activeServerBadge ? activeServerBadge.name : 'None'}
+                      </span>
+                      <span className="block text-[11px] text-[#8E8E98] truncate">
+                        {activeServerBadge
+                          ? `${activeServerBadge.server_name ? `${activeServerBadge.server_name} · ` : ''}${activeServerBadge.description || 'Server badge'}`
+                          : serverBadges.length > 0
+                          ? `${serverBadges.length} server badge${serverBadges.length === 1 ? '' : 's'} available`
+                          : 'Join a server with a configured Server Tag'}
+                      </span>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-5 h-5 text-[#8E8E98] group-hover:text-white transition-colors shrink-0" />
+                </button>
+              </div>
+
+              {(onOpenShayari || onOpenShorts) && (
+                <div className="pt-3 border-t border-white/10 space-y-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#B8B8C2]">
+                    Explore Content
+                  </span>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {onOpenShayari && (
+                      <button
+                        type="button"
+                        onClick={onOpenShayari}
+                        className="min-h-[54px] px-3.5 rounded-2xl bg-[#111111] border border-white/20 hover:border-white text-white flex items-center gap-2.5 cursor-pointer transition-colors text-left"
+                      >
+                        <Feather className="w-4 h-4 text-white shrink-0" />
+                        <div className="min-w-0">
+                          <span className="block text-xs font-bold truncate">Shayari</span>
+                          <span className="block text-[10px] text-[#9A9A9A] truncate">Poetry &amp; Quotes</span>
+                        </div>
+                      </button>
+                    )}
+                    {onOpenShorts && (
+                      <button
+                        type="button"
+                        onClick={onOpenShorts}
+                        className="min-h-[54px] px-3.5 rounded-2xl bg-[#111111] border border-white/20 hover:border-white text-white flex items-center gap-2.5 cursor-pointer transition-colors text-left"
+                      >
+                        <Clapperboard className="w-4 h-4 text-white shrink-0" />
+                        <div className="min-w-0">
+                          <span className="block text-xs font-bold truncate">Shorts</span>
+                          <span className="block text-[10px] text-[#9A9A9A] truncate">Vertical Videos</span>
+                        </div>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </section>
+
+            <BadgeSelectorSheet
+              open={badgeSheetMode !== null}
+              mode={badgeSheetMode || 'official'}
+              officialBadges={officialBadges}
+              serverBadges={serverBadges}
+              equippedId={
+                badgeSheetMode === 'server' ? equippedServerBadgeId : equippedOfficialBadgeId
+              }
+              loading={
+                badgesLoading &&
+                (badgeSheetMode === 'server'
+                  ? serverBadges.length === 0
+                  : officialBadges.length === 0)
+              }
+              saving={badgesSaving}
+              error={badgesError}
+              reducedMotion={reduced}
+              onClose={() => setBadgeSheetMode(null)}
+              onRetry={() => void loadUserBadges(true)}
+              onEquip={(id) =>
+                badgeSheetMode ? handleEquipBadge(badgeSheetMode, id) : Promise.resolve()
+              }
+            />
           </motion.div>
         )}
 
@@ -2519,64 +3003,48 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
             className="min-h-full bg-black text-white"
           >
-            <SettingsSystem
-              profile={profile}
-              blockedFriendships={blockedFriendships}
-              motionPrefs={motionPrefs}
-              shardsState={shardsState}
-              initialPage={
-                settingsTab === 'account'
-                  ? ('account-info' as SettingsPageId)
-                  : settingsTab === 'privacy' || settingsTab === 'security'
-                  ? ('security-privacy' as SettingsPageId)
-                  : settingsTab === 'notifications'
-                  ? ('notifications' as SettingsPageId)
-                  : settingsTab === 'appearance'
-                  ? ('appearance' as SettingsPageId)
-                  : 'main'
-              }
-              onClose={() => setView('overview')}
-              onProfileUpdated={(updated) => {
-                onProfileUpdated?.(updated);
-              }}
-              onUpdateMotionPrefs={onUpdateMotionPrefs}
-              onSaveCountry={async (country, countryCode) => {
-                if (onSaveCountry) {
-                  await onSaveCountry(country, countryCode);
+            <Suspense fallback={<FullViewSkeleton />}>
+              <SettingsSystem
+                profile={profile}
+                blockedFriendships={blockedFriendships}
+                motionPrefs={motionPrefs}
+                shardsState={shardsState}
+                initialPage={
+                  settingsTab === 'account'
+                    ? ('account-info' as SettingsPageId)
+                    : settingsTab === 'privacy' || settingsTab === 'security'
+                    ? ('security-privacy' as SettingsPageId)
+                    : settingsTab === 'notifications'
+                    ? ('notifications' as SettingsPageId)
+                    : settingsTab === 'appearance'
+                    ? ('appearance' as SettingsPageId)
+                    : 'main'
                 }
+                onClose={() => setView('overview')}
+                onProfileUpdated={(updated) => {
+                  onProfileUpdated?.(updated);
+                }}
+                onUpdateMotionPrefs={onUpdateMotionPrefs}
+                onSaveCountry={async (country, countryCode) => {
+                  if (onSaveCountry) {
+                    await onSaveCountry(country, countryCode);
+                  }
               }}
               onSavePrivacy={async (nextPrivacy, nextShowOnline) => {
                 setPrivacyProfile(nextPrivacy);
                 setShowOnlineStatus(nextShowOnline);
-                await onSaveProfile({
-                  display_name: displayName.trim() || profile.display_name,
-                  bio: bio.trim(),
-                  gender,
-                  status,
-                  favorite_games: gamesText
-                    .split(',')
-                    .map((g) => g.trim())
-                    .filter(Boolean),
+                const updated = await saveUserPreferencesFast(profile.id, {
                   privacy_profile: nextPrivacy,
                   show_online_status: nextShowOnline,
-                  notification_prefs: notifPrefs,
                 });
+                if (updated) onProfileUpdated?.(updated);
               }}
               onSaveNotificationPrefs={async (nextPrefs) => {
                 setNotifPrefs(nextPrefs);
-                await onSaveProfile({
-                  display_name: displayName.trim() || profile.display_name,
-                  bio: bio.trim(),
-                  gender,
-                  status,
-                  favorite_games: gamesText
-                    .split(',')
-                    .map((g) => g.trim())
-                    .filter(Boolean),
-                  privacy_profile: privacyProfile,
-                  show_online_status: showOnlineStatus,
+                const updated = await saveUserPreferencesFast(profile.id, {
                   notification_prefs: nextPrefs,
                 });
+                if (updated) onProfileUpdated?.(updated);
               }}
               onSavePushToken={onSavePushToken}
               onChangePassword={onChangePassword}
@@ -2587,8 +3055,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               onOpenOwnerPanel={() => setShowOwnerPanel(true)}
               onOpenSwitchAccount={() => setShowSwitchAccount(true)}
               onRequestLogout={() => setLogoutConfirmOpen(true)}
-              onDeleteAccount={onDeleteAccount}
-            />
+                onDeleteAccount={onDeleteAccount}
+              />
+            </Suspense>
           </motion.div>
         )}
       </AnimatePresence>
@@ -2887,7 +3356,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         onAddAccount={() => {
           setSwitchAccountHint('');
           setShowSwitchAccount(false);
-          void onLogout();
+          if (onOpenAddAccount) {
+            onOpenAddAccount();
+          } else {
+            void onLogout();
+          }
         }}
       />
 
@@ -2913,11 +3386,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           OWNER CONTROL PANEL (BACKEND VERIFIED)
           ================================================================ */}
       {showOwnerPanel && (
-        <OwnerPanelDashboard
-          profile={profile}
-          reducedMotion={reduced}
-          onClose={() => setShowOwnerPanel(false)}
-        />
+        <Suspense fallback={<FullViewSkeleton />}>
+          <OwnerPanelDashboard
+            profile={profile}
+            reducedMotion={reduced}
+            onClose={() => setShowOwnerPanel(false)}
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -210,9 +210,13 @@ export const InviteLandingPage: React.FC<InviteLandingPageProps> = ({
             <div>
               {/* Optional Banner */}
               <div className="h-24 sm:h-28 bg-[#18181D] relative overflow-hidden">
-                {preview.group?.banner_url && (
+                {((preview.group as { invite_banner_url?: string | null } | undefined)?.invite_banner_url ||
+                  preview.group?.banner_url) && (
                   <img
-                    src={preview.group.banner_url}
+                    src={
+                      (preview.group as { invite_banner_url?: string | null } | undefined)
+                        ?.invite_banner_url || preview.group!.banner_url!
+                    }
                     alt=""
                     className="w-full h-full object-cover opacity-80"
                   />

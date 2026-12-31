@@ -1299,6 +1299,17 @@ export function createShopRouter(deps: {
     }
 
     try {
+      const ownerCfgRes = await supabaseAdmin
+        .from('platform_owner_settings')
+        .select('settings')
+        .eq('id', 'global')
+        .maybeSingle();
+      const rawCoinsCfg = (ownerCfgRes.data as any)?.settings?.coins;
+      if (rawCoinsCfg && (rawCoinsCfg.coinsEnabled === false || rawCoinsCfg.dailyClaimEnabled === false)) {
+        res.status(403).json({ error: 'Daily coin claims are currently disabled by application settings.' });
+        return;
+      }
+
       const { row: profileRow, hasMigrationColumns } = await resolveUserProfileRow(
         supabaseAdmin,
         fbUser.uid

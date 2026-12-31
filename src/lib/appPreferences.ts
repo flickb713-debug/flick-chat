@@ -180,6 +180,7 @@ export const APP_EVENTS = {
   themeChange: 'flick:theme-change',
   chatSettingsChange: 'flick:chat-settings-change',
   callHistoryChange: 'flick:call-history-change',
+  expressionsUpdated: 'flick:expressions-updated',
 } as const;
 
 const VALID_LOGOS = new Set<AppLogoId>(['default', 'alt1', 'alt2', 'alt3']);

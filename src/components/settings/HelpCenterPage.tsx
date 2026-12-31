@@ -12,11 +12,19 @@ import {
 type HelpCategoryId =
   | 'all'
   | 'account'
-  | 'privacy'
   | 'friends'
+  | 'messages'
   | 'calls'
   | 'groups'
-  | 'payments';
+  | 'media'
+  | 'decorations'
+  | 'official_badges'
+  | 'server_badges'
+  | 'coins'
+  | 'plans'
+  | 'privacy'
+  | 'notifications'
+  | 'troubleshooting';
 
 interface FaqItem {
   id: string;
@@ -27,103 +35,151 @@ interface FaqItem {
 }
 
 const HELP_CATEGORIES: Array<{ id: HelpCategoryId; label: string }> = [
-  { id: 'all', label: 'Frequently Asked Questions' },
-  { id: 'account', label: 'Account & Login' },
-  { id: 'privacy', label: 'Privacy & Security' },
-  { id: 'friends', label: 'Friends & Messages' },
-  { id: 'calls', label: 'Voice & Video Calls' },
-  { id: 'groups', label: 'Groups' },
-  { id: 'payments', label: 'Payments & Shards' },
+  { id: 'all', label: 'All Topics' },
+  { id: 'account', label: 'Account and Login' },
+  { id: 'friends', label: 'Friends' },
+  { id: 'messages', label: 'Messages' },
+  { id: 'calls', label: 'Voice and Video Calls' },
+  { id: 'groups', label: 'Groups and Servers' },
+  { id: 'media', label: 'Media Uploads' },
+  { id: 'decorations', label: 'Avatar Decorations' },
+  { id: 'official_badges', label: 'Official Badges' },
+  { id: 'server_badges', label: 'Server Badges' },
+  { id: 'coins', label: 'Coins and Shards' },
+  { id: 'plans', label: 'Subscription Plans' },
+  { id: 'privacy', label: 'Privacy and Security' },
+  { id: 'notifications', label: 'Notifications' },
+  { id: 'troubleshooting', label: 'Troubleshooting' },
 ];
 
 const FAQ_ITEMS: FaqItem[] = [
   {
     id: 'acc-1',
     category: 'account',
-    categoryLabel: 'Account & Login',
-    question: 'How do I change my email address?',
+    categoryLabel: 'Account and Login',
+    question: 'How do I change my email address or mobile number?',
     answer:
-      'Open Settings → Account Information → Email. Enter your new email, verify your current password, and click the confirmation link sent to your new inbox. Your email only updates after verification.',
+      'Open Settings → Account Information. Email updates require password verification and inbox confirmation. Phone updates require a 6-digit SMS code sent by Firebase Authentication.',
   },
   {
     id: 'acc-2',
     category: 'account',
-    categoryLabel: 'Account & Login',
-    question: 'How do I update my mobile number?',
+    categoryLabel: 'Account and Login',
+    question: 'How do I add another account without losing my current login?',
     answer:
-      'Open Settings → Account Information → Mobile Number, pick your country code, enter your phone number, and verify the 6-digit SMS code sent by Firebase Authentication.',
-  },
-  {
-    id: 'acc-3',
-    category: 'account',
-    categoryLabel: 'Account & Login',
-    question: 'Why does my password show masked text?',
-    answer:
-      'FLICK CHAT never stores plaintext passwords. All passwords are encrypted and verified directly through Firebase Authentication.',
-  },
-  {
-    id: 'priv-1',
-    category: 'privacy',
-    categoryLabel: 'Privacy & Security',
-    question: 'How do I sign out of other devices?',
-    answer:
-      'Go to Settings → Active Sessions and select Sign Out All Sessions to revoke active refresh tokens across devices.',
-  },
-  {
-    id: 'priv-2',
-    category: 'privacy',
-    categoryLabel: 'Privacy & Security',
-    question: 'Who can see my online status and profile?',
-    answer:
-      'Control profile visibility and online presence inside Settings → Security & Privacy.',
+      'Open Profile → Switch Account → Add Account. Your current session stays safe, and tapping Back or cancelling Google sign-in returns you to your active account.',
   },
   {
     id: 'fr-1',
     category: 'friends',
-    categoryLabel: 'Friends & Messages',
-    question: 'Does changing my chat background change my profile banner?',
+    categoryLabel: 'Friends',
+    question: 'How do I add or find friends?',
     answer:
-      'No. Settings → Chat Background only customizes the background inside your chat conversations.',
+      'Open Profile → Friends or Add Friends, search by @username, and send a request. Accepted friends appear automatically in your DM list.',
   },
   {
-    id: 'fr-2',
-    category: 'friends',
-    categoryLabel: 'Friends & Messages',
-    question: 'How do I change my @username?',
+    id: 'msg-1',
+    category: 'messages',
+    categoryLabel: 'Messages',
+    question: 'Does changing my chat background affect my profile banner?',
     answer:
-      'Open Settings → Account Information → Username. We check availability in real time and prevent duplicate usernames across FLICK CHAT.',
+      'No. Settings → Chat Background only changes your conversation background and never modifies your profile banner.',
+  },
+  {
+    id: 'msg-2',
+    category: 'messages',
+    categoryLabel: 'Messages',
+    question: 'Can I send server emojis and stickers in Direct Messages?',
+    answer:
+      'Static server emojis can be used in DMs on Basic or Shards plans. Animated server emojis are blocked in DMs. Sending server stickers in DMs requires the Shards plan.',
   },
   {
     id: 'call-1',
     category: 'calls',
-    categoryLabel: 'Voice & Video Calls',
+    categoryLabel: 'Voice and Video Calls',
     question: 'Why is 4K or 6K quality locked?',
     answer:
-      '2K is included on Free accounts. 4K requires the Basic Plan, and 6K requires the Shards Plan. Actual output always adapts to your device camera, encoder, and network speed.',
-  },
-  {
-    id: 'call-2',
-    category: 'calls',
-    categoryLabel: 'Voice & Video Calls',
-    question: 'Where can I view or clear my call history?',
-    answer:
-      'Open Settings → Call History to browse incoming, outgoing, and missed voice/video calls or clear your log.',
+      '2K is included on Free accounts. 4K requires Basic, and 6K requires Shards. Actual output adapts to your camera, encoder, and network connection.',
   },
   {
     id: 'grp-1',
     category: 'groups',
-    categoryLabel: 'Groups',
-    question: 'Why can’t I send messages in a group channel?',
+    categoryLabel: 'Groups and Servers',
+    question: 'How do Server Tags and custom emojis work?',
     answer:
-      'Some channels restrict posting to specific roles. Group owners and admins can edit channel permissions under Group Settings → Roles.',
+      'Group owners and admins open Group Settings → Server Tag to set a server name, tag label, one of 5 icons, or a custom square-cropped icon.',
   },
   {
-    id: 'pay-1',
-    category: 'payments',
-    categoryLabel: 'Payments & Shards',
-    question: 'What is included in Shards Basic and Shards?',
+    id: 'med-1',
+    category: 'media',
+    categoryLabel: 'Media Uploads',
+    question: 'How do I send multiple files at once?',
     answer:
-      'Basic unlocks 550 MB uploads, custom emoji anywhere, and 4K quality presets. Shards unlocks 2 GB uploads, unlimited Super Reactions, full customization, and the highest streaming/call presets.',
+      'Tap the + attachment button and select multiple images, videos, or documents. Each file shows its own rounded card with progress, cancel, retry, and remove buttons.',
+  },
+  {
+    id: 'dec-1',
+    category: 'decorations',
+    categoryLabel: 'Avatar Decorations',
+    question: 'Why do some animations slow down on older phones?',
+    answer:
+      'Avatar decorations use GPU-friendly transforms and automatically simplify when Reduced Motion is enabled in Settings → Appearance.',
+  },
+  {
+    id: 'ob-1',
+    category: 'official_badges',
+    categoryLabel: 'Official Badges',
+    question: 'How do I get an Official Badge?',
+    answer:
+      'Official Badges are granted exclusively by authorized FLICK CHAT Owners. Once assigned, they appear under Profile → Official Badges where you can equip or unequip them.',
+  },
+  {
+    id: 'sb-1',
+    category: 'server_badges',
+    categoryLabel: 'Server Badges',
+    question: 'What is the difference between Official Badges and Server Badges?',
+    answer:
+      'Official Badges represent platform-wide owner verification. Server Badges are earned inside specific groups or servers and stay strictly separate from Official Badges.',
+  },
+  {
+    id: 'coin-1',
+    category: 'coins',
+    categoryLabel: 'Coins and Shards',
+    question: 'How are Coins synchronized across devices?',
+    answer:
+      'Your verified balance loads immediately from cache and re-verifies with the backend server in real time so fake or stale zero balances never appear.',
+  },
+  {
+    id: 'plan-1',
+    category: 'plans',
+    categoryLabel: 'Subscription Plans',
+    question: 'What upload limits come with Free, Basic, and Shards?',
+    answer:
+      'Free supports up to 100 MB per upload. Basic supports 550 MB and custom emoji anywhere. Shards supports 2 GB, full profile customization, and server stickers in DMs.',
+  },
+  {
+    id: 'priv-1',
+    category: 'privacy',
+    categoryLabel: 'Privacy and Security',
+    question: 'How do I sign out of other devices?',
+    answer:
+      'Open Settings → Active Sessions, review your Current Device details, and tap Sign Out Other Sessions to revoke refresh tokens on all other devices.',
+  },
+  {
+    id: 'notif-1',
+    category: 'notifications',
+    categoryLabel: 'Notifications',
+    question: 'Why did I not receive a tag or message push notification?',
+    answer:
+      'Check Settings → Notifications to verify push alerts are enabled and confirm system notification permission is allowed in Android App Settings.',
+  },
+  {
+    id: 'trb-1',
+    category: 'troubleshooting',
+    categoryLabel: 'Troubleshooting',
+    question: 'What should I do if an upload or message fails?',
+    answer:
+      'Tap the Retry button right on the failed attachment or expression card. If errors continue, submit a detailed report using Report a Problem below.',
   },
 ];
 

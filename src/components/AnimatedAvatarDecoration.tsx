@@ -37,19 +37,29 @@ type DecorationIdKey =
   | 'dragon_spirit'
   | 'cyber_phantom';
 
-interface DecorationFrameConfig {
+export interface DecorationFrameConfig {
   id: DecorationIdKey;
   imageUrl: string;
+  fallbackUrl?: string;
   label: string;
   overlayScale: number;
   offsetXPct: number;
   offsetYPct: number;
   innerCutoutPct: number;
+  visualExtentRatio: number;
+  effectHeadroom: number;
+  rotationDeg?: number;
+  zIndex?: number;
+  opacity?: number;
+  animSpeed?: string;
+  animIntensity?: number;
+  cropMode?: 'contain' | 'cover';
+  glowColor?: string;
   animClass: string;
   motionClass: string;
 }
 
-const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
+export const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
   christmas_wreath: {
     id: 'christmas_wreath',
     imageUrl: '/assets/decorations/christmas_wreath.png',
@@ -58,171 +68,295 @@ const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig> = {
     offsetXPct: 0,
     offsetYPct: 0,
     innerCutoutPct: 65,
+    visualExtentRatio: 0.92,
+    effectHeadroom: 1.07,
+    animSpeed: '28s',
+    glowColor: 'rgba(253, 224, 71, 0.32)',
     animClass: 'fc-dec-anim-wreath',
     motionClass: 'fc-dec-motion-wreath',
   },
   frozen_icicles: {
     id: 'frozen_icicles',
-    imageUrl: '/assets/decorations/frozen_icicles.png',
+    imageUrl: '/assets/decorations/frozen_icicles.webp',
+    fallbackUrl: '/assets/decorations/frozen_icicles.png',
     label: 'Frozen Icicles',
-    overlayScale: 1.98,
-    offsetXPct: 0,
-    offsetYPct: 0,
-    innerCutoutPct: 50,
+    overlayScale: 2.34,
+    offsetXPct: 1.8,
+    offsetYPct: 0.4,
+    innerCutoutPct: 43,
+    visualExtentRatio: 0.96,
+    effectHeadroom: 1.1,
+    animSpeed: '7.4s',
+    glowColor: 'rgba(125, 211, 252, 0.38)',
     animClass: 'fc-dec-anim-icicles',
     motionClass: 'fc-dec-motion-icicles',
   },
   snow_forest: {
     id: 'snow_forest',
-    imageUrl: '/assets/decorations/snow_forest.png',
+    imageUrl: '/assets/decorations/snow_forest.webp',
+    fallbackUrl: '/assets/decorations/snow_forest.png',
     label: 'Snow Forest',
-    overlayScale: 1.76,
-    offsetXPct: 0,
-    offsetYPct: 0,
-    innerCutoutPct: 56,
+    overlayScale: 1.68,
+    offsetXPct: 1.4,
+    offsetYPct: 1.4,
+    innerCutoutPct: 60,
+    visualExtentRatio: 0.98,
+    effectHeadroom: 1.06,
+    animSpeed: '9.8s',
+    glowColor: 'rgba(167, 243, 208, 0.28)',
     animClass: 'fc-dec-anim-forest',
     motionClass: 'fc-dec-motion-forest',
   },
   cozy_winter: {
     id: 'cozy_winter',
-    imageUrl: '/assets/decorations/cozy_winter.png',
+    imageUrl: '/assets/decorations/cozy_winter.webp',
+    fallbackUrl: '/assets/decorations/cozy_winter.png',
     label: 'Cozy Winter',
-    overlayScale: 2.15,
-    offsetXPct: 0,
-    offsetYPct: 0,
-    innerCutoutPct: 46,
+    overlayScale: 2.86,
+    offsetXPct: -0.4,
+    offsetYPct: 2.2,
+    innerCutoutPct: 32,
+    visualExtentRatio: 0.86,
+    effectHeadroom: 1.08,
+    animSpeed: '3.8s',
+    glowColor: 'rgba(244, 114, 182, 0.3)',
     animClass: 'fc-dec-anim-cozy',
     motionClass: 'fc-dec-motion-cozy',
   },
   snow_queen: {
     id: 'snow_queen',
-    imageUrl: '/assets/decorations/snow_queen.png',
+    imageUrl: '/assets/decorations/snow_queen.webp',
+    fallbackUrl: '/assets/decorations/snow_queen.png',
     label: 'Snow Queen',
-    overlayScale: 1.78,
+    overlayScale: 1.68,
     offsetXPct: 0,
     offsetYPct: 0,
-    innerCutoutPct: 56,
+    innerCutoutPct: 60,
+    visualExtentRatio: 0.94,
+    effectHeadroom: 1.08,
+    animSpeed: '10.6s',
+    glowColor: 'rgba(186, 230, 253, 0.38)',
     animClass: 'fc-dec-anim-snowqueen',
     motionClass: 'fc-dec-motion-snowqueen',
   },
   frozen_glass: {
     id: 'frozen_glass',
-    imageUrl: '/assets/decorations/frozen_glass.png',
+    imageUrl: '/assets/decorations/frozen_glass.webp',
+    fallbackUrl: '/assets/decorations/frozen_glass.png',
     label: 'Frozen Glass',
-    overlayScale: 1.6,
+    overlayScale: 1.28,
     offsetXPct: 0,
-    offsetYPct: 0,
-    innerCutoutPct: 62,
+    offsetYPct: 1.2,
+    innerCutoutPct: 78,
+    visualExtentRatio: 1,
+    effectHeadroom: 1.1,
+    animSpeed: '7.8s',
+    glowColor: 'rgba(147, 197, 253, 0.4)',
     animClass: 'fc-dec-anim-frozenglass',
     motionClass: 'fc-dec-motion-frozenglass',
   },
   snowman_party: {
     id: 'snowman_party',
-    imageUrl: '/assets/decorations/snowman_party.png',
+    imageUrl: '/assets/decorations/snowman_party.webp',
+    fallbackUrl: '/assets/decorations/snowman_party.png',
     label: 'Snowman Party',
-    overlayScale: 1.46,
+    overlayScale: 1.44,
     offsetXPct: 0,
-    offsetYPct: 0,
-    innerCutoutPct: 68,
+    offsetYPct: 1.4,
+    innerCutoutPct: 70,
+    visualExtentRatio: 0.86,
+    effectHeadroom: 1.1,
+    animSpeed: '3.2s',
+    glowColor: 'rgba(94, 234, 212, 0.32)',
     animClass: 'fc-dec-anim-snowman',
     motionClass: 'fc-dec-motion-snowman',
   },
   inferno_aura: {
     id: 'inferno_aura',
-    imageUrl: '/assets/decorations/inferno_aura.png',
+    imageUrl: '/assets/decorations/inferno_aura.webp',
+    fallbackUrl: '/assets/decorations/inferno_aura.png',
     label: 'Inferno Aura',
-    overlayScale: 2.48,
+    overlayScale: 2.44,
     offsetXPct: 0,
-    offsetYPct: 1.8,
-    innerCutoutPct: 39,
+    offsetYPct: 1.2,
+    innerCutoutPct: 42,
+    visualExtentRatio: 0.84,
+    effectHeadroom: 1.08,
+    rotationDeg: 0,
+    zIndex: 12,
+    opacity: 1,
+    animSpeed: '2.6s',
+    animIntensity: 1,
+    cropMode: 'contain',
+    glowColor: 'rgba(255,115,24,0.46)',
     animClass: 'fc-dec-anim-inferno',
     motionClass: 'fc-dec-motion-inferno',
   },
   thunder_soul: {
     id: 'thunder_soul',
-    imageUrl: '/assets/decorations/thunder_soul.png',
+    imageUrl: '/assets/decorations/thunder_soul.webp',
+    fallbackUrl: '/assets/decorations/thunder_soul.png',
     label: 'Thunder Soul',
-    overlayScale: 1.54,
-    offsetXPct: -3.2,
+    overlayScale: 1.56,
+    offsetXPct: -2.6,
     offsetYPct: 0,
-    innerCutoutPct: 65,
+    innerCutoutPct: 64,
+    visualExtentRatio: 0.96,
+    effectHeadroom: 1.08,
+    rotationDeg: 0,
+    zIndex: 12,
+    opacity: 1,
+    animSpeed: '2.2s',
+    animIntensity: 1,
+    cropMode: 'contain',
+    glowColor: 'rgba(130,195,255,0.46)',
     animClass: 'fc-dec-anim-thunder',
     motionClass: 'fc-dec-motion-thunder',
   },
   angel_wings: {
     id: 'angel_wings',
-    imageUrl: '/assets/decorations/angel_wings.png',
+    imageUrl: '/assets/decorations/angel_wings.webp',
+    fallbackUrl: '/assets/decorations/angel_wings.png',
     label: 'Angel Wings',
     overlayScale: 1.86,
     offsetXPct: 0,
-    offsetYPct: 0,
+    offsetYPct: -0.4,
     innerCutoutPct: 54,
+    visualExtentRatio: 0.86,
+    effectHeadroom: 1.08,
+    rotationDeg: 0,
+    zIndex: 11,
+    opacity: 1,
+    animSpeed: '4.4s',
+    animIntensity: 0.9,
+    cropMode: 'contain',
+    glowColor: 'rgba(255,248,220,0.42)',
     animClass: 'fc-dec-anim-angel',
     motionClass: 'fc-dec-motion-angel',
   },
   sakura_dream: {
     id: 'sakura_dream',
-    imageUrl: '/assets/decorations/sakura_dream.png',
+    imageUrl: '/assets/decorations/sakura_dream.webp',
+    fallbackUrl: '/assets/decorations/sakura_dream.png',
     label: 'Sakura Dream',
-    overlayScale: 1.5,
+    overlayScale: 1.52,
     offsetXPct: 0,
     offsetYPct: 0,
-    innerCutoutPct: 66,
+    innerCutoutPct: 67,
+    visualExtentRatio: 0.88,
+    effectHeadroom: 1.08,
+    rotationDeg: 0,
+    zIndex: 12,
+    opacity: 1,
+    animSpeed: '4.8s',
+    animIntensity: 0.85,
+    cropMode: 'contain',
+    glowColor: 'rgba(255,175,205,0.4)',
     animClass: 'fc-dec-anim-sakura',
     motionClass: 'fc-dec-motion-sakura',
   },
   frost_phantom: {
     id: 'frost_phantom',
-    imageUrl: '/assets/decorations/frost_phantom.png',
+    imageUrl: '/assets/decorations/frost_phantom.webp',
+    fallbackUrl: '/assets/decorations/frost_phantom.png',
     label: 'Frost Phantom',
-    overlayScale: 1.65,
+    overlayScale: 1.66,
     offsetXPct: -0.1,
-    offsetYPct: 0,
-    innerCutoutPct: 60,
+    offsetYPct: 0.4,
+    innerCutoutPct: 61,
+    visualExtentRatio: 0.88,
+    effectHeadroom: 1.08,
+    rotationDeg: 0,
+    zIndex: 12,
+    opacity: 1,
+    animSpeed: '3.6s',
+    animIntensity: 0.95,
+    cropMode: 'contain',
+    glowColor: 'rgba(165,230,255,0.4)',
     animClass: 'fc-dec-anim-frost',
     motionClass: 'fc-dec-motion-frost',
   },
   divine_crown: {
     id: 'divine_crown',
-    imageUrl: '/assets/decorations/divine_crown.png',
+    imageUrl: '/assets/decorations/divine_crown.webp',
+    fallbackUrl: '/assets/decorations/divine_crown.png',
     label: 'Divine Crown',
-    overlayScale: 2.45,
+    overlayScale: 2.54,
     offsetXPct: 0,
-    offsetYPct: 0,
+    offsetYPct: 0.4,
     innerCutoutPct: 39,
+    visualExtentRatio: 0.78,
+    effectHeadroom: 1.07,
+    rotationDeg: 0,
+    zIndex: 13,
+    opacity: 1,
+    animSpeed: '3.6s',
+    animIntensity: 0.95,
+    cropMode: 'contain',
+    glowColor: 'rgba(255,215,105,0.46)',
     animClass: 'fc-dec-anim-crown',
     motionClass: 'fc-dec-motion-crown',
   },
   galaxy_soul: {
     id: 'galaxy_soul',
-    imageUrl: '/assets/decorations/galaxy_soul.png',
+    imageUrl: '/assets/decorations/galaxy_soul.webp',
+    fallbackUrl: '/assets/decorations/galaxy_soul.png',
     label: 'Galaxy Soul',
-    overlayScale: 1.44,
-    offsetXPct: -1.2,
-    offsetYPct: 0.8,
-    innerCutoutPct: 69,
+    overlayScale: 1.48,
+    offsetXPct: -1.0,
+    offsetYPct: 0.6,
+    innerCutoutPct: 68,
+    visualExtentRatio: 0.9,
+    effectHeadroom: 1.08,
+    rotationDeg: 0,
+    zIndex: 12,
+    opacity: 1,
+    animSpeed: '6.4s',
+    animIntensity: 0.95,
+    cropMode: 'contain',
+    glowColor: 'rgba(180,145,255,0.44)',
     animClass: 'fc-dec-anim-galaxy',
     motionClass: 'fc-dec-motion-galaxy',
   },
   dragon_spirit: {
     id: 'dragon_spirit',
-    imageUrl: '/assets/decorations/dragon_spirit.png',
+    imageUrl: '/assets/decorations/dragon_spirit.webp',
+    fallbackUrl: '/assets/decorations/dragon_spirit.png',
     label: 'Dragon Spirit',
     overlayScale: 1.94,
     offsetXPct: 0,
-    offsetYPct: 0,
-    innerCutoutPct: 51,
+    offsetYPct: 0.2,
+    innerCutoutPct: 52,
+    visualExtentRatio: 0.92,
+    effectHeadroom: 1.07,
+    rotationDeg: 0,
+    zIndex: 12,
+    opacity: 1,
+    animSpeed: '3.4s',
+    animIntensity: 1,
+    cropMode: 'contain',
+    glowColor: 'rgba(255,155,75,0.42)',
     animClass: 'fc-dec-anim-dragon',
     motionClass: 'fc-dec-motion-dragon',
   },
   cyber_phantom: {
     id: 'cyber_phantom',
-    imageUrl: '/assets/decorations/cyber_phantom.png',
+    imageUrl: '/assets/decorations/cyber_phantom.webp',
+    fallbackUrl: '/assets/decorations/cyber_phantom.png',
     label: 'Cyber Phantom',
     overlayScale: 2.12,
     offsetXPct: 0,
     offsetYPct: 0,
-    innerCutoutPct: 47,
+    innerCutoutPct: 48,
+    visualExtentRatio: 0.76,
+    effectHeadroom: 1.05,
+    rotationDeg: 0,
+    zIndex: 12,
+    opacity: 1,
+    animSpeed: '2.9s',
+    animIntensity: 0.95,
+    cropMode: 'contain',
+    glowColor: 'rgba(110,235,255,0.42)',
     animClass: 'fc-dec-anim-cyber',
     motionClass: 'fc-dec-motion-cyber',
   },
@@ -233,7 +367,7 @@ export function isSupportedDecorationId(decorationId?: string | null): boolean {
   return Object.prototype.hasOwnProperty.call(DECORATION_FRAME_MAP, decorationId.trim());
 }
 
-const TOKEN_TO_PX: Record<AvatarSizeToken, number> = {
+export const TOKEN_TO_PX: Record<AvatarSizeToken, number> = {
   xs: 28,
   sm: 36,
   md: 44,
@@ -250,7 +384,7 @@ const STATUS_COLOR: Record<UserStatus, string> = {
   offline: 'bg-[#525252]',
 };
 
-function resolveSizePx(size: number | AvatarSizeToken | undefined): number {
+export function resolveSizePx(size: number | AvatarSizeToken | undefined): number {
   if (typeof size === 'number' && Number.isFinite(size) && size > 0) {
     return Math.round(size);
   }
@@ -258,6 +392,30 @@ function resolveSizePx(size: number | AvatarSizeToken | undefined): number {
     return TOKEN_TO_PX[size as AvatarSizeToken];
   }
   return TOKEN_TO_PX.md;
+}
+
+export function computeDecorationGeometry(
+  frameConfig: DecorationFrameConfig | null,
+  requestedPx: number,
+  fitWithinPx?: number
+): { px: number; overlaySize: number; visualSpanPx: number } {
+  if (!frameConfig) {
+    return {
+      px: Math.max(24, requestedPx),
+      overlaySize: Math.round(Math.max(24, requestedPx) * 1.5),
+      visualSpanPx: Math.max(24, requestedPx),
+    };
+  }
+  const effectiveOuterScale =
+    frameConfig.overlayScale * frameConfig.visualExtentRatio * frameConfig.effectHeadroom;
+  const rawVisualSpan = requestedPx * effectiveOuterScale;
+  const fitRatio =
+    fitWithinPx && rawVisualSpan > fitWithinPx ? fitWithinPx / rawVisualSpan : 1;
+  const minPx = fitWithinPx && fitWithinPx < 64 ? 14 : 24;
+  const px = Math.max(minPx, Math.floor(requestedPx * fitRatio));
+  const overlaySize = Math.round(px * frameConfig.overlayScale);
+  const visualSpanPx = Math.round(px * effectiveOuterScale);
+  return { px, overlaySize, visualSpanPx };
 }
 
 const ICICLE_SHARDS: Array<{
@@ -619,16 +777,20 @@ const DecorationAmbientLayer: React.FC<{
     case 'inferno_aura':
       return (
         <>
+          <span className="fc-fx-inferno-glow" />
           <span className="fc-fx-ember fc-fx-ember-1" />
           <span className="fc-fx-ember fc-fx-ember-2" />
           <span className="fc-fx-ember fc-fx-ember-3" />
           <span className="fc-fx-ember fc-fx-ember-4" />
+          <span className="fc-fx-ember fc-fx-ember-5" />
+          <span className="fc-fx-ember fc-fx-ember-6" />
         </>
       );
 
     case 'thunder_soul':
       return (
         <>
+          <span className="fc-fx-thunder-halo" />
           <span className="fc-fx-spark-bolt fc-fx-spark-bolt-1" />
           <span className="fc-fx-spark-bolt fc-fx-spark-bolt-2" />
           <span className="fc-fx-spark-bolt fc-fx-spark-bolt-3" />
@@ -638,6 +800,7 @@ const DecorationAmbientLayer: React.FC<{
     case 'angel_wings':
       return (
         <>
+          <span className="fc-fx-angel-glow" />
           <span className="fc-fx-mote fc-fx-mote-1" />
           <span className="fc-fx-mote fc-fx-mote-2" />
           <span className="fc-fx-mote fc-fx-mote-3" />
@@ -667,15 +830,18 @@ const DecorationAmbientLayer: React.FC<{
 
     case 'divine_crown':
       return (
-        <span
-          className="absolute inset-0 rounded-full overflow-hidden pointer-events-none"
-          style={{
-            WebkitMaskImage: ringMask,
-            maskImage: ringMask,
-          }}
-        >
-          <span className="fc-fx-crown-shimmer" />
-        </span>
+        <>
+          <span className="fc-fx-crown-aura" />
+          <span
+            className="absolute inset-0 rounded-full overflow-hidden pointer-events-none"
+            style={{
+              WebkitMaskImage: ringMask,
+              maskImage: ringMask,
+            }}
+          >
+            <span className="fc-fx-crown-shimmer" />
+          </span>
+        </>
       );
 
     case 'galaxy_soul':
@@ -691,6 +857,7 @@ const DecorationAmbientLayer: React.FC<{
     case 'dragon_spirit':
       return (
         <>
+          <span className="fc-fx-dragon-chi" />
           <span className="fc-fx-chi-orb fc-fx-chi-orb-1" />
           <span className="fc-fx-chi-orb fc-fx-chi-orb-2" />
           <span className="fc-fx-chi-orb fc-fx-chi-orb-3" />
@@ -716,6 +883,64 @@ const DecorationAmbientLayer: React.FC<{
 };
 
 const loadedDecoratedAvatarCache = new Set<string>();
+const loadedDecorationFrameCache = new Set<string>();
+const preloadedDecorationIds = new Set<string>();
+
+const preloadedAvatarUrlCache = new Set<string>();
+
+export function getAllDecorationIds(): string[] {
+  return Object.keys(DECORATION_FRAME_MAP);
+}
+
+export function warmAvatarUrls(urls: Array<string | null | undefined>, maxItems = 32): void {
+  if (typeof window === 'undefined' || typeof Image === 'undefined') return;
+  let queued = 0;
+  for (const raw of urls) {
+    if (queued >= maxItems) break;
+    const url = (raw ?? '').trim();
+    if (!url || !isSafeMediaUrl(url) || preloadedAvatarUrlCache.has(url)) continue;
+    preloadedAvatarUrlCache.add(url);
+    queued += 1;
+    const img = new Image();
+    img.decoding = 'async';
+    img.referrerPolicy = 'no-referrer';
+    img.onload = () => {
+      loadedDecoratedAvatarCache.add(url);
+    };
+    img.src = url;
+  }
+}
+
+/**
+ * Preloads avatar decoration assets (WebP with automatic PNG fallback cache)
+ * once per session so switching decorations or opening sheets never re-downloads.
+ */
+export function preloadDecorationAssets(ids: string[]): void {
+  if (typeof window === 'undefined' || typeof Image === 'undefined') return;
+  for (const rawId of ids) {
+    const id = (rawId ?? '').trim();
+    if (!id || !isSupportedDecorationId(id) || preloadedDecorationIds.has(id)) continue;
+    const cfg = DECORATION_FRAME_MAP[id as DecorationIdKey];
+    if (!cfg) continue;
+    preloadedDecorationIds.add(id);
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => {
+      loadedDecorationFrameCache.add(cfg.imageUrl);
+    };
+    img.onerror = () => {
+      if (cfg.fallbackUrl) {
+        const fallbackImg = new Image();
+        fallbackImg.decoding = 'async';
+        fallbackImg.onload = () => {
+          loadedDecorationFrameCache.add(cfg.fallbackUrl!);
+        };
+        fallbackImg.src = cfg.fallbackUrl;
+      }
+    };
+    img.src = cfg.imageUrl;
+  }
+}
 
 export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> = ({
   avatarUrl,
@@ -737,6 +962,7 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
   );
   const [inViewport, setInViewport] = useState(true);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const frameImgRef = useRef<HTMLImageElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const requestedPx = resolveSizePx(size);
@@ -748,11 +974,31 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
   const isTransparentCenter = centerMode === 'transparent';
   const safeSrc = !isTransparentCenter && !failed && isSafeMediaUrl(avatarUrl) ? avatarUrl! : null;
 
-  const rawOverlay = frameConfig ? requestedPx * frameConfig.overlayScale : requestedPx;
-  const fitRatio =
-    fitWithinPx && rawOverlay > fitWithinPx ? fitWithinPx / rawOverlay : 1;
-  const px = Math.max(24, Math.round(requestedPx * fitRatio));
-  const overlaySize = frameConfig ? Math.round(px * frameConfig.overlayScale) : Math.round(px * 1.5);
+  const [frameSrc, setFrameSrc] = useState<string | null>(() => frameConfig?.imageUrl ?? null);
+  const [frameLoaded, setFrameLoaded] = useState<boolean>(() =>
+    Boolean(frameConfig && loadedDecorationFrameCache.has(frameConfig.imageUrl))
+  );
+
+  useEffect(() => {
+    if (!frameConfig) {
+      setFrameSrc(null);
+      setFrameLoaded(false);
+      return;
+    }
+    const nextUrl = frameConfig.imageUrl;
+    setFrameSrc(nextUrl);
+    setFrameLoaded(loadedDecorationFrameCache.has(nextUrl));
+  }, [frameConfig?.id, frameConfig?.imageUrl]);
+
+  useEffect(() => {
+    const fImg = frameImgRef.current;
+    if (frameSrc && fImg && fImg.complete && fImg.naturalWidth > 0) {
+      loadedDecorationFrameCache.add(frameSrc);
+      setFrameLoaded(true);
+    }
+  }, [frameSrc]);
+
+  const { px, overlaySize } = computeDecorationGeometry(frameConfig, requestedPx, fitWithinPx);
 
   useEffect(() => {
     setFailed(false);
@@ -837,6 +1083,7 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
               ref={imgRef}
               src={safeSrc}
               alt={name}
+              loading={px >= 72 ? 'eager' : 'lazy'}
               decoding="async"
               referrerPolicy="no-referrer"
               onLoad={() => {
@@ -856,32 +1103,60 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
         </div>
       )}
 
-      {frameConfig && (
+      {frameConfig && frameSrc && (
         <div
           aria-hidden="true"
           data-decoration-id={normalizedDecId}
-          className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none select-none z-10 overflow-visible ${animStateClass} ${frameConfig.animClass}`}
-          style={{ width: overlaySize, height: overlaySize }}
+          className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none select-none overflow-visible ${animStateClass} ${frameConfig.animClass}`}
+          style={{
+            width: overlaySize,
+            height: overlaySize,
+            zIndex: frameConfig.zIndex ?? 10,
+            opacity: frameConfig.opacity ?? 1,
+            willChange: animated && inViewport ? 'transform' : 'auto',
+            filter:
+              animated && inViewport && frameConfig.glowColor
+                ? `drop-shadow(0 0 ${Math.max(4, Math.round(px * 0.08))}px ${frameConfig.glowColor})`
+                : undefined,
+          }}
         >
           <div
-            className="w-full h-full pointer-events-none select-none"
-            style={
-              frameConfig.offsetXPct !== 0 || frameConfig.offsetYPct !== 0
-                ? { transform: `translate(${frameConfig.offsetXPct}%, ${frameConfig.offsetYPct}%)` }
-                : undefined
-            }
+            className="w-full h-full pointer-events-none select-none relative"
+            style={{
+              transform: `translate(${frameConfig.offsetXPct}%, ${frameConfig.offsetYPct}%) rotate(${frameConfig.rotationDeg ?? 0}deg)`,
+            }}
           >
             <img
-              src={frameConfig.imageUrl}
+              ref={frameImgRef}
+              src={frameSrc}
               alt=""
+              loading={px >= 64 ? 'eager' : 'lazy'}
+              fetchPriority={px >= 72 ? 'high' : 'auto'}
               decoding="async"
               draggable={false}
               referrerPolicy="no-referrer"
-              className={`w-full h-full object-contain object-center pointer-events-none select-none ${frameConfig.motionClass}`}
-              style={{ transformOrigin: 'center center' }}
+              onLoad={() => {
+                loadedDecorationFrameCache.add(frameSrc);
+                setFrameLoaded(true);
+              }}
+              onError={() => {
+                if (frameConfig.fallbackUrl && frameSrc !== frameConfig.fallbackUrl) {
+                  setFrameSrc(frameConfig.fallbackUrl);
+                  setFrameLoaded(true);
+                } else {
+                  setFrameSrc('');
+                }
+              }}
+              className={`w-full h-full object-center pointer-events-none select-none transition-opacity duration-200 ${
+                frameConfig.cropMode === 'cover' ? 'object-cover' : 'object-contain'
+              } ${frameLoaded ? 'opacity-100' : 'opacity-90'} ${frameConfig.motionClass}`}
+              style={{
+                transformOrigin: 'center center',
+                animationDuration: frameConfig.animSpeed,
+              }}
             />
+            {animated && <DecorationAmbientLayer config={frameConfig} />}
           </div>
-          {animated && <DecorationAmbientLayer config={frameConfig} />}
         </div>
       )}
 

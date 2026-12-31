@@ -592,5 +592,76 @@ export function createSettingsRouter(deps: SettingsRouterDeps) {
     }
   });
 
+  // 8. Fast single-roundtrip preference updates (status, privacy, notification_prefs, appearance, language)
+  router.patch('/preferences', deps.authMiddleware, async (req: SettingsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const fbUser = req.firebaseUser!;
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const updatePatch: Record<string, unknown> = {
+      updated_at: new Date().toISOString(),
+    };
+
+    if (
+      body.status === 'online' ||
+      body.status === 'away' ||
+      body.status === 'dnd' ||
+      body.status === 'offline'
+    ) {
+      updatePatch.status = body.status;
+    }
+    if (
+      body.privacy_profile === 'public' ||
+      body.privacy_profile === 'friends' ||
+      body.privacy_profile === 'private'
+    ) {
+      updatePatch.privacy_profile = body.privacy_profile;
+    }
+    if (typeof body.show_online_status === 'boolean') {
+      updatePatch.show_online_status = body.show_online_status;
+    }
+
+    // Merge notification_prefs safely if requested
+    if (body.notification_prefs && typeof body.notification_prefs === 'object') {
+      const existing = await resolveCallerProfile(req, supabase);
+      if (!existing) {
+        res.status(404).json({ error: 'Authenticated profile not found.' });
+        return;
+      }
+      const prevPrefs =
+        existing.notification_prefs && typeof existing.notification_prefs === 'object'
+          ? { ...(existing.notification_prefs as Record<string, unknown>) }
+          : {};
+      const incoming = body.notification_prefs as Record<string, unknown>;
+      for (const [k, v] of Object.entries(incoming)) {
+        if (k === 'username' || k === 'is_staff' || k === 'app_role') continue;
+        if (typeof v === 'boolean' || typeof v === 'string' || typeof v === 'number') {
+          prevPrefs[k] = typeof v === 'string' ? v.slice(0, 120) : v;
+        }
+      }
+      updatePatch.notification_prefs = prevPrefs;
+    }
+
+    const { data, error } = await supabase
+      .from('profiles')
+      .update(updatePatch)
+      .eq('firebase_uid', fbUser.uid)
+      .select('*')
+      .maybeSingle();
+
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    if (!data) {
+      res.status(404).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    res.json({ profile: data, savedAt: updatePatch.updated_at });
+  });
+
   return router;
 }

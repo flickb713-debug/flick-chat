@@ -62,6 +62,8 @@ interface AuthGateProps {
   initialSuccessKind?: 'login' | 'signup' | null;
   initialAuthError?: string | null;
   initialPendingLink?: AuthAccountConflictError | null;
+  addAccountMode?: boolean;
+  onCancelAddAccount?: () => void;
   onPendingAuthSuccess: (pending: boolean) => void;
   onAuthConfirmed: (profile?: Profile) => void;
 }
@@ -133,6 +135,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   initialSuccessKind = null,
   initialAuthError = null,
   initialPendingLink = null,
+  addAccountMode = false,
+  onCancelAddAccount,
   onPendingAuthSuccess,
   onAuthConfirmed,
 }) => {
@@ -235,6 +239,30 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       }
     }
   }, [initialPendingLink, initialAuthError]);
+
+  // Handle browser Back & Android system Back gracefully during Switch/Add Account
+  useEffect(() => {
+    if (!addAccountMode || !onCancelAddAccount) return;
+    if (typeof window === 'undefined') return;
+    try {
+      window.history.pushState({ flickAddAccount: true }, '');
+    } catch {
+      // Ignore history API errors inside restricted WebViews
+    }
+    const handlePop = () => {
+      onCancelAddAccount();
+    };
+    const handleNativeBack = (ev: Event) => {
+      ev.preventDefault();
+      onCancelAddAccount();
+    };
+    window.addEventListener('popstate', handlePop);
+    window.addEventListener('flick:back-press', handleNativeBack);
+    return () => {
+      window.removeEventListener('popstate', handlePop);
+      window.removeEventListener('flick:back-press', handleNativeBack);
+    };
+  }, [addAccountMode, onCancelAddAccount]);
 
   const supabaseReady = configDiag.supabaseConfigured || isSupabaseConfigured;
   const firebaseReady = configDiag.firebaseConfigured && isFirebaseConfigured;
@@ -938,6 +966,23 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         transition={{ duration: reducedMotion ? 0 : 0.24, ease: [0.16, 1, 0.3, 1] }}
         className="relative z-10 w-full max-w-[440px] space-y-5 my-auto"
       >
+        {addAccountMode && onCancelAddAccount && (
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+              onClick={onCancelAddAccount}
+              aria-label="Back to current account"
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#111111] border border-white/25 hover:border-white text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <ArrowLeft className="w-4 h-4 text-white" />
+              <span>Back</span>
+            </button>
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
+              Add Account
+            </span>
+          </div>
+        )}
+
         {/* Unified Shark Emblem */}
         <div className="flex flex-col items-center">
           <BrandLogo size="lg" layout="stacked" />

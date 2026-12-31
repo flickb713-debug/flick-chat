@@ -135,7 +135,18 @@ jobs:
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID || vars.VITE_FIREBASE_APP_ID }}
           VITE_FIREBASE_MEASUREMENT_ID: ${{ secrets.VITE_FIREBASE_MEASUREMENT_ID || vars.VITE_FIREBASE_MEASUREMENT_ID }}
           VITE_GOOGLE_WEB_CLIENT_ID: ${{ env.VITE_GOOGLE_WEB_CLIENT_ID || secrets.VITE_GOOGLE_WEB_CLIENT_ID || vars.VITE_GOOGLE_WEB_CLIENT_ID || '41555563991-p3hutmcb9tprs5oeclq20c2nfojr3nu4.apps.googleusercontent.com' }}
-        run: npm run build
+          VITE_APP_VERSION: ${{ inputs.version_name || '1.0.2' }}
+          VITE_VERSION_CODE: ${{ inputs.version_code || github.run_number }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          BUILD_ID: ${{ github.run_id }}
+          GIT_COMMIT_SHA: ${{ github.sha }}
+        run: |
+          export BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "BUILD_TIMESTAMP=$BUILD_TIMESTAMP" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=${{ github.run_number }}" >> "$GITHUB_ENV"
+          echo "BUILD_ID=${{ github.run_id }}" >> "$GITHUB_ENV"
+          echo "GIT_COMMIT_SHA=${{ github.sha }}" >> "$GITHUB_ENV"
+          npm run build
 
       - name: Sync Capacitor Android
         run: |
@@ -226,7 +237,7 @@ jobs:
           keytool -list -keystore "$KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
 
-      - name: Clean Stale APK & Bundle Outputs
+      - name: Clean Stale APK Outputs
         run: |
           rm -rf android/app/build/outputs/apk/ android/app/build/outputs/bundle/ debug-apk/ release-apk/ release-bundle/
           find . -type f \( -name "*.apk" -o -name "*.aab" \) -not -path "./node_modules/*" -delete
@@ -239,6 +250,10 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BUILD_TIMESTAMP: ${{ env.BUILD_TIMESTAMP }}
+          BUILD_NUMBER: ${{ env.BUILD_NUMBER }}
+          BUILD_ID: ${{ env.BUILD_ID }}
+          GIT_COMMIT_SHA: ${{ env.GIT_COMMIT_SHA }}
         run: |
           set -euo pipefail
           if [ -n "${INPUT_VERSION_NAME:-}" ]; then
@@ -332,7 +347,7 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/flick-release.jks"
 
-      - name: Delete Obsolete Debug & Previous Release Artifacts
+      - name: Delete Previous APK Artifacts
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

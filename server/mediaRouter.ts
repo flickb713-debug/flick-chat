@@ -7,6 +7,7 @@ import {
   getTierEntitlements,
   isAllowedChatAttachmentMime,
 } from '../src/lib/shardsConfig.ts';
+import { getEffectiveServerUploadLimitBytes } from '../src/lib/serverBoostConfig.ts';
 import type { CustomMediaItem } from '../src/types/flick.ts';
 import {
   isGifProviderConfigured,
@@ -14,6 +15,7 @@ import {
   resolveUserEffectiveShardsTier,
   type ShardsAuthenticatedRequest,
 } from './shardsRouter.ts';
+import { loadPlatformOwnerSettings } from './ownerExtensionRouter.ts';
 
 const STORAGE_PREFIX = 'storage://chat-media/';
 const KLIPY_API_BASE = 'https://api.klipy.com/api/v1';
@@ -411,10 +413,15 @@ export function createMediaRouter(deps: {
       fileName?: unknown;
       mimeType?: unknown;
       fileSize?: unknown;
+      conversationId?: unknown;
     };
 
     const fileName = typeof body.fileName === 'string' ? body.fileName.trim() : '';
     const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim() : '';
+    const conversationId =
+      typeof body.conversationId === 'string' && body.conversationId.trim()
+        ? body.conversationId.trim()
+        : null;
     const fileSize =
       typeof body.fileSize === 'number' && Number.isFinite(body.fileSize) && body.fileSize > 0
         ? Math.floor(body.fileSize)
@@ -440,16 +447,83 @@ export function createMediaRouter(deps: {
         return;
       }
 
-      const { effectiveTier } = await resolveUserEffectiveShardsTier(supabaseAdmin, profile.id);
+      const [{ effectiveTier }, ownerLoaded, convRes] = await Promise.all([
+        resolveUserEffectiveShardsTier(supabaseAdmin, profile.id),
+        loadPlatformOwnerSettings(supabaseAdmin),
+        conversationId
+          ? supabaseAdmin
+              .from('conversations')
+              .select('id, type, boost_count, boost_level, activated_boost_level')
+              .eq('id', conversationId)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+      ]);
       const ent = getTierEntitlements(effectiveTier);
+      const extMatch = fileName.toLowerCase().match(/\.[a-z0-9]+$/);
+      const blockedExts = ownerLoaded.settings.uploadLimits.blockedExtensions
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (extMatch && blockedExts.includes(extMatch[0])) {
+        res.status(415).json({
+          error: `Extension ${extMatch[0]} is disabled by platform policy.`,
+          code: 'DISALLOWED_MIME_TYPE',
+        });
+        return;
+      }
 
-      if (fileSize > ent.uploadLimitBytes) {
+      const ownerCapMb =
+        effectiveTier === 'shards'
+          ? ownerLoaded.settings.uploadLimits.shardsMaxMb
+          : effectiveTier === 'basic'
+          ? ownerLoaded.settings.uploadLimits.basicMaxMb
+          : ownerLoaded.settings.uploadLimits.freeMaxMb;
+      const tierLimitBytes =
+        ownerCapMb > 0 ? Math.min(ent.uploadLimitBytes, ownerCapMb * 1024 * 1024) : ent.uploadLimitBytes;
+      const tierLimitLabel =
+        ownerCapMb > 0 && ownerCapMb * 1024 * 1024 < ent.uploadLimitBytes
+          ? `${ownerCapMb} MB`
+          : ent.uploadLimitLabel;
+
+      const convRow = convRes.data as {
+        id?: string;
+        type?: string;
+        boost_count?: number;
+        boost_level?: number;
+        activated_boost_level?: number;
+      } | null;
+
+      let effectiveLimitBytes = tierLimitBytes;
+      let effectiveLimitLabel = tierLimitLabel;
+      let serverBoostLevel: number | null = null;
+
+      if (convRow && convRow.type === 'group') {
+        const activated = Math.max(0, Math.min(3, Number(convRow.activated_boost_level ?? 0)));
+        serverBoostLevel = activated;
+        const boostCapBytes = getEffectiveServerUploadLimitBytes(activated, effectiveTier);
+        const boostCapLabel =
+          boostCapBytes >= 1024 * 1024 * 1024
+            ? `${Math.round(boostCapBytes / (1024 * 1024 * 1024))} GB`
+            : `${Math.round(boostCapBytes / (1024 * 1024))} MB`;
+        effectiveLimitBytes =
+          effectiveTier === 'free'
+            ? boostCapBytes
+            : Math.min(tierLimitBytes, Math.max(tierLimitBytes, boostCapBytes));
+        effectiveLimitLabel = effectiveTier === 'free' ? boostCapLabel : tierLimitLabel;
+      }
+
+      if (fileSize > effectiveLimitBytes) {
+        const serverHint =
+          serverBoostLevel !== null && effectiveTier === 'free'
+            ? ` Boost this server (${serverBoostLevel < 2 ? 'Level 2 = 50 MB, Level 3 = 100 MB' : 'Level 3 = 100 MB'}) or upgrade Shards.`
+            : ' Upgrade to Shards for up to 2 GB uploads.';
         res.status(413).json({
-          error: `File exceeds your ${ent.label} upload limit (${ent.uploadLimitLabel}). Upgrade to Shards for up to 2 GB uploads.`,
+          error: `File exceeds your upload limit (${effectiveLimitLabel}).${serverHint}`,
           code: 'UPLOAD_LIMIT_EXCEEDED',
           tier: effectiveTier,
-          limitBytes: ent.uploadLimitBytes,
-          limitLabel: ent.uploadLimitLabel,
+          limitBytes: effectiveLimitBytes,
+          limitLabel: effectiveLimitLabel,
+          serverBoostLevel,
           fileSize,
         });
         return;
@@ -458,8 +532,10 @@ export function createMediaRouter(deps: {
       res.json({
         allowed: true,
         tier: effectiveTier,
-        limitBytes: ent.uploadLimitBytes,
-        limitLabel: ent.uploadLimitLabel,
+        limitBytes: effectiveLimitBytes,
+        limitLabel: effectiveLimitLabel,
+        serverBoostLevel,
+        maxFilesPerBatch: ownerLoaded.settings.uploadLimits.maxFilesPerBatch,
       });
     } catch (err) {
       res.status(500).json({

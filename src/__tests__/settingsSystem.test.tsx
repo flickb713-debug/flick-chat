@@ -218,12 +218,13 @@ describe('FLICK CHAT Settings Rebuild', () => {
   it('renders Help Center with searchable FAQ categories and support form', () => {
     const html = renderToStaticMarkup(<HelpCenterPage onBack={vi.fn()} />);
     expect(html).toContain('Help Center');
-    expect(html).toContain('Account &amp; Login');
-    expect(html).toContain('Privacy &amp; Security');
-    expect(html).toContain('Friends &amp; Messages');
-    expect(html).toContain('Voice &amp; Video Calls');
-    expect(html).toContain('Groups');
-    expect(html).toContain('Payments &amp; Shards');
+    expect(html).toContain('Account and Login');
+    expect(html).toContain('Privacy and Security');
+    expect(html).toContain('Friends');
+    expect(html).toContain('Messages');
+    expect(html).toContain('Voice and Video Calls');
+    expect(html).toContain('Groups and Servers');
+    expect(html).toContain('Coins and Shards');
     expect(html).toContain('Report a Problem');
     expect(html).toContain('Contact Support');
   });

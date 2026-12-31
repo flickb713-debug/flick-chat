@@ -18,6 +18,55 @@ import {
   isEveryoneRole,
 } from '../src/lib/rolePermissions.ts';
 import { isBlockedPair, sendPushToUser } from './pushService.ts';
+import { getTierEntitlements } from '../src/lib/shardsConfig.ts';
+import { resolveUserEffectiveShardsTier } from './shardsRouter.ts';
+import { resolveChatMediaAssetUrlsBatch } from './mediaUrlHelper.ts';
+import { registerServerTemplateRoutes } from './serverTemplatesRouter.ts';
+import { sanitizeServerTagSizeConfig } from '../src/lib/displayTags.ts';
+import {
+  ANNUAL_MONTHLY_BOOST_CREDITS,
+  BOOST_ACQUIRE_COIN_COST,
+  SHARDS_BONUS_BOOSTS,
+  canActivateBoostLevel,
+  computeActiveBoostCountByServer,
+  computeActiveBoostCountFromRows,
+  computeBoostLevelFromCount,
+  computeNextMonthlyRenewalIso,
+  computeServerBoostProgress,
+  getBillingMonthKey,
+  getServerBoostEntitlements,
+  isActiveBoostRecord,
+  isAnimatedGifUrl,
+  isValidCustomInviteSlug,
+  parseBoostRecordQuantity,
+  type BoostLevelNumber,
+  type ServerTagBadgePackId,
+  type TargetBoostLevelNumber,
+} from '../src/lib/serverBoostConfig.ts';
+
+const DEFAULT_CANONICAL_APP_URL = 'https://flick-chat.ethiodeploy.app';
+
+export function buildCanonicalInviteUrlForServer(token: string): string {
+  const clean = String(token || '').trim();
+  if (!clean) return '';
+  const candidates = [process.env.PUBLIC_APP_URL, process.env.APP_URL];
+  let base = DEFAULT_CANONICAL_APP_URL;
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== 'string') continue;
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(trimmed)) continue;
+    try {
+      const host = new URL(trimmed).host;
+      if (!/^(?:ais-dev-|ais-pre-|localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b)/i.test(host)) {
+        base = trimmed;
+        break;
+      }
+    } catch {
+      // ignore malformed URL
+    }
+  }
+  return `${base}/invite/${encodeURIComponent(clean)}`;
+}
 
 export function isMissingMigration041Error(err: unknown): boolean {
   const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
@@ -45,6 +94,65 @@ export function isMissingMigration028Error(err: unknown): boolean {
     msg.includes('is_private') ||
     (msg.includes('does not exist') && msg.includes('group_categories'))
   );
+}
+
+export function isMissingMigration053Error(err: unknown): boolean {
+  const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
+  return (
+    msg.includes('icon_url') ||
+    msg.includes('is_booster_role') ||
+    msg.includes('booster_owner_id') ||
+    msg.includes('shards_plan_gifts')
+  );
+}
+
+const BOOSTER_ROLE_ALLOWED_PERMISSIONS = new Set<string>([
+  'view_channels',
+  'send_messages',
+  'read_messages',
+  'edit_messages',
+  'attach_files',
+  'embed_links',
+  'add_reactions',
+  'use_emojis',
+  'connect_voice',
+  'speak_voice',
+  'change_nicknames',
+  'invite_members',
+]);
+
+function extractUnauthorizedBoosterPermissions(rawPerms: unknown): string[] {
+  if (!rawPerms || typeof rawPerms !== 'object') return [];
+  const disallowed: string[] = [];
+  for (const [key, val] of Object.entries(rawPerms as Record<string, unknown>)) {
+    if (val === true && !BOOSTER_ROLE_ALLOWED_PERMISSIONS.has(key)) {
+      disallowed.push(key);
+    }
+  }
+  return disallowed;
+}
+
+function buildSafeBoosterPermissions(rawPerms: unknown): Record<string, boolean> {
+  const clean: Record<string, boolean> = {
+    view_channels: true,
+    send_messages: true,
+    read_messages: true,
+    edit_messages: true,
+    attach_files: true,
+    embed_links: true,
+    add_reactions: true,
+    use_emojis: true,
+    connect_voice: true,
+    speak_voice: true,
+  };
+  if (rawPerms && typeof rawPerms === 'object') {
+    for (const [key, val] of Object.entries(rawPerms as Record<string, unknown>)) {
+      if (BOOSTER_ROLE_ALLOWED_PERMISSIONS.has(key) && typeof val === 'boolean') {
+        clean[key] = val;
+      }
+    }
+  }
+  return clean;
 }
 
 export function isMissingMigration029Error(err: unknown): boolean {
@@ -122,6 +230,8 @@ export const ALL_PERMISSION_KEYS: GroupPermissionKey[] = [
   'administrator',
   'manage_webhooks',
   'mention_everyone',
+  'create_polls',
+  'manage_polls',
 ];
 
 export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
@@ -168,6 +278,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
     administrator: true,
     manage_webhooks: true,
     mention_everyone: true,
+    create_polls: true,
+    manage_polls: true,
   },
   admin: {
     manage_messages: true,
@@ -212,6 +324,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
     administrator: true,
     manage_webhooks: true,
     mention_everyone: true,
+    create_polls: true,
+    manage_polls: true,
   },
   moderator: {
     manage_messages: true,
@@ -256,6 +370,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
     administrator: false,
     manage_webhooks: false,
     mention_everyone: true,
+    create_polls: true,
+    manage_polls: true,
   },
   staff: {
     manage_messages: false,
@@ -300,6 +416,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
     administrator: false,
     manage_webhooks: false,
     mention_everyone: false,
+    create_polls: true,
+    manage_polls: true,
   },
   member: {
     manage_messages: false,
@@ -344,6 +462,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<GroupRole, GroupPermissions> = {
     administrator: false,
     manage_webhooks: false,
     mention_everyone: false,
+    create_polls: true,
+    manage_polls: false,
   },
 };
 
@@ -473,10 +593,36 @@ export function isChannelTypeConstraintError(err: unknown): boolean {
 }
 
 export function computeBoostLevel(boostCount: number): number {
-  if (boostCount >= 14) return 3;
-  if (boostCount >= 7) return 2;
-  if (boostCount >= 2) return 1;
+  return computeBoostLevelFromCount(boostCount);
+}
+
+export function resolveServerActivatedBoostLevel(groupRow: Record<string, any> | null | undefined): BoostLevelNumber {
+  const boostCount = Number(groupRow?.boost_count ?? 0);
+  const eligible = computeBoostLevelFromCount(boostCount);
+  if (typeof groupRow?.activated_boost_level === 'number' && Number.isFinite(groupRow.activated_boost_level)) {
+    return Math.max(0, Math.min(eligible, Math.floor(groupRow.activated_boost_level))) as BoostLevelNumber;
+  }
   return 0;
+}
+
+export function isMissingMigration052Error(err: unknown): boolean {
+  const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
+  return (
+    msg.includes('user_boost_balances') ||
+    msg.includes('boost_transactions') ||
+    msg.includes('boost_level_activations') ||
+    msg.includes('community_soundboard') ||
+    msg.includes('activated_boost_level') ||
+    msg.includes('custom_invite_slug') ||
+    msg.includes('invite_banner_url') ||
+    msg.includes('voice_bitrate_kbps') ||
+    msg.includes('hd_streaming_enabled') ||
+    msg.includes('server_tag_badge_pack') ||
+    msg.includes('boost_acquire_with_coins') ||
+    msg.includes('boost_allocate_to_server') ||
+    msg.includes('boost_remove_from_server') ||
+    msg.includes('boost_activate_server_level')
+  );
 }
 
 function isSafeHttpUrl(url: unknown): string | null {
@@ -1020,6 +1166,1112 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     return map;
   }
 
+  // ── Complete Server Boost Wallet & Level Progression Helpers ─────────
+  function isMissingMigration056BoostError(err: unknown): boolean {
+    const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
+    return (
+      msg.includes('boost_credit_grants') ||
+      msg.includes('boost_grant_entitlement_credits') ||
+      msg.includes('amount_coins') ||
+      msg.includes('boost_source') ||
+      msg.includes('reference_id')
+    );
+  }
+
+  async function enrichBoostTransactionsWithServerNames(
+    supabase: SupabaseClient,
+    rows: Array<Record<string, any>>
+  ): Promise<Array<Record<string, any>>> {
+    const ids = Array.from(
+      new Set(rows.map((r) => (r.conversation_id ? String(r.conversation_id) : '')).filter(Boolean))
+    );
+    if (ids.length === 0) return rows;
+    const convRes = await supabase.from('conversations').select('id, name').in('id', ids);
+    const nameMap = new Map<string, string>();
+    if (!convRes.error) {
+      for (const c of (convRes.data ?? []) as Array<Record<string, any>>) {
+        if (c.id && c.name) nameMap.set(String(c.id), String(c.name));
+      }
+    }
+    return rows.map((r) => ({
+      ...r,
+      server_name: r.conversation_id ? nameMap.get(String(r.conversation_id)) || null : null,
+      amount_coins:
+        typeof r.amount_coins === 'number'
+          ? r.amount_coins
+          : typeof r.metadata?.coins_spent === 'number'
+            ? r.metadata.coins_spent
+            : null,
+      status: r.status || 'completed',
+    }));
+  }
+
+  async function grantEntitlementCreditsIdempotent(
+    supabase: SupabaseClient,
+    params: {
+      userId: string;
+      sourceType: 'shards_plan' | 'annual_subscription_monthly';
+      sourceRef: string;
+      billingMonth: string | null;
+      credits: number;
+      txType: 'shards_grant' | 'annual_monthly_grant';
+      metadata: Record<string, unknown>;
+    }
+  ): Promise<boolean> {
+    if (params.credits <= 0) return false;
+    if (typeof (supabase as { rpc?: unknown }).rpc === 'function') {
+      const rpcRes = await (supabase as any).rpc('boost_grant_entitlement_credits', {
+        p_user_id: params.userId,
+        p_source_type: params.sourceType,
+        p_source_ref: params.sourceRef,
+        p_billing_month: params.billingMonth,
+        p_credits: params.credits,
+        p_tx_type: params.txType,
+        p_metadata: params.metadata,
+      });
+      if (!rpcRes.error) {
+        const first = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+        return Boolean(first?.granted);
+      }
+      if (!isMissingMigration056BoostError(rpcRes.error) && !isMissingMigration052Error(rpcRes.error)) {
+        return false;
+      }
+    }
+
+    // Fallback when Migration 056 RPC isn't yet deployed: check boost_transactions idempotency_key
+    const existing = await supabase
+      .from('boost_transactions')
+      .select('id')
+      .eq('idempotency_key', params.sourceRef)
+      .maybeSingle();
+    if (!existing.error && existing.data) return false;
+
+    const balRes = await supabase
+      .from('user_boost_balances')
+      .select('*')
+      .eq('user_id', params.userId)
+      .maybeSingle();
+    if (balRes.error) return false;
+    const prevTotal = Math.max(0, Number((balRes.data as any)?.total_boosts ?? 0));
+    const prevSpent = Math.max(0, Number((balRes.data as any)?.spent_boosts ?? 0));
+    const prevLifetime = Math.max(prevTotal, Number((balRes.data as any)?.lifetime_acquired ?? prevTotal));
+    const nextTotal = prevTotal + params.credits;
+    const nextLifetime = prevLifetime + params.credits;
+    if (balRes.data) {
+      await supabase
+        .from('user_boost_balances')
+        .update({
+          total_boosts: nextTotal,
+          lifetime_acquired: nextLifetime,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('user_id', params.userId);
+    } else {
+      await supabase.from('user_boost_balances').upsert(
+        {
+          user_id: params.userId,
+          total_boosts: nextTotal,
+          spent_boosts: 0,
+          lifetime_acquired: nextLifetime,
+        },
+        { onConflict: 'user_id' }
+      );
+    }
+    const baseTx = {
+      user_id: params.userId,
+      conversation_id: null,
+      tx_type: params.txType,
+      boost_delta: params.credits,
+      balance_available_after: Math.max(0, nextTotal - prevSpent),
+      balance_spent_after: prevSpent,
+      balance_total_after: nextTotal,
+      idempotency_key: params.sourceRef,
+      metadata: { ...params.metadata, source_type: params.sourceType, billing_month: params.billingMonth },
+    };
+    const ins = await supabase.from('boost_transactions').insert(baseTx);
+    if (ins.error && params.txType === 'annual_monthly_grant') {
+      // Pre-056 tx_type check constraint fallback
+      await supabase.from('boost_transactions').insert({ ...baseTx, tx_type: 'shards_grant' });
+    }
+    return true;
+  }
+
+  async function syncAndFetchBoostWallet(supabase: SupabaseClient, userId: string) {
+    let effectiveTier: 'free' | 'basic' | 'shards' = 'free';
+    try {
+      const shardsState = await resolveUserEffectiveShardsTier(supabase, userId);
+      effectiveTier = shardsState.effectiveTier;
+    } catch {
+      effectiveTier = 'free';
+    }
+    const shardsBonus = SHARDS_BONUS_BOOSTS[effectiveTier] ?? 0;
+
+    // Inspect active, non-expired subscriptions for Shards Plan (2 free credits) & Annual Subscription (2 credits / month)
+    const now = new Date();
+    const nowMs = now.getTime();
+    const currentBillingMonth = getBillingMonthKey(now);
+    let shardsPlanActive = effectiveTier === 'shards' || effectiveTier === 'basic';
+    let annualSubscriptionActive = false;
+    let nextMonthlyRenewalAt: string | null = null;
+    let activeShardsSub: Record<string, any> | null = null;
+    let activeAnnualSub: Record<string, any> | null = null;
+
+    try {
+      const subsRes = await supabase
+        .from('user_subscriptions')
+        .select('*')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(20);
+      if (!subsRes.error && Array.isArray(subsRes.data)) {
+        for (const sub of subsRes.data as Array<Record<string, any>>) {
+          const status = String(sub.status || '').toLowerCase();
+          if (status === 'expired' || status === 'cancelled' || status === 'canceled' || status === 'revoked') {
+            continue;
+          }
+          const expiresRaw = sub.expires_at ? String(sub.expires_at) : null;
+          if (expiresRaw) {
+            const expMs = Date.parse(expiresRaw);
+            if (Number.isFinite(expMs) && expMs <= nowMs) continue;
+          }
+          const tier = String(sub.tier || '').toLowerCase();
+          const billingCycle = String(sub.billing_cycle || '').toLowerCase();
+          if ((tier === 'shards' || tier === 'basic') && !activeShardsSub) {
+            activeShardsSub = sub;
+            shardsPlanActive = true;
+          }
+          if (billingCycle === 'yearly' && (tier === 'shards' || tier === 'basic') && !activeAnnualSub) {
+            activeAnnualSub = sub;
+            annualSubscriptionActive = true;
+            nextMonthlyRenewalAt = computeNextMonthlyRenewalIso(
+              (sub.started_at || sub.created_at || null) as string | null,
+              expiresRaw,
+              now
+            );
+          }
+        }
+      }
+    } catch {
+      // If subscription query fails, keep resolved effectiveTier
+    }
+
+    let coinBalance = 0;
+    try {
+      const profRes = await supabase.from('profiles').select('coins').eq('id', userId).maybeSingle();
+      if (!profRes.error && profRes.data && typeof (profRes.data as any).coins === 'number') {
+        coinBalance = Math.max(0, Math.floor((profRes.data as any).coins));
+      }
+    } catch {
+      coinBalance = 0;
+    }
+
+    const balRes = await supabase
+      .from('user_boost_balances')
+      .select('*')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (balRes.error) {
+      if (isMissingMigration052Error(balRes.error) || isMissingMigration009TableError(balRes.error)) {
+        const ownBoosts = await supabase
+          .from('community_boosts')
+          .select('id, quantity, status')
+          .eq('user_id', userId);
+        const spentFallback = computeActiveBoostCountFromRows(
+          (ownBoosts.data ?? []) as Array<Record<string, any>>
+        );
+        const totalFallback = Math.max(spentFallback, shardsBonus + (annualSubscriptionActive ? ANNUAL_MONTHLY_BOOST_CREDITS : 0));
+        return {
+          available: Math.max(0, totalFallback - spentFallback),
+          spent: spentFallback,
+          total: totalFallback,
+          lifetimeAcquired: totalFallback,
+          shardsBonusBoosts: shardsBonus,
+          annualMonthlyBoosts: annualSubscriptionActive ? ANNUAL_MONTHLY_BOOST_CREDITS : 0,
+          shardsPlanActive,
+          shardsTier: effectiveTier,
+          annualSubscriptionActive,
+          currentBillingMonth,
+          nextMonthlyRenewalAt,
+          coinBalance,
+          boostCoinPrice: BOOST_ACQUIRE_COIN_COST,
+          schemaReady: false,
+        };
+      }
+      throw balRes.error;
+    }
+
+    let row = balRes.data as Record<string, any> | null;
+    if (!row) {
+      const initPayload = {
+        user_id: userId,
+        total_boosts: 0,
+        spent_boosts: 0,
+        lifetime_acquired: 0,
+        shards_synced_tier: null,
+      };
+      const ins = await supabase
+        .from('user_boost_balances')
+        .upsert(initPayload, { onConflict: 'user_id' })
+        .select('*')
+        .maybeSingle();
+      row = (ins.data as Record<string, any> | null) ?? initPayload;
+    }
+
+    let walletMutated = false;
+
+    // 1) Shards Plan = 2 free boost credits (idempotent per active subscription/tier)
+    if (shardsBonus > 0 && shardsPlanActive) {
+      const prevTier = String(row.shards_synced_tier ?? 'free') as 'free' | 'basic' | 'shards';
+      const prevBonus = SHARDS_BONUS_BOOSTS[prevTier] ?? 0;
+      const subId = activeShardsSub?.id ? String(activeShardsSub.id) : `tier-${effectiveTier}`;
+      const shardsRef = `shards_plan:${userId}:${subId}`;
+      if (shardsBonus > prevBonus || activeShardsSub?.id) {
+        const granted = await grantEntitlementCreditsIdempotent(supabase, {
+          userId,
+          sourceType: 'shards_plan',
+          sourceRef: shardsRef,
+          billingMonth: null,
+          credits: shardsBonus,
+          txType: 'shards_grant',
+          metadata: { tier: effectiveTier, subscription_id: activeShardsSub?.id ?? null },
+        });
+        if (granted) {
+          walletMutated = true;
+          await supabase
+            .from('user_boost_balances')
+            .update({ shards_synced_tier: effectiveTier, updated_at: new Date().toISOString() })
+            .eq('user_id', userId);
+        } else if (shardsBonus > prevBonus) {
+          await supabase
+            .from('user_boost_balances')
+            .update({ shards_synced_tier: effectiveTier, updated_at: new Date().toISOString() })
+            .eq('user_id', userId);
+        }
+      }
+    }
+
+    // 2) Annual Subscription = 2 free boost credits every eligible month (NOT 24 upfront; stops when expired/cancelled)
+    if (annualSubscriptionActive && activeAnnualSub) {
+      const annualRef = `annual_month:${userId}:${String(activeAnnualSub.id)}:${currentBillingMonth}`;
+      const granted = await grantEntitlementCreditsIdempotent(supabase, {
+        userId,
+        sourceType: 'annual_subscription_monthly',
+        sourceRef: annualRef,
+        billingMonth: currentBillingMonth,
+        credits: ANNUAL_MONTHLY_BOOST_CREDITS,
+        txType: 'annual_monthly_grant',
+        metadata: {
+          subscription_id: activeAnnualSub.id,
+          billing_cycle: 'yearly',
+          billing_month: currentBillingMonth,
+          tier: activeAnnualSub.tier || effectiveTier,
+        },
+      });
+      if (granted) walletMutated = true;
+    }
+
+    if (walletMutated) {
+      const refreshed = await supabase
+        .from('user_boost_balances')
+        .select('*')
+        .eq('user_id', userId)
+        .maybeSingle();
+      if (!refreshed.error && refreshed.data) {
+        row = refreshed.data as Record<string, any>;
+      }
+    }
+
+    const total = Math.max(0, Number(row.total_boosts ?? 0));
+    const spent = Math.max(0, Math.min(total, Number(row.spent_boosts ?? 0)));
+    const available = Math.max(0, total - spent);
+    return {
+      available,
+      spent,
+      total,
+      lifetimeAcquired: Math.max(total, Number(row.lifetime_acquired ?? total)),
+      shardsBonusBoosts: shardsBonus,
+      annualMonthlyBoosts: annualSubscriptionActive ? ANNUAL_MONTHLY_BOOST_CREDITS : 0,
+      shardsPlanActive,
+      shardsTier: effectiveTier,
+      annualSubscriptionActive,
+      currentBillingMonth,
+      nextMonthlyRenewalAt,
+      coinBalance,
+      boostCoinPrice: BOOST_ACQUIRE_COIN_COST,
+      schemaReady: true,
+    };
+  }
+
+  async function fetchUserBoostAllocations(supabase: SupabaseClient, userId: string) {
+    const boostsRes = await supabase
+      .from('community_boosts')
+      .select('id, conversation_id, quantity, status, created_at')
+      .eq('user_id', userId);
+    if (boostsRes.error) return [];
+
+    const seenIds = new Set<string>();
+    const activeRows = ((boostsRes.data ?? []) as Array<Record<string, any>>).filter((b) => {
+      if (!isActiveBoostRecord(b)) return false;
+      const rawId = typeof b.id === 'string' ? b.id.trim() : '';
+      if (rawId) {
+        if (seenIds.has(rawId)) return false;
+        seenIds.add(rawId);
+      }
+      return true;
+    });
+    const byConv = new Map<string, { quantity: number; lastBoostedAt: string }>();
+    for (const row of activeRows) {
+      const cid = String(row.conversation_id || '');
+      if (!cid) continue;
+      const qty = parseBoostRecordQuantity(row.quantity);
+      if (qty <= 0) continue;
+      const prev = byConv.get(cid) ?? { quantity: 0, lastBoostedAt: String(row.created_at || '') };
+      prev.quantity += qty;
+      if (String(row.created_at || '') > prev.lastBoostedAt) {
+        prev.lastBoostedAt = String(row.created_at || '');
+      }
+      byConv.set(cid, prev);
+    }
+
+    const convIds = Array.from(byConv.keys());
+    if (convIds.length === 0) return [];
+    const [{ data: convs }, serverBoostsRes] = await Promise.all([
+      supabase
+        .from('conversations')
+        .select('id, name, icon_url, boost_count, boost_level, activated_boost_level')
+        .in('id', convIds),
+      supabase
+        .from('community_boosts')
+        .select('id, conversation_id, quantity, status')
+        .in('conversation_id', convIds)
+        .limit(5000),
+    ]);
+
+    const realCountsByConv = serverBoostsRes.error
+      ? null
+      : computeActiveBoostCountByServer((serverBoostsRes.data ?? []) as Array<Record<string, any>>);
+
+    const convMap = new Map<string, Record<string, any>>();
+    for (const c of (convs ?? []) as Array<Record<string, any>>) {
+      convMap.set(String(c.id), c);
+    }
+
+    return convIds.map((cid) => {
+      const entry = byConv.get(cid)!;
+      const conv = convMap.get(cid);
+      const sCount = realCountsByConv
+        ? (realCountsByConv.get(cid) ?? 0)
+        : Math.max(0, Number(conv?.boost_count ?? entry.quantity));
+      const sEligible = computeBoostLevelFromCount(sCount);
+      const sActivated =
+        typeof conv?.activated_boost_level === 'number' && Number.isFinite(conv.activated_boost_level)
+          ? Math.min(sEligible, Math.max(0, Math.floor(conv.activated_boost_level)))
+          : 0;
+      return {
+        conversation_id: cid,
+        server_name: String(conv?.name || 'Community Server'),
+        server_icon_url: (conv?.icon_url as string | null) ?? null,
+        quantity: entry.quantity,
+        server_boost_count: sCount,
+        server_boost_level: sEligible,
+        server_activated_level: sActivated,
+        last_boosted_at: entry.lastBoostedAt,
+      };
+    });
+  }
+
+  async function buildServerBoostOverview(
+    supabase: SupabaseClient,
+    groupId: string,
+    callerId: string,
+    ctx: { group: Record<string, any>; member: Record<string, any> | null; permissions: GroupPermissions }
+  ) {
+    const [wallet, userAllocationsAcrossServers, boostsRes, exprRes, soundRes, actRes, txRes] =
+      await Promise.all([
+        syncAndFetchBoostWallet(supabase, callerId),
+        fetchUserBoostAllocations(supabase, callerId),
+        supabase
+          .from('community_boosts')
+          .select('*')
+          .eq('conversation_id', groupId)
+          .order('created_at', { ascending: false })
+          .limit(5000),
+        supabase
+          .from('community_expressions')
+          .select('id, kind')
+          .eq('conversation_id', groupId),
+        supabase
+          .from('community_soundboard')
+          .select('id')
+          .eq('conversation_id', groupId),
+        supabase
+          .from('boost_level_activations')
+          .select('*')
+          .eq('conversation_id', groupId)
+          .order('level', { ascending: true }),
+        supabase
+          .from('boost_transactions')
+          .select('*')
+          .or(`conversation_id.eq.${groupId},user_id.eq.${callerId}`)
+          .order('created_at', { ascending: false })
+          .limit(40),
+      ]);
+
+    const rawBoostRows = boostsRes.error ? [] : ((boostsRes.data ?? []) as Array<Record<string, any>>);
+    const seenBoostIds = new Set<string>();
+    const activeBoostRows = rawBoostRows.filter((b) => {
+      if (!isActiveBoostRecord(b)) return false;
+      const rawId = typeof b.id === 'string' ? b.id.trim() : '';
+      if (rawId) {
+        if (seenBoostIds.has(rawId)) return false;
+        seenBoostIds.add(rawId);
+      }
+      return true;
+    });
+    const boostCount = !boostsRes.error
+      ? computeActiveBoostCountFromRows(activeBoostRows)
+      : Math.max(0, Number(ctx.group.boost_count ?? 0));
+    const progress = computeServerBoostProgress(boostCount, ctx.group.activated_boost_level);
+    const eligibleLevel = progress.eligibleLevel;
+    const activatedLevel = progress.activatedLevel;
+
+    // Self-heal stale conversations columns if active boost records differ
+    if (
+      !boostsRes.error &&
+      (Number(ctx.group.boost_count ?? 0) !== boostCount ||
+        Number(ctx.group.boost_level ?? 0) !== eligibleLevel ||
+        (typeof ctx.group.activated_boost_level === 'number' &&
+          ctx.group.activated_boost_level !== activatedLevel))
+    ) {
+      await supabase
+        .from('conversations')
+        .update({
+          boost_count: boostCount,
+          boost_level: eligibleLevel,
+          activated_boost_level: activatedLevel,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', groupId)
+        .then(() => undefined, () => undefined);
+    }
+
+    const myActiveBoostsOnServer = activeBoostRows
+      .filter((b) => String(b.user_id) === callerId)
+      .reduce((acc, b) => acc + parseBoostRecordQuantity(b.quantity), 0);
+
+    const contribMap = new Map<string, { quantity: number; lastBoostedAt: string }>();
+    for (const row of activeBoostRows) {
+      const uid = String(row.user_id || '');
+      if (!uid) continue;
+      const qty = parseBoostRecordQuantity(row.quantity);
+      if (qty <= 0) continue;
+      const prev = contribMap.get(uid) ?? { quantity: 0, lastBoostedAt: String(row.created_at || '') };
+      prev.quantity += qty;
+      if (String(row.created_at || '') > prev.lastBoostedAt) {
+        prev.lastBoostedAt = String(row.created_at || '');
+      }
+      contribMap.set(uid, prev);
+    }
+    const profileMap = await fetchProfilesMap(supabase, Array.from(contribMap.keys()));
+    const activeContributors = Array.from(contribMap.entries())
+      .map(([uid, info]) => ({
+        user_id: uid,
+        quantity: info.quantity,
+        profile: profileMap.get(uid),
+        last_boosted_at: info.lastBoostedAt,
+      }))
+      .sort((a, b) => b.quantity - a.quantity);
+
+    const exprRows = exprRes.error ? [] : ((exprRes.data ?? []) as Array<Record<string, any>>);
+    const emojiUsed = exprRows.filter((e) => e.kind === 'emoji').length;
+    const stickerUsed = exprRows.filter((e) => e.kind === 'sticker').length;
+    const soundboardUsed = soundRes.error ? 0 : ((soundRes.data ?? []) as unknown[]).length;
+
+    const mediaUrls = await resolveChatMediaAssetUrlsBatch(supabase, [
+      ctx.group.icon_url,
+      ctx.group.banner_url,
+      ctx.group.server_tag_icon_url,
+    ]);
+
+    const canActivateLevel =
+      ctx.group.created_by === callerId ||
+      ctx.member?.role === 'owner' ||
+      ctx.member?.role === 'admin' ||
+      Boolean(ctx.permissions.administrator || ctx.permissions.manage_community || ctx.permissions.manage_group_settings);
+
+    return {
+      groupId,
+      groupName: String(ctx.group.name || 'Community Server'),
+      groupIconUrl:
+        (ctx.group.icon_url && mediaUrls.get(String(ctx.group.icon_url).trim())) ||
+        (ctx.group.icon_url as string | null) ||
+        null,
+      groupBannerUrl:
+        (ctx.group.banner_url && mediaUrls.get(String(ctx.group.banner_url).trim())) ||
+        (ctx.group.banner_url as string | null) ||
+        null,
+      boostCount,
+      eligibleLevel,
+      activatedLevel,
+      myActiveBoostsOnServer,
+      progress,
+      stats: {
+        available: wallet.available,
+        spent: wallet.spent,
+        total: wallet.total,
+        lifetimeAcquired: wallet.lifetimeAcquired,
+        shardsBonusBoosts: wallet.shardsBonusBoosts,
+        annualMonthlyBoosts: wallet.annualMonthlyBoosts,
+        shardsPlanActive: wallet.shardsPlanActive,
+        shardsTier: wallet.shardsTier,
+        annualSubscriptionActive: wallet.annualSubscriptionActive,
+        currentBillingMonth: wallet.currentBillingMonth,
+        nextMonthlyRenewalAt: wallet.nextMonthlyRenewalAt,
+        coinBalance: wallet.coinBalance,
+        boostCoinPrice: wallet.boostCoinPrice,
+      },
+      canAllocateBoost: Boolean(ctx.member),
+      canActivateLevel,
+      entitlements: getServerBoostEntitlements(activatedLevel),
+      usage: {
+        emojiUsed,
+        stickerUsed,
+        soundboardUsed,
+      },
+      activations: actRes.error ? [] : (actRes.data ?? []),
+      activeContributors,
+      userAllocationsAcrossServers,
+      transactions: txRes.error
+        ? []
+        : await enrichBoostTransactionsWithServerNames(supabase, (txRes.data ?? []) as Array<Record<string, any>>),
+      serverTagPreserved: {
+        server_tag: (ctx.group.server_tag as string | null) ?? null,
+        server_tag_icon_key: (ctx.group.server_tag_icon_key as string | null) ?? null,
+        server_tag_icon_url:
+          (ctx.group.server_tag_icon_url && mediaUrls.get(String(ctx.group.server_tag_icon_url).trim())) ||
+          (ctx.group.server_tag_icon_url as string | null) ||
+          null,
+        server_tag_bg_color: (ctx.group.server_tag_bg_color as string | null) ?? null,
+        server_tag_text_color: (ctx.group.server_tag_text_color as string | null) ?? null,
+        server_tag_badge_pack: (ctx.group.server_tag_badge_pack as string | null) ?? 'classic',
+      },
+    };
+  }
+
+  async function allocateBoostsToServerCore(params: {
+    supabase: SupabaseClient;
+    userId: string;
+    groupId: string;
+    quantity: number;
+    idempotencyKey?: string | null;
+  }) {
+    const { supabase, userId, groupId, quantity, idempotencyKey } = params;
+    await syncAndFetchBoostWallet(supabase, userId);
+
+    if (typeof (supabase as { rpc?: unknown }).rpc === 'function') {
+      const rpcRes = await (supabase as any).rpc('boost_allocate_to_server', {
+        p_user_id: userId,
+        p_conversation_id: groupId,
+        p_quantity: quantity,
+        p_idempotency_key: idempotencyKey ?? null,
+      });
+      if (!rpcRes.error) {
+        const row = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+        if (row) {
+          return {
+            serverBoostCount: Number(row.server_boost_count ?? 0),
+            eligibleLevel: Number(row.server_eligible_level ?? 0),
+            activatedLevel: Number(row.server_activated_level ?? 0),
+            alreadyProcessed: Boolean(row.already_processed),
+          };
+        }
+      } else if (!isMissingMigration052Error(rpcRes.error)) {
+        const msg = String(rpcRes.error.message || 'Unable to allocate boosts.');
+        const err = new Error(msg) as Error & { status?: number };
+        err.status = /insufficient available boosts/i.test(msg) ? 400 : 400;
+        throw err;
+      }
+    }
+
+    // Transactional fallback for stubbed test DBs or pre-RPC environments
+    if (idempotencyKey) {
+      const existingTx = await supabase
+        .from('boost_transactions')
+        .select('*')
+        .eq('idempotency_key', idempotencyKey)
+        .maybeSingle();
+      if (!existingTx.error && existingTx.data) {
+        const { data: gRow } = await supabase
+          .from('conversations')
+          .select('boost_count, boost_level, activated_boost_level')
+          .eq('id', groupId)
+          .maybeSingle();
+        return {
+          serverBoostCount: Number(gRow?.boost_count ?? 0),
+          eligibleLevel: Number(gRow?.boost_level ?? 0),
+          activatedLevel: Number(gRow?.activated_boost_level ?? 0),
+          alreadyProcessed: true,
+        };
+      }
+    }
+
+    const wallet = await syncAndFetchBoostWallet(supabase, userId);
+    if (wallet.available < quantity) {
+      const err = new Error(
+        `Insufficient available boosts: requested ${quantity}, available ${wallet.available}.`
+      ) as Error & { status?: number };
+      err.status = 400;
+      throw err;
+    }
+
+    const nextSpent = wallet.spent + quantity;
+    const nextAvail = Math.max(0, wallet.total - nextSpent);
+    if (wallet.schemaReady) {
+      await supabase
+        .from('user_boost_balances')
+        .update({ spent_boosts: nextSpent, updated_at: new Date().toISOString() })
+        .eq('user_id', userId);
+    }
+
+    const insBoost = await supabase
+      .from('community_boosts')
+      .insert({
+        conversation_id: groupId,
+        user_id: userId,
+        quantity,
+        status: 'active',
+        source: 'wallet',
+      })
+      .select('*')
+      .single();
+
+    if (insBoost.error && isMissingMigration052Error(insBoost.error)) {
+      for (let i = 0; i < quantity; i++) {
+        await supabase.from('community_boosts').insert({
+          conversation_id: groupId,
+          user_id: userId,
+        });
+      }
+    } else if (insBoost.error) {
+      throw new Error(insBoost.error.message);
+    }
+
+    const allServerBoosts = await supabase
+      .from('community_boosts')
+      .select('id, quantity, status')
+      .eq('conversation_id', groupId)
+      .limit(5000);
+    const serverBoostCount = computeActiveBoostCountFromRows(
+      (allServerBoosts.data ?? []) as Array<Record<string, any>>
+    );
+    const eligibleLevel = computeBoostLevelFromCount(serverBoostCount);
+
+    await supabase
+      .from('conversations')
+      .update({
+        boost_count: serverBoostCount,
+        boost_level: eligibleLevel,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', groupId);
+
+    if (wallet.schemaReady) {
+      await supabase.from('boost_transactions').insert({
+        user_id: userId,
+        conversation_id: groupId,
+        tx_type: 'allocate',
+        boost_delta: -quantity,
+        balance_available_after: nextAvail,
+        balance_spent_after: nextSpent,
+        balance_total_after: wallet.total,
+        level_affected: eligibleLevel,
+        idempotency_key: idempotencyKey || null,
+        metadata: { quantity, server_boost_count: serverBoostCount },
+      });
+    }
+
+    const { data: refreshedConv } = await supabase
+      .from('conversations')
+      .select('activated_boost_level')
+      .eq('id', groupId)
+      .maybeSingle();
+
+    return {
+      serverBoostCount,
+      eligibleLevel,
+      activatedLevel: Number(refreshedConv?.activated_boost_level ?? 0),
+      alreadyProcessed: false,
+    };
+  }
+
+  async function removeBoostsFromServerCore(params: {
+    supabase: SupabaseClient;
+    userId: string;
+    groupId: string;
+    quantity: number;
+    idempotencyKey?: string | null;
+  }) {
+    const { supabase, userId, groupId, quantity, idempotencyKey } = params;
+
+    if (typeof (supabase as { rpc?: unknown }).rpc === 'function') {
+      const rpcRes = await (supabase as any).rpc('boost_remove_from_server', {
+        p_user_id: userId,
+        p_conversation_id: groupId,
+        p_quantity: quantity,
+        p_idempotency_key: idempotencyKey ?? null,
+      });
+      if (!rpcRes.error) {
+        const row = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+        if (row) {
+          return {
+            serverBoostCount: Number(row.server_boost_count ?? 0),
+            eligibleLevel: Number(row.server_eligible_level ?? 0),
+            activatedLevel: Number(row.server_activated_level ?? 0),
+            alreadyProcessed: Boolean(row.already_processed),
+          };
+        }
+      } else if (!isMissingMigration052Error(rpcRes.error)) {
+        const err = new Error(String(rpcRes.error.message || 'Unable to remove boosts.')) as Error & { status?: number };
+        err.status = 400;
+        throw err;
+      }
+    }
+
+    // Fallback transactional removal for stubbed test DBs
+    const ownRowsRes = await supabase
+      .from('community_boosts')
+      .select('*')
+      .eq('conversation_id', groupId)
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false });
+    const ownActive = ((ownRowsRes.data ?? []) as Array<Record<string, any>>).filter(
+      (b) => isActiveBoostRecord(b)
+    );
+    const totalUserActive = computeActiveBoostCountFromRows(ownActive);
+    if (totalUserActive < quantity) {
+      const err = new Error(
+        `You only have ${totalUserActive} active boost(s) on this server.`
+      ) as Error & { status?: number };
+      err.status = 400;
+      throw err;
+    }
+
+    let remaining = quantity;
+    for (const row of ownActive) {
+      if (remaining <= 0) break;
+      const rowQty = parseBoostRecordQuantity(row.quantity);
+      if (rowQty <= 0) continue;
+      const take = Math.min(rowQty, remaining);
+      if (take >= rowQty) {
+        await supabase
+          .from('community_boosts')
+          .update({ status: 'removed', removed_at: new Date().toISOString() })
+          .eq('id', row.id);
+      } else {
+        await supabase
+          .from('community_boosts')
+          .update({ quantity: rowQty - take })
+          .eq('id', row.id);
+      }
+      remaining -= take;
+    }
+
+    const wallet = await syncAndFetchBoostWallet(supabase, userId);
+    const nextSpent = Math.max(0, wallet.spent - quantity);
+    const nextAvail = Math.max(0, wallet.total - nextSpent);
+    if (wallet.schemaReady) {
+      await supabase
+        .from('user_boost_balances')
+        .update({ spent_boosts: nextSpent, updated_at: new Date().toISOString() })
+        .eq('user_id', userId);
+    }
+
+    const allServerBoosts = await supabase
+      .from('community_boosts')
+      .select('id, quantity, status')
+      .eq('conversation_id', groupId)
+      .limit(5000);
+    const serverBoostCount = computeActiveBoostCountFromRows(
+      (allServerBoosts.data ?? []) as Array<Record<string, any>>
+    );
+    const eligibleLevel = computeBoostLevelFromCount(serverBoostCount);
+
+    const { data: gRow } = await supabase
+      .from('conversations')
+      .select('activated_boost_level, voice_bitrate_kbps, hd_streaming_enabled')
+      .eq('id', groupId)
+      .maybeSingle();
+
+    const prevActivated = Number(gRow?.activated_boost_level ?? 0);
+    const nextActivated = Math.min(prevActivated, eligibleLevel);
+    const nextEnt = getServerBoostEntitlements(nextActivated);
+    const clampedBitrate = Math.min(
+      nextEnt.voiceAudioBitrateKbps,
+      Math.max(64, Number(gRow?.voice_bitrate_kbps ?? 64))
+    );
+
+    if (nextActivated < prevActivated) {
+      await supabase
+        .from('boost_level_activations')
+        .update({ status: 'deactivated', deactivated_at: new Date().toISOString() })
+        .eq('conversation_id', groupId)
+        .gt('level', nextActivated)
+        .eq('status', 'active');
+    }
+
+    // Never touch server_tag_* columns during boost downgrades!
+    await supabase
+      .from('conversations')
+      .update({
+        boost_count: serverBoostCount,
+        boost_level: eligibleLevel,
+        activated_boost_level: nextActivated,
+        voice_bitrate_kbps: clampedBitrate,
+        hd_streaming_enabled: nextActivated >= 2 ? Boolean(gRow?.hd_streaming_enabled) : false,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', groupId);
+
+    if (wallet.schemaReady) {
+      await supabase.from('boost_transactions').insert({
+        user_id: userId,
+        conversation_id: groupId,
+        tx_type: 'remove',
+        boost_delta: quantity,
+        balance_available_after: nextAvail,
+        balance_spent_after: nextSpent,
+        balance_total_after: wallet.total,
+        level_affected: nextActivated,
+        idempotency_key: idempotencyKey || null,
+        metadata: { quantity, server_boost_count: serverBoostCount },
+      });
+    }
+
+    return {
+      serverBoostCount,
+      eligibleLevel,
+      activatedLevel: nextActivated,
+      alreadyProcessed: false,
+    };
+  }
+
+  // ── User Boost Wallet Routes (registered before /:groupId param routes) ──
+  const handleGetBoostWallet = async (req: GroupsAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    try {
+      const [stats, allocations, txRes] = await Promise.all([
+        syncAndFetchBoostWallet(supabase, caller.id),
+        fetchUserBoostAllocations(supabase, caller.id),
+        supabase
+          .from('boost_transactions')
+          .select('*')
+          .eq('user_id', caller.id)
+          .order('created_at', { ascending: false })
+          .limit(40),
+      ]);
+      const transactions = txRes.error
+        ? []
+        : await enrichBoostTransactionsWithServerNames(supabase, (txRes.data ?? []) as Array<Record<string, any>>);
+      res.json({ stats, allocations, transactions });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load boost wallet.' });
+    }
+  };
+  router.get('/boost/wallet', deps.authMiddleware, handleGetBoostWallet);
+  router.get('/boosts/wallet', deps.authMiddleware, handleGetBoostWallet);
+
+  router.get('/boosts/eligible-servers', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    try {
+      const [memberRes, myBoostsRes] = await Promise.all([
+        supabase.from('conversation_members').select('conversation_id').eq('user_id', caller.id),
+        supabase.from('community_boosts').select('id, conversation_id, quantity, status').eq('user_id', caller.id),
+      ]);
+      const convIds = Array.from(
+        new Set(((memberRes.data ?? []) as Array<{ conversation_id: string }>).map((m) => String(m.conversation_id)).filter(Boolean))
+      );
+      if (convIds.length === 0) {
+        res.json({ servers: [] });
+        return;
+      }
+      const myCountByConv = computeActiveBoostCountByServer(
+        (myBoostsRes.data ?? []) as Array<Record<string, any>>
+      );
+      const [convRes, allServerBoostsRes] = await Promise.all([
+        supabase
+          .from('conversations')
+          .select('id, type, name, icon_url, icon_emoji, boost_count, boost_level, activated_boost_level')
+          .in('id', convIds)
+          .eq('type', 'group'),
+        supabase
+          .from('community_boosts')
+          .select('id, conversation_id, quantity, status')
+          .in('conversation_id', convIds)
+          .limit(5000),
+      ]);
+      const realCountByConv = allServerBoostsRes.error
+        ? null
+        : computeActiveBoostCountByServer((allServerBoostsRes.data ?? []) as Array<Record<string, any>>);
+      const rows = (convRes.data ?? []) as Array<Record<string, any>>;
+      const iconMap = await resolveChatMediaAssetUrlsBatch(
+        supabase,
+        rows.map((r) => r.icon_url)
+      );
+      const servers = rows
+        .map((r) => {
+          const id = String(r.id);
+          const boostCount = realCountByConv
+            ? (realCountByConv.get(id) ?? 0)
+            : Math.max(0, Number(r.boost_count ?? 0));
+          const progress = computeServerBoostProgress(boostCount, r.activated_boost_level);
+          return {
+            id,
+            name: String(r.name || 'Community Server'),
+            icon_url: (r.icon_url && iconMap.get(String(r.icon_url).trim())) || (r.icon_url as string | null) || null,
+            icon_emoji: (r.icon_emoji as string | null) || null,
+            boost_count: progress.activeBoosts,
+            boost_level: progress.eligibleLevel,
+            activated_boost_level: progress.activatedLevel,
+            my_active_boosts: myCountByConv.get(id) ?? 0,
+            progress,
+          };
+        })
+        .sort((a, b) => b.boost_count - a.boost_count || a.name.localeCompare(b.name));
+      res.json({ servers });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load joined servers.' });
+    }
+  });
+
+  const handleAcquireBoostWithCoins = async (req: GroupsAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const quantity =
+      typeof req.body?.quantity === 'number' && Number.isFinite(req.body.quantity)
+        ? Math.max(1, Math.min(10, Math.floor(req.body.quantity)))
+        : 1;
+    const idempotencyKey =
+      typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+        ? req.body.idempotencyKey.trim().slice(0, 128)
+        : null;
+
+    const rate = checkSlidingRateLimit(`boost-acquire:${caller.id}`, 10, 60_000);
+    if (!rate.allowed) {
+      res.status(429).json({ error: `Rate limit reached. Retry in ${rate.retryAfterSec}s.` });
+      return;
+    }
+
+    try {
+      await syncAndFetchBoostWallet(supabase, caller.id);
+      if (typeof (supabase as { rpc?: unknown }).rpc === 'function') {
+        const rpcRes = await (supabase as any).rpc('boost_acquire_with_coins', {
+          p_user_id: caller.id,
+          p_quantity: quantity,
+          p_coin_cost_per_boost: BOOST_ACQUIRE_COIN_COST,
+          p_idempotency_key: idempotencyKey,
+        });
+        if (!rpcRes.error) {
+          const stats = await syncAndFetchBoostWallet(supabase, caller.id);
+          const row = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+          res.status(201).json({
+            stats,
+            alreadyProcessed: Boolean(row?.already_processed),
+          });
+          return;
+        }
+        if (!isMissingMigration052Error(rpcRes.error)) {
+          res.status(400).json({ error: String(rpcRes.error.message || 'Unable to acquire boosts.') });
+          return;
+        }
+      }
+
+      if (idempotencyKey) {
+        const ex = await supabase
+          .from('boost_transactions')
+          .select('*')
+          .eq('idempotency_key', idempotencyKey)
+          .maybeSingle();
+        if (!ex.error && ex.data) {
+          const stats = await syncAndFetchBoostWallet(supabase, caller.id);
+          res.json({ stats, alreadyProcessed: true });
+          return;
+        }
+      }
+
+      const profRes = await supabase.from('profiles').select('coins').eq('id', caller.id).maybeSingle();
+      const coinsBefore = Math.max(0, Number((profRes.data as any)?.coins ?? 0));
+      const totalCost = quantity * BOOST_ACQUIRE_COIN_COST;
+      if (coinsBefore < totalCost) {
+        res.status(400).json({
+          error: `Insufficient FLICK Coins: need ${totalCost.toLocaleString()}, available ${coinsBefore.toLocaleString()}.`,
+        });
+        return;
+      }
+
+      const coinsAfter = coinsBefore - totalCost;
+      await supabase.from('profiles').update({ coins: coinsAfter }).eq('id', caller.id);
+
+      const currentWallet = await syncAndFetchBoostWallet(supabase, caller.id);
+      const nextTotal = currentWallet.total + quantity;
+      const nextAvail = Math.max(0, nextTotal - currentWallet.spent);
+      await supabase
+        .from('user_boost_balances')
+        .update({
+          total_boosts: nextTotal,
+          lifetime_acquired: currentWallet.lifetimeAcquired + quantity,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('user_id', caller.id);
+
+      await supabase.from('boost_transactions').insert({
+        user_id: caller.id,
+        conversation_id: null,
+        tx_type: 'purchase_coins',
+        boost_delta: quantity,
+        balance_available_after: nextAvail,
+        balance_spent_after: currentWallet.spent,
+        balance_total_after: nextTotal,
+        idempotency_key: idempotencyKey,
+        metadata: { coins_spent: totalCost, quantity },
+      });
+
+      const stats = await syncAndFetchBoostWallet(supabase, caller.id);
+      res.status(201).json({ stats, alreadyProcessed: false });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to acquire boosts.' });
+    }
+  };
+  router.post('/boost/wallet/acquire', deps.authMiddleware, handleAcquireBoostWithCoins);
+  router.post('/boosts/acquire', deps.authMiddleware, handleAcquireBoostWithCoins);
+
   // 1. Honest Schema Status Check (verifies whether Migration 009 is live)
   router.get('/schema-status', deps.authMiddleware, async (_req, res) => {
     const supabase = deps.resolveSupabaseAdmin();
@@ -1510,7 +2762,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       res.status(201).json({
         conversationId: convId,
         inviteCode,
-        inviteLink: `https://flick-chat.app/invite/${inviteCode}`,
+        inviteLink: buildCanonicalInviteUrlForServer(inviteCode),
         group: convRes.data,
         categories: createdCategories.map((c) => ({
           ...c,
@@ -1791,15 +3043,25 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
           .maybeSingle();
         if (byCode) {
           groupRow = byCode;
-        } else if (/^[0-9a-f-]{36}$/i.test(rawToken)) {
-          const { data: byId } = await supabase
+        } else {
+          const byCustomSlugRes = await supabase
             .from('conversations')
             .select('*')
             .eq('type', 'group')
-            .eq('is_public', true)
-            .eq('id', rawToken)
+            .ilike('custom_invite_slug', rawToken.toLowerCase())
             .maybeSingle();
-          groupRow = byId;
+          if (!byCustomSlugRes.error && byCustomSlugRes.data) {
+            groupRow = byCustomSlugRes.data;
+          } else if (/^[0-9a-f-]{36}$/i.test(rawToken)) {
+            const { data: byId } = await supabase
+              .from('conversations')
+              .select('*')
+              .eq('type', 'group')
+              .eq('is_public', true)
+              .eq('id', rawToken)
+              .maybeSingle();
+            groupRow = byId;
+          }
         }
       }
 
@@ -1874,12 +3136,29 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         }
       }
 
+      const mediaMap = await resolveChatMediaAssetUrlsBatch(supabase, [
+        groupRow.icon_url,
+        groupRow.banner_url,
+        groupRow.invite_banner_url,
+        groupRow.server_tag_icon_url,
+      ]);
+      const resolveUrl = (raw?: unknown): string | null => {
+        if (typeof raw !== 'string' || !raw.trim()) return null;
+        const clean = raw.trim();
+        return mediaMap.get(clean) || clean;
+      };
+
       const safeGroup = {
         id: groupRow.id,
         name: groupRow.name || 'Community Server',
         description: groupRow.description || '',
-        icon_url: groupRow.icon_url ?? null,
-        banner_url: groupRow.banner_url ?? null,
+        icon_url: resolveUrl(groupRow.icon_url),
+        banner_url: resolveUrl(groupRow.banner_url),
+        invite_banner_url: resolveUrl(groupRow.invite_banner_url),
+        custom_invite_slug: groupRow.custom_invite_slug ?? null,
+        boost_count: typeof groupRow.boost_count === 'number' ? groupRow.boost_count : 0,
+        boost_level: computeBoostLevel(Number(groupRow.boost_count ?? 0)),
+        activated_boost_level: resolveServerActivatedBoostLevel(groupRow),
         icon_emoji: groupRow.icon_emoji ?? null,
         accent_color: groupRow.accent_color ?? '#FFFFFF',
         category: groupRow.category ?? 'Community',
@@ -1887,7 +3166,16 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         is_public: Boolean(groupRow.is_public),
         require_approval: Boolean(groupRow.require_approval),
         server_tag: groupRow.server_tag ?? null,
+        server_tag_icon_key: groupRow.server_tag_icon_key ?? null,
+        server_tag_icon_url: resolveUrl(groupRow.server_tag_icon_url),
+        server_tag_bg_color: groupRow.server_tag_bg_color ?? null,
+        server_tag_text_color: groupRow.server_tag_text_color ?? null,
+        server_tag_size_config: sanitizeServerTagSizeConfig(groupRow.server_tag_size_config),
+        server_tag_badge_pack: groupRow.server_tag_badge_pack ?? 'classic',
         member_count: typeof memberCount === 'number' ? memberCount : 1,
+        canonical_url: buildCanonicalInviteUrlForServer(
+          String(groupRow.custom_invite_slug ?? inviteRow?.token ?? rawToken)
+        ),
       };
 
       res.json({
@@ -1971,6 +3259,17 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
           .ilike('invite_code', token)
           .maybeSingle();
         groupRow = byCodeRes.data;
+        if (!groupRow) {
+          const byCustomSlug = await supabase
+            .from('conversations')
+            .select('*')
+            .eq('type', 'group')
+            .ilike('custom_invite_slug', token.toLowerCase())
+            .maybeSingle();
+          if (!byCustomSlug.error && byCustomSlug.data) {
+            groupRow = byCustomSlug.data;
+          }
+        }
       }
 
       if (!groupRow) {
@@ -2010,6 +3309,17 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         }
         res.json({ status: 'already_member', conversationId: groupRow.id });
         return;
+      }
+
+      if (typeof groupRow.max_members === 'number' && groupRow.max_members > 0) {
+        const { count: currentMembers } = await supabase
+          .from('conversation_members')
+          .select('user_id', { count: 'exact', head: true })
+          .eq('conversation_id', groupRow.id);
+        if (typeof currentMembers === 'number' && currentMembers >= groupRow.max_members) {
+          res.status(409).json({ error: 'This server has reached its maximum member capacity.' });
+          return;
+        }
       }
 
       const secGate = await checkJoinSecurityGate(supabase, groupRow, caller, req.firebaseUser);
@@ -2139,7 +3449,10 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       return;
     }
 
+    const isLite = req.query.lite === '1' || req.query.lite === 'true';
+    const startedAt = Date.now();
     try {
+      const emptyRows = Promise.resolve({ data: [] as Array<Record<string, any>>, error: null });
       const [
         { data: memRows },
         chRes,
@@ -2147,6 +3460,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         eventsRes,
         boostsRes,
         exprRes,
+        soundRes,
         invRes,
         banRes,
         jrRes,
@@ -2158,31 +3472,36 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         supabase.from('conversation_members').select('*').eq('conversation_id', groupId),
         supabase.from('group_channels').select('*').eq('conversation_id', groupId).order('position', { ascending: true }),
         supabase.from('group_categories').select('*').eq('conversation_id', groupId).order('position', { ascending: true }),
-        supabase.from('community_events').select('*').eq('conversation_id', groupId).order('starts_at', { ascending: true }).limit(50),
-        supabase.from('community_boosts').select('*').eq('conversation_id', groupId).order('created_at', { ascending: false }).limit(50),
-        supabase.from('community_expressions').select('*').eq('conversation_id', groupId).order('created_at', { ascending: false }).limit(60),
-        ctx.permissions.invite_members || ctx.permissions.manage_invites || ctx.permissions.manage_group_settings
+        isLite ? emptyRows : supabase.from('community_events').select('*').eq('conversation_id', groupId).order('starts_at', { ascending: true }).limit(50),
+        isLite ? emptyRows : supabase.from('community_boosts').select('*').eq('conversation_id', groupId).order('created_at', { ascending: false }).limit(5000),
+        isLite ? emptyRows : supabase.from('community_expressions').select('*').eq('conversation_id', groupId).order('created_at', { ascending: false }).limit(260),
+        isLite ? emptyRows : supabase.from('community_soundboard').select('*').eq('conversation_id', groupId).order('created_at', { ascending: false }).limit(64),
+        !isLite && (ctx.permissions.invite_members || ctx.permissions.manage_invites || ctx.permissions.manage_group_settings)
           ? supabase.from('group_invites').select('*').eq('conversation_id', groupId).order('created_at', { ascending: false })
-          : Promise.resolve({ data: [], error: null }),
-        ctx.permissions.ban_members || ctx.permissions.view_audit_log
+          : emptyRows,
+        !isLite && (ctx.permissions.ban_members || ctx.permissions.view_audit_log)
           ? supabase.from('group_bans').select('*').eq('conversation_id', groupId).order('created_at', { ascending: false })
-          : Promise.resolve({ data: [], error: null }),
-        ctx.permissions.manage_members
+          : emptyRows,
+        !isLite && ctx.permissions.manage_members
           ? supabase.from('group_join_requests').select('*').eq('conversation_id', groupId).order('created_at', { ascending: false })
-          : Promise.resolve({ data: [], error: null }),
-        ctx.permissions.manage_messages
+          : emptyRows,
+        !isLite && ctx.permissions.manage_messages
           ? supabase.from('reports').select('*').eq('conversation_id', groupId).order('created_at', { ascending: false }).limit(50)
-          : Promise.resolve({ data: [], error: null }),
-        ctx.permissions.view_audit_log
+          : emptyRows,
+        !isLite && ctx.permissions.view_audit_log
           ? supabase.from('group_audit_logs').select('*').eq('conversation_id', groupId).order('created_at', { ascending: false }).limit(80)
-          : Promise.resolve({ data: [], error: null }),
-        supabase.from('messages').select('id', { count: 'exact', head: true }).eq('conversation_id', groupId).is('deleted_at', null),
-        supabase
-          .from('messages')
-          .select('id', { count: 'exact', head: true })
-          .eq('conversation_id', groupId)
-          .is('deleted_at', null)
-          .gte('created_at', new Date(Date.now() - 86_400_000).toISOString()),
+          : emptyRows,
+        isLite
+          ? Promise.resolve({ count: 0 })
+          : supabase.from('messages').select('id', { count: 'estimated', head: true }).eq('conversation_id', groupId).is('deleted_at', null),
+        isLite
+          ? Promise.resolve({ count: 0 })
+          : supabase
+              .from('messages')
+              .select('id', { count: 'estimated', head: true })
+              .eq('conversation_id', groupId)
+              .is('deleted_at', null)
+              .gte('created_at', new Date(Date.now() - 86_400_000).toISOString()),
       ]);
 
       const migration009Applied = !chRes.error || !isMissingMigration009TableError(chRes.error);
@@ -2359,19 +3678,46 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         };
       });
 
-      const boosts = boostsRes.error
-        ? []
-        : ((boostsRes.data ?? []) as Array<Record<string, any>>).map((b) => ({
-            ...b,
-            profile: b.user_id ? profileMap.get(b.user_id) : undefined,
-          }));
+      const rawBoostRows = boostsRes.error ? [] : ((boostsRes.data ?? []) as Array<Record<string, any>>);
+      const activeBoostRows = rawBoostRows.filter((b) => b.status !== 'removed' && b.status !== 'expired');
+      const boosts = activeBoostRows.map((b) => ({
+        ...b,
+        profile: b.user_id ? profileMap.get(b.user_id) : undefined,
+      }));
 
-      const expressions = exprRes.error
+      const rawExprRows = exprRes.error
         ? []
-        : ((exprRes.data ?? []) as Array<Record<string, any>>).map((ex) => ({
-            ...ex,
-            media_url: ex.url || ex.media_url,
-          }));
+        : ((exprRes.data ?? []) as Array<Record<string, any>>);
+      const rawSoundRows = soundRes.error
+        ? []
+        : ((soundRes.data ?? []) as Array<Record<string, any>>);
+      const signedWorkspaceMap = await resolveChatMediaAssetUrlsBatch(supabase, [
+        ctx.group.server_tag_icon_url,
+        ctx.group.icon_url,
+        ctx.group.banner_url,
+        ctx.group.invite_banner_url,
+        ...rawExprRows.flatMap((ex) => [ex.url || ex.media_url, ex.thumbnail_url]),
+        ...rawSoundRows.map((sd) => sd.audio_url),
+      ]);
+      const expressions = rawExprRows.map((ex) => {
+        const rawUrl = String(ex.url || ex.media_url || '').trim();
+        const rawThumb = typeof ex.thumbnail_url === 'string' ? ex.thumbnail_url.trim() : '';
+        const resolvedUrl = rawUrl ? signedWorkspaceMap.get(rawUrl) || rawUrl : '';
+        const resolvedThumb = rawThumb ? signedWorkspaceMap.get(rawThumb) || rawThumb : null;
+        return {
+          ...ex,
+          url: resolvedUrl,
+          media_url: resolvedUrl,
+          thumbnail_url: resolvedThumb,
+        };
+      });
+      const soundboard = rawSoundRows.map((sd) => {
+        const rawAudio = String(sd.audio_url || '').trim();
+        return {
+          ...sd,
+          audio_url: rawAudio ? signedWorkspaceMap.get(rawAudio) || rawAudio : '',
+        };
+      });
 
       const onlineMembers = members.filter((m) => {
         const prof = profileMap.get(m.user_id);
@@ -2423,9 +3769,15 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
           }));
 
       const totalBoosts =
-        typeof ctx.group.boost_count === 'number'
-          ? Math.max(ctx.group.boost_count, boosts.length)
-          : boosts.length;
+        !isLite && !boostsRes.error
+          ? computeActiveBoostCountFromRows(rawBoostRows)
+          : typeof ctx.group.boost_count === 'number'
+          ? Math.max(0, ctx.group.boost_count)
+          : 0;
+      const boostProgress = computeServerBoostProgress(totalBoosts, ctx.group.activated_boost_level);
+      const eligibleBoostLevel = boostProgress.eligibleLevel;
+      const activatedBoostLevel = boostProgress.activatedLevel;
+      const boostEntitlements = getServerBoostEntitlements(activatedBoostLevel);
 
       const overridesRes = await supabase
         .from('channel_permission_overrides')
@@ -2435,7 +3787,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       const permissionOverrides = overridesRes.error ? [] : (overridesRes.data ?? []);
 
       const alertsRes =
-        ctx.permissions.manage_security || ctx.permissions.view_audit_log
+        !isLite && (ctx.permissions.manage_security || ctx.permissions.view_audit_log)
           ? await supabase
               .from('group_security_alerts')
               .select('*')
@@ -2466,22 +3818,67 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
             : null,
         }))
       );
+      const myActiveBoostsOnServer = rawBoostRows
+        .filter((b) => b.status !== 'removed' && b.status !== 'expired' && String(b.user_id) === caller.id)
+        .reduce((sum, b) => sum + Math.max(1, Number(b.quantity ?? 1)), 0);
+
+      const roleIconUrls = ctx.roles
+        .flatMap((r) => [r.icon_url, typeof r.icon_emoji === 'string' && /^https?:\/\//i.test(r.icon_emoji) ? r.icon_emoji : null])
+        .filter((u): u is string => Boolean(u));
+      if (roleIconUrls.length > 0) {
+        const signedRoleMap = await resolveChatMediaAssetUrlsBatch(supabase, roleIconUrls);
+        for (const [k, v] of signedRoleMap.entries()) {
+          signedWorkspaceMap.set(k, v);
+        }
+      }
+
       const rolesWithCounts = ctx.roles.map((r) => ({
         ...r,
+        icon_url:
+          (r.icon_url && signedWorkspaceMap.get(String(r.icon_url).trim())) ||
+          (typeof r.icon_url === 'string' ? r.icon_url : null),
+        icon_emoji:
+          typeof r.icon_emoji === 'string' && /^https?:\/\//i.test(r.icon_emoji)
+            ? signedWorkspaceMap.get(r.icon_emoji.trim()) || r.icon_emoji
+            : r.icon_emoji ?? null,
         member_count: roleMemberCounts[String(r.id)] ?? 0,
       }));
 
+      if (process.env.NODE_ENV !== 'production') {
+        const elapsedMs = Date.now() - startedAt;
+        if (elapsedMs > 200) {
+          console.warn(`[perf][groupsRouter] GET /${groupId}/workspace (lite=${isLite}) took ${elapsedMs}ms`);
+        }
+      }
       res.json({
         group: {
           ...ctx.group,
+          icon_url:
+            (ctx.group.icon_url && signedWorkspaceMap.get(String(ctx.group.icon_url).trim())) ||
+            ctx.group.icon_url,
+          banner_url:
+            (ctx.group.banner_url && signedWorkspaceMap.get(String(ctx.group.banner_url).trim())) ||
+            ctx.group.banner_url,
+          invite_banner_url:
+            (
+              (ctx.group.invite_banner_url &&
+                signedWorkspaceMap.get(String(ctx.group.invite_banner_url).trim())) ||
+              ctx.group.invite_banner_url
+            ) ?? null,
+          server_tag_icon_url:
+            (ctx.group.server_tag_icon_url &&
+              signedWorkspaceMap.get(String(ctx.group.server_tag_icon_url).trim())) ||
+            ctx.group.server_tag_icon_url,
           boost_count: totalBoosts,
-          boost_level: computeBoostLevel(totalBoosts),
+          boost_level: eligibleBoostLevel,
+          activated_boost_level: activatedBoostLevel,
           members: enrichedMembers,
           channels: visibleChannels,
           categories,
           roles: rolesWithCounts,
         },
         myPermissions: ctx.permissions,
+        myActiveBoostsOnServer,
         stats: {
           totalMembers: members.length,
           onlineMembers,
@@ -2502,6 +3899,9 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         events,
         boosts,
         expressions,
+        soundboard,
+        boostEntitlements,
+        boostProgress,
         invites,
         bans,
         joinRequests,
@@ -2557,11 +3957,17 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       'icon_emoji',
       'category',
       'server_tag',
+      'server_tag_icon_key',
+      'server_tag_icon_url',
+      'server_tag_bg_color',
+      'server_tag_text_color',
+      'server_tag_size_config',
+      'server_tag_badge_pack',
       'server_template',
       'theme_preset',
       'community_type',
     ]);
-    const bannerKeys = new Set(['banner_url']);
+    const bannerKeys = new Set(['banner_url', 'invite_banner_url']);
     const logoKeys = new Set(['icon_url']);
     const settingsKeys = new Set([
       'is_public',
@@ -2593,6 +3999,9 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       'system_setup_tips',
       'show_boost_progress_bar',
       'speech_alerts_config',
+      'custom_invite_slug',
+      'voice_bitrate_kbps',
+      'hd_streaming_enabled',
     ]);
     const automodKeys = new Set([
       'automod_enabled',
@@ -2689,6 +4098,8 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       updatePayload.description = body.description.trim().slice(0, 300);
     }
 
+    const boostEntitlements = getServerBoostEntitlements(resolveServerActivatedBoostLevel(ctx.group));
+
     if ('icon_url' in body) {
       if (body.icon_url === null) {
         updatePayload.icon_url = null;
@@ -2696,6 +4107,13 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         const safeUrl = isSafeHttpUrl(body.icon_url);
         if (!safeUrl) {
           res.status(400).json({ error: 'Invalid group icon URL.' });
+          return;
+        }
+        if (isAnimatedGifUrl(safeUrl) && !boostEntitlements.animatedServerIcon) {
+          res.status(403).json({
+            error: 'Animated Server Icon unlocks at Server Boost Level 1 (2 boosts).',
+            requiredBoostLevel: 1,
+          });
           return;
         }
         updatePayload.icon_url = safeUrl;
@@ -2711,7 +4129,133 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
           res.status(400).json({ error: 'Invalid group banner URL.' });
           return;
         }
+        if (!boostEntitlements.serverBanner) {
+          res.status(403).json({
+            error: 'Server Banner unlocks at Server Boost Level 2 (5 boosts).',
+            requiredBoostLevel: 2,
+          });
+          return;
+        }
+        if (isAnimatedGifUrl(safeUrl) && !boostEntitlements.animatedServerBanner) {
+          res.status(403).json({
+            error: 'Animated Server Banner unlocks at Server Boost Level 2 (5 boosts).',
+            requiredBoostLevel: 2,
+          });
+          return;
+        }
         updatePayload.banner_url = safeUrl;
+      }
+    }
+
+    if ('invite_banner_url' in body) {
+      if (body.invite_banner_url === null || body.invite_banner_url === '') {
+        updatePayload.invite_banner_url = null;
+      } else {
+        const safeUrl = isSafeHttpUrl(body.invite_banner_url);
+        if (!safeUrl) {
+          res.status(400).json({ error: 'Invalid custom server invite banner URL.' });
+          return;
+        }
+        if (!boostEntitlements.customInviteBanner) {
+          res.status(403).json({
+            error: 'Custom Server Invite Banner unlocks at Server Boost Level 1 (2 boosts).',
+            requiredBoostLevel: 1,
+          });
+          return;
+        }
+        updatePayload.invite_banner_url = safeUrl;
+      }
+    }
+
+    if ('custom_invite_slug' in body) {
+      if (body.custom_invite_slug === null || body.custom_invite_slug === '') {
+        updatePayload.custom_invite_slug = null;
+      } else {
+        if (!boostEntitlements.customInviteLink) {
+          res.status(403).json({
+            error: 'Custom Server Invite Link unlocks at Server Boost Level 2 (5 boosts).',
+            requiredBoostLevel: 2,
+          });
+          return;
+        }
+        const normalizedSlug = String(body.custom_invite_slug || '').trim().toLowerCase();
+        const reserved = new Set(['invite', 'discover', 'settings', 'api', 'boosts', 'admin', 'flick']);
+        if (!isValidCustomInviteSlug(normalizedSlug) || reserved.has(normalizedSlug)) {
+          res.status(400).json({
+            error: 'Custom invite slug must be 3–32 lowercase letters, numbers, or hyphens.',
+          });
+          return;
+        }
+        const conflictCheck = await supabase
+          .from('conversations')
+          .select('id')
+          .ilike('custom_invite_slug', normalizedSlug)
+          .neq('id', groupId)
+          .maybeSingle();
+        if (!conflictCheck.error && conflictCheck.data) {
+          res.status(409).json({ error: 'That custom invite link is already claimed by another server.' });
+          return;
+        }
+        updatePayload.custom_invite_slug = normalizedSlug;
+      }
+    }
+
+    if ('voice_bitrate_kbps' in body) {
+      const bitrate = Number(body.voice_bitrate_kbps);
+      if (![64, 128, 256, 384].includes(bitrate)) {
+        res.status(400).json({ error: 'voice_bitrate_kbps must be 64, 128, 256, or 384.' });
+        return;
+      }
+      if (bitrate > boostEntitlements.voiceAudioBitrateKbps) {
+        const reqLvl = bitrate === 384 ? 3 : bitrate === 256 ? 2 : 1;
+        res.status(403).json({
+          error: `${bitrate} kbps Voice Audio Quality requires Server Boost Level ${reqLvl}.`,
+          requiredBoostLevel: reqLvl,
+        });
+        return;
+      }
+      updatePayload.voice_bitrate_kbps = bitrate;
+    }
+
+    if ('hd_streaming_enabled' in body) {
+      if (typeof body.hd_streaming_enabled !== 'boolean') {
+        res.status(400).json({ error: 'hd_streaming_enabled must be a boolean.' });
+        return;
+      }
+      if (body.hd_streaming_enabled && !boostEntitlements.hdStreaming) {
+        res.status(403).json({
+          error: 'HD Streaming unlocks at Server Boost Level 2 (5 boosts).',
+          requiredBoostLevel: 2,
+        });
+        return;
+      }
+      updatePayload.hd_streaming_enabled = body.hd_streaming_enabled;
+    }
+
+    if ('server_tag_badge_pack' in body) {
+      if (body.server_tag_badge_pack === null || body.server_tag_badge_pack === '') {
+        updatePayload.server_tag_badge_pack = 'classic';
+      } else {
+        const pack = String(body.server_tag_badge_pack).trim().toLowerCase() as ServerTagBadgePackId;
+        const allowedPacks = new Set<ServerTagBadgePackId>([
+          'classic',
+          'volt_pulse',
+          'sovereign_crest',
+          'apex_monolith',
+        ]);
+        if (!allowedPacks.has(pack)) {
+          res.status(400).json({ error: 'Invalid server_tag_badge_pack value.' });
+          return;
+        }
+        if (!boostEntitlements.unlockedBadgePacks.includes(pack)) {
+          const reqLvl = pack === 'apex_monolith' ? 3 : pack === 'sovereign_crest' ? 2 : 1;
+          res.status(403).json({
+            error: `Badge pack "${pack}" unlocks at Server Boost Level ${reqLvl}.`,
+            requiredBoostLevel: reqLvl,
+          });
+          return;
+        }
+        updatePayload.server_tag_badge_pack = pack;
       }
     }
 
@@ -2843,7 +4387,75 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     }
     if ('server_tag' in body) {
       updatePayload.server_tag =
-        typeof body.server_tag === 'string' ? body.server_tag.trim().toUpperCase().slice(0, 8) || null : null;
+        typeof body.server_tag === 'string' ? body.server_tag.trim().toUpperCase().slice(0, 12) || null : null;
+    }
+    if ('server_tag_icon_key' in body) {
+      const allowedIcons = new Set(['shield', 'crown', 'zap', 'flame', 'star']);
+      if (body.server_tag_icon_key === null || body.server_tag_icon_key === '') {
+        updatePayload.server_tag_icon_key = null;
+      } else {
+        const key =
+          typeof body.server_tag_icon_key === 'string'
+            ? body.server_tag_icon_key.trim().toLowerCase()
+            : '';
+        if (!allowedIcons.has(key)) {
+          res.status(400).json({ error: 'Invalid server_tag_icon_key. Allowed: shield, crown, zap, flame, star.' });
+          return;
+        }
+        updatePayload.server_tag_icon_key = key;
+      }
+    }
+    if ('server_tag_icon_url' in body) {
+      if (body.server_tag_icon_url === null || body.server_tag_icon_url === '') {
+        updatePayload.server_tag_icon_url = null;
+      } else if (
+        typeof body.server_tag_icon_url === 'string' &&
+        /^https?:\/\/\S+$/i.test(body.server_tag_icon_url.trim()) &&
+        body.server_tag_icon_url.trim().length <= 1024
+      ) {
+        updatePayload.server_tag_icon_url = body.server_tag_icon_url.trim();
+      } else {
+        res.status(400).json({ error: 'server_tag_icon_url must be a valid http(s) URL or null.' });
+        return;
+      }
+    }
+    if ('server_tag_bg_color' in body) {
+      if (body.server_tag_bg_color === null || body.server_tag_bg_color === '') {
+        updatePayload.server_tag_bg_color = null;
+      } else if (
+        typeof body.server_tag_bg_color === 'string' &&
+        /^#[0-9A-Fa-f]{6}$/.test(body.server_tag_bg_color.trim())
+      ) {
+        updatePayload.server_tag_bg_color = body.server_tag_bg_color.trim().toUpperCase();
+      } else {
+        res.status(400).json({ error: 'server_tag_bg_color must be a #RRGGBB hex color or null.' });
+        return;
+      }
+    }
+    if ('server_tag_text_color' in body) {
+      if (body.server_tag_text_color === null || body.server_tag_text_color === '') {
+        updatePayload.server_tag_text_color = null;
+      } else if (
+        typeof body.server_tag_text_color === 'string' &&
+        /^#[0-9A-Fa-f]{6}$/.test(body.server_tag_text_color.trim())
+      ) {
+        updatePayload.server_tag_text_color = body.server_tag_text_color.trim().toUpperCase();
+      } else {
+        res.status(400).json({ error: 'server_tag_text_color must be a #RRGGBB hex color or null.' });
+        return;
+      }
+    }
+    if ('server_tag_size_config' in body) {
+      if (body.server_tag_size_config === null || body.server_tag_size_config === '') {
+        updatePayload.server_tag_size_config = null;
+      } else {
+        const sanitizedSize = sanitizeServerTagSizeConfig(body.server_tag_size_config);
+        if (!sanitizedSize) {
+          res.status(400).json({ error: 'server_tag_size_config must be a valid size config object or null.' });
+          return;
+        }
+        updatePayload.server_tag_size_config = sanitizedSize;
+      }
     }
     if ('server_template' in body) {
       updatePayload.server_template =
@@ -3012,6 +4624,102 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
           .eq('id', groupId)
           .select('*')
           .single();
+      }
+
+      // Gracefully strip server_tag_size_config when null on older DBs without Migration 051,
+      // and return an explicit migration error when saving a non-null custom size config.
+      if (
+        updateRes.error &&
+        /server_tag_size_config|schema cache/i.test(String(updateRes.error.message || '')) &&
+        'server_tag_size_config' in updatePayload
+      ) {
+        if (updatePayload.server_tag_size_config !== null) {
+          res.status(503).json({
+            error:
+              'Database Migration 051 is required to save Custom Server Tag sizes. Run supabase/migrations/051_server_tag_size_config.sql in Supabase SQL Editor.',
+            migrationRequired: true,
+          });
+          return;
+        }
+        const fallbackPayload = { ...updatePayload };
+        delete fallbackPayload.server_tag_size_config;
+        updateRes = await supabase
+          .from('conversations')
+          .update(fallbackPayload)
+          .eq('id', groupId)
+          .select('*')
+          .single();
+      }
+
+      // Never fake success when explicitly saving Server Tag color fields without Migration 049 applied
+      if (
+        updateRes.error &&
+        /server_tag_bg_color|server_tag_text_color|schema cache/i.test(
+          String(updateRes.error.message || '')
+        )
+      ) {
+        if ('server_tag_bg_color' in updatePayload || 'server_tag_text_color' in updatePayload) {
+          res.status(503).json({
+            error:
+              'Database Migration 049 is required to save Server Tag background colors. Run supabase/migrations/049_server_tag_colors_and_perf_indexes.sql in Supabase SQL Editor.',
+            migrationRequired: true,
+          });
+          return;
+        }
+      }
+
+      // Never fake success when explicitly saving Server Tag icon fields without Migration 048 applied
+      if (
+        updateRes.error &&
+        /server_tag_icon_key|server_tag_icon_url|schema cache/i.test(String(updateRes.error.message || ''))
+      ) {
+        if ('server_tag_icon_key' in updatePayload || 'server_tag_icon_url' in updatePayload) {
+          res.status(503).json({
+            error:
+              'Database Migration 048 is required to save Server Tag icons. Run supabase/migrations/048_server_tags_official_tags_expressions.sql in Supabase SQL Editor.',
+            migrationRequired: true,
+          });
+          return;
+        }
+      }
+
+      if (
+        updateRes.error &&
+        /invite_banner_url|custom_invite_slug|voice_bitrate_kbps|hd_streaming_enabled|server_tag_badge_pack|schema cache/i.test(
+          String(updateRes.error.message || '')
+        )
+      ) {
+        const m052Keys = [
+          'invite_banner_url',
+          'custom_invite_slug',
+          'voice_bitrate_kbps',
+          'hd_streaming_enabled',
+          'server_tag_badge_pack',
+        ];
+        const explicitNonDefault =
+          (updatePayload.invite_banner_url !== undefined && updatePayload.invite_banner_url !== null) ||
+          (updatePayload.custom_invite_slug !== undefined && updatePayload.custom_invite_slug !== null) ||
+          updatePayload.hd_streaming_enabled === true ||
+          (typeof updatePayload.voice_bitrate_kbps === 'number' && updatePayload.voice_bitrate_kbps > 64) ||
+          (typeof updatePayload.server_tag_badge_pack === 'string' && updatePayload.server_tag_badge_pack !== 'classic');
+        if (explicitNonDefault) {
+          res.status(503).json({
+            error:
+              'Database Migration 052 is required for boosted server perks. Run supabase/migrations/052_server_boost_system.sql in Supabase SQL Editor.',
+            migrationRequired: true,
+          });
+          return;
+        }
+        const fallbackPayload = { ...updatePayload };
+        for (const k of m052Keys) delete fallbackPayload[k];
+        if (Object.keys(fallbackPayload).some((k) => k !== 'updated_at')) {
+          updateRes = await supabase
+            .from('conversations')
+            .update(fallbackPayload)
+            .eq('id', groupId)
+            .select('*')
+            .single();
+        }
       }
 
       if (updateRes.error && isMissingMigration029Error(updateRes.error)) {
@@ -3329,6 +5037,17 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 300) : '';
     const iconEmoji =
       typeof req.body?.icon_emoji === 'string' ? req.body.icon_emoji.trim().slice(0, 300) || null : null;
+    const iconUrl = isSafeHttpUrl(req.body?.icon_url);
+    if ((iconUrl || (iconEmoji && /^https?:\/\//i.test(iconEmoji)))) {
+      const roleEnt = getServerBoostEntitlements(resolveServerActivatedBoostLevel(ctx.group));
+      if (!roleEnt.customRoleIcons) {
+        res.status(403).json({
+          error: 'Custom Role Icons unlock at Server Boost Level 2 (5 boosts).',
+          requiredBoostLevel: 2,
+        });
+        return;
+      }
+    }
     const displaySeparately = Boolean(req.body?.display_separately);
     const allowMention = req.body?.allow_mention !== false;
     const positionVal =
@@ -3355,6 +5074,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       display_separately: displaySeparately,
       allow_mention: allowMention,
       ...(iconEmoji ? { icon_emoji: iconEmoji } : {}),
+      ...(iconUrl ? { icon_url: iconUrl } : {}),
     };
 
     let { data, error } = await supabase
@@ -3363,7 +5083,8 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       .select('*')
       .single();
 
-    if (error && (isMissingMigration028Error(error) || isMissingMigration029Error(error) || isMissingMigration041Error(error))) {
+    if (error && (isMissingMigration028Error(error) || isMissingMigration029Error(error) || isMissingMigration041Error(error) || isMissingMigration053Error(error))) {
+      delete roleInsert.icon_url;
       delete roleInsert.icon_emoji;
       delete roleInsert.display_separately;
       delete roleInsert.allow_mention;
@@ -3459,8 +5180,33 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       updatePayload.color = req.body.color;
     }
     if ('icon_emoji' in (req.body ?? {})) {
-      updatePayload.icon_emoji =
+      const nextRoleIcon =
         typeof req.body.icon_emoji === 'string' ? req.body.icon_emoji.trim().slice(0, 300) || null : null;
+      if (nextRoleIcon && /^https?:\/\//i.test(nextRoleIcon) && nextRoleIcon !== targetRole.icon_emoji && !targetRole.is_booster_role) {
+        const roleEnt = getServerBoostEntitlements(resolveServerActivatedBoostLevel(ctx.group));
+        if (!roleEnt.customRoleIcons) {
+          res.status(403).json({
+            error: 'Custom Role Icons unlock at Server Boost Level 2 (5 boosts).',
+            requiredBoostLevel: 2,
+          });
+          return;
+        }
+      }
+      updatePayload.icon_emoji = nextRoleIcon;
+    }
+    if ('icon_url' in (req.body ?? {})) {
+      const nextIconUrl = isSafeHttpUrl(req.body.icon_url);
+      if (nextIconUrl && nextIconUrl !== targetRole.icon_url && !targetRole.is_booster_role) {
+        const roleEnt = getServerBoostEntitlements(resolveServerActivatedBoostLevel(ctx.group));
+        if (!roleEnt.customRoleIcons) {
+          res.status(403).json({
+            error: 'Custom Role Icons unlock at Server Boost Level 2 (5 boosts).',
+            requiredBoostLevel: 2,
+          });
+          return;
+        }
+      }
+      updatePayload.icon_url = nextIconUrl;
     }
     if (typeof req.body?.display_separately === 'boolean') {
       updatePayload.display_separately = req.body.display_separately;
@@ -3472,11 +5218,22 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       updatePayload.position = Math.max(0, Math.round(req.body.position));
     }
     if (req.body?.permissions && typeof req.body.permissions === 'object') {
-      const nextPerms = normalizePermissions(req.body.permissions, 'member');
-      if (!isCallerOwner && !ctx.permissions.administrator) {
-        nextPerms.administrator = Boolean((targetRole.permissions as Record<string, unknown> | undefined)?.administrator);
+      if (targetRole.is_booster_role) {
+        const badBoosterPerms = extractUnauthorizedBoosterPermissions(req.body.permissions);
+        if (badBoosterPerms.length > 0) {
+          res.status(403).json({
+            error: `Booster roles cannot grant privileged permissions (${badBoosterPerms.join(', ')}).`,
+          });
+          return;
+        }
+        updatePayload.permissions = buildSafeBoosterPermissions(req.body.permissions);
+      } else {
+        const nextPerms = normalizePermissions(req.body.permissions, 'member');
+        if (!isCallerOwner && !ctx.permissions.administrator) {
+          nextPerms.administrator = Boolean((targetRole.permissions as Record<string, unknown> | undefined)?.administrator);
+        }
+        updatePayload.permissions = nextPerms;
       }
-      updatePayload.permissions = nextPerms;
     }
 
     let { data, error } = await supabase
@@ -3486,7 +5243,8 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       .select('*')
       .single();
 
-    if (error && (isMissingMigration028Error(error) || isMissingMigration029Error(error) || isMissingMigration041Error(error))) {
+    if (error && (isMissingMigration028Error(error) || isMissingMigration029Error(error) || isMissingMigration041Error(error) || isMissingMigration053Error(error))) {
+      delete updatePayload.icon_url;
       delete updatePayload.icon_emoji;
       delete updatePayload.display_separately;
       delete updatePayload.allow_mention;
@@ -3511,6 +5269,315 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     });
 
     res.json({ role: data });
+  });
+
+  // 10-booster-icon: Upload cropped custom icon image for 3x Server Booster Role
+  router.post('/:groupId/booster-role/icon', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group || !ctx.member || ctx.isBanned) {
+      res.status(403).json({ error: 'Only server members can customize a booster role.' });
+      return;
+    }
+    const { data: userBoostRows } = await supabase
+      .from('community_boosts')
+      .select('quantity, status')
+      .eq('conversation_id', groupId)
+      .eq('user_id', caller.id);
+    const myBoosts = ((userBoostRows ?? []) as Array<Record<string, any>>)
+      .filter((b) => b.status !== 'removed' && b.status !== 'expired')
+      .reduce((sum, b) => sum + Math.max(1, Number(b.quantity ?? 1)), 0);
+    if (myBoosts < 3) {
+      res.status(403).json({
+        error: `Special Booster Role requires at least 3 active boosts on this server (you have ${myBoosts}).`,
+        requiredBoosts: 3,
+        currentBoosts: myBoosts,
+      });
+      return;
+    }
+
+    const rawDataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+    const commaIdx = rawDataUrl.indexOf(',');
+    if (!rawDataUrl.startsWith('data:image/') || commaIdx <= 0) {
+      res.status(400).json({ error: 'Valid PNG, JPG, or WebP image data is required.' });
+      return;
+    }
+    const header = rawDataUrl.slice(0, commaIdx);
+    const b64 = rawDataUrl.slice(commaIdx + 1).replace(/\s+/g, '');
+    const match = /^data:(image\/(?:png|jpeg|jpg|webp));base64$/i.exec(header);
+    if (!match || !/^[A-Za-z0-9+/=]+$/.test(b64)) {
+      res.status(400).json({ error: 'Only PNG, JPG, or WebP images are supported for booster role icons.' });
+      return;
+    }
+    const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const buf = Buffer.from(b64, 'base64');
+    if (buf.length <= 0 || buf.length > 2 * 1024 * 1024) {
+      res.status(413).json({ error: 'Booster role icon must be 2 MB or smaller.' });
+      return;
+    }
+
+    const ext = mimeType === 'image/webp' ? 'webp' : mimeType === 'image/png' ? 'png' : 'jpg';
+    const objectPath = `booster-role-icons/${groupId}/${caller.id}/icon-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    const bucket = supabase.storage.from('chat-media');
+    const up = await bucket.upload(objectPath, buf, {
+      contentType: mimeType,
+      cacheControl: '86400',
+      upsert: false,
+    });
+    if (up.error) {
+      res.status(500).json({ error: up.error.message || 'Failed to upload booster role icon.' });
+      return;
+    }
+    const signed = await bucket.createSignedUrl(objectPath, 31536000);
+    const iconUrl = signed?.data?.signedUrl || bucket.getPublicUrl(objectPath)?.data?.publicUrl || '';
+    if (!iconUrl) {
+      res.status(500).json({ error: 'Unable to resolve uploaded booster role icon URL.' });
+      return;
+    }
+    res.status(201).json({ iconUrl });
+  });
+
+  // 10-booster-create: Special 3x Server Booster Role creation
+  router.post('/:groupId/booster-role', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group || !ctx.member || ctx.isBanned) {
+      res.status(403).json({ error: 'Only server members can create a custom booster role.' });
+      return;
+    }
+
+    const { data: userBoostRows } = await supabase
+      .from('community_boosts')
+      .select('quantity, status')
+      .eq('conversation_id', groupId)
+      .eq('user_id', caller.id);
+    const myBoosts = ((userBoostRows ?? []) as Array<Record<string, any>>)
+      .filter((b) => b.status !== 'removed' && b.status !== 'expired')
+      .reduce((sum, b) => sum + Math.max(1, Number(b.quantity ?? 1)), 0);
+
+    if (myBoosts < 3) {
+      res.status(403).json({
+        error: `Requires at least 3 active boosts on this server to create a custom Booster Role (currently ${myBoosts}/3).`,
+        requiredBoosts: 3,
+        currentBoosts: myBoosts,
+      });
+      return;
+    }
+
+    const unauthorizedPerms = extractUnauthorizedBoosterPermissions(req.body?.permissions);
+    if (unauthorizedPerms.length > 0) {
+      res.status(403).json({
+        error: `Booster roles cannot grant privileged moderation or admin permissions (${unauthorizedPerms.join(', ')}).`,
+      });
+      return;
+    }
+
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (name.length < 2 || name.length > 32) {
+      res.status(400).json({ error: 'Booster role name must be between 2 and 32 characters.' });
+      return;
+    }
+    const color =
+      typeof req.body?.color === 'string' && /^#[0-9A-Fa-f]{6}$/.test(req.body.color)
+        ? req.body.color.toUpperCase()
+        : '#FFFFFF';
+    const iconEmoji =
+      typeof req.body?.icon_emoji === 'string' ? req.body.icon_emoji.trim().slice(0, 64) || null : null;
+    const iconUrl = isSafeHttpUrl(req.body?.icon_url);
+    const displaySeparately = Boolean(req.body?.display_separately);
+    const allowMention = req.body?.allow_mention !== false;
+    const permissions = buildSafeBoosterPermissions(req.body?.permissions);
+
+    const existingBooster = ctx.roles.find(
+      (r) => Boolean(r.is_booster_role) && String(r.booster_owner_id) === caller.id
+    );
+    if (existingBooster) {
+      res.status(409).json({
+        error: 'You already created a custom Booster Role on this server. Edit your existing Booster Role instead.',
+        roleId: existingBooster.id,
+      });
+      return;
+    }
+
+    const slug = `booster-${caller.id.slice(0, 8)}-${crypto.randomBytes(2).toString('hex')}`;
+    const { data: created, error } = await supabase
+      .from('group_roles')
+      .insert({
+        conversation_id: groupId,
+        name,
+        slug,
+        description: 'Custom 3x Server Booster Role',
+        color,
+        position: 15,
+        is_system: false,
+        is_booster_role: true,
+        booster_owner_id: caller.id,
+        icon_emoji: iconEmoji,
+        icon_url: iconUrl,
+        display_separately: displaySeparately,
+        allow_mention: allowMention,
+        permissions,
+      })
+      .select('*')
+      .single();
+
+    if (error || !created) {
+      res.status(400).json({ error: error?.message || 'Unable to create booster role.' });
+      return;
+    }
+
+    // Assign booster role immediately to the creator member
+    const existingAdditional = Array.isArray(ctx.member.additional_role_ids)
+      ? (ctx.member.additional_role_ids as string[])
+      : [];
+    const nextAdditional = Array.from(new Set([...existingAdditional, String(created.id)]));
+    await supabase
+      .from('conversation_members')
+      .update({
+        additional_role_ids: nextAdditional,
+        ...(ctx.member.custom_role_id ? {} : { custom_role_id: created.id }),
+      })
+      .eq('conversation_id', groupId)
+      .eq('user_id', caller.id);
+
+    await recordAudit(supabase, {
+      conversationId: groupId,
+      actorId: caller.id,
+      action: 'booster_role_created',
+      targetType: 'role',
+      targetId: String(created.id),
+      details: { name, color, myBoosts },
+    });
+
+    res.status(201).json({ role: created, myActiveBoostsOnServer: myBoosts });
+  });
+
+  // 10-booster-update: Update own 3x Server Booster Role
+  router.patch('/:groupId/booster-role/:roleId', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const { groupId, roleId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group || !ctx.member || ctx.isBanned) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+
+    const { data: targetRole } = await supabase
+      .from('group_roles')
+      .select('*')
+      .eq('id', roleId)
+      .eq('conversation_id', groupId)
+      .maybeSingle();
+
+    if (!targetRole || !targetRole.is_booster_role) {
+      res.status(404).json({ error: 'Booster role not found.' });
+      return;
+    }
+    if (String(targetRole.booster_owner_id) !== caller.id) {
+      res.status(403).json({ error: 'Only the booster who owns this role can customize it.' });
+      return;
+    }
+
+    const { data: userBoostRows } = await supabase
+      .from('community_boosts')
+      .select('quantity, status')
+      .eq('conversation_id', groupId)
+      .eq('user_id', caller.id);
+    const myBoosts = ((userBoostRows ?? []) as Array<Record<string, any>>)
+      .filter((b) => b.status !== 'removed' && b.status !== 'expired')
+      .reduce((sum, b) => sum + Math.max(1, Number(b.quantity ?? 1)), 0);
+    if (myBoosts < 3) {
+      res.status(403).json({
+        error: `Editing your Booster Role requires at least 3 active boosts on this server (currently ${myBoosts}/3).`,
+        requiredBoosts: 3,
+        currentBoosts: myBoosts,
+      });
+      return;
+    }
+
+    const unauthorizedPerms = extractUnauthorizedBoosterPermissions(req.body?.permissions);
+    if (unauthorizedPerms.length > 0) {
+      res.status(403).json({
+        error: `Booster roles cannot grant privileged moderation or admin permissions (${unauthorizedPerms.join(', ')}).`,
+      });
+      return;
+    }
+
+    const patch: Record<string, unknown> = {};
+    if (typeof req.body?.name === 'string' && req.body.name.trim().length >= 2) {
+      patch.name = req.body.name.trim().slice(0, 32);
+    }
+    if (typeof req.body?.color === 'string' && /^#[0-9A-Fa-f]{6}$/.test(req.body.color)) {
+      patch.color = req.body.color.toUpperCase();
+    }
+    if ('icon_emoji' in (req.body ?? {})) {
+      patch.icon_emoji =
+        typeof req.body.icon_emoji === 'string' ? req.body.icon_emoji.trim().slice(0, 64) || null : null;
+    }
+    if ('icon_url' in (req.body ?? {})) {
+      patch.icon_url = isSafeHttpUrl(req.body.icon_url);
+    }
+    if (typeof req.body?.display_separately === 'boolean') {
+      patch.display_separately = req.body.display_separately;
+    }
+    if (typeof req.body?.allow_mention === 'boolean') {
+      patch.allow_mention = req.body.allow_mention;
+    }
+    if (req.body?.permissions && typeof req.body.permissions === 'object') {
+      patch.permissions = buildSafeBoosterPermissions(req.body.permissions);
+    }
+
+    const { data: updated, error } = await supabase
+      .from('group_roles')
+      .update(patch)
+      .eq('id', roleId)
+      .select('*')
+      .single();
+
+    if (error || !updated) {
+      res.status(400).json({ error: error?.message || 'Unable to update booster role.' });
+      return;
+    }
+
+    await recordAudit(supabase, {
+      conversationId: groupId,
+      actorId: caller.id,
+      action: 'booster_role_updated',
+      targetType: 'role',
+      targetId: roleId,
+      details: { myBoosts },
+    });
+
+    res.json({ role: updated });
   });
 
   // 10a. Batch Assign Members to a Role (Assign Members screen after Create Role & Edit Role)
@@ -5126,28 +7193,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         return;
       }
 
-      // Prevent duplicate active invite notifications within 15 minutes
-      const duplicateWindowIso = new Date(Date.now() - 15 * 60_000).toISOString();
-      const { data: recentNotif } = await supabase
-        .from('notifications')
-        .select('id')
-        .eq('user_id', friendUserId)
-        .eq('type', 'group_invite')
-        .eq('entity_id', groupId)
-        .eq('is_read', false)
-        .gte('created_at', duplicateWindowIso)
-        .limit(1)
-        .maybeSingle();
-
-      if (recentNotif) {
-        res.status(409).json({
-          error: `An active invite was already sent to ${targetUser.display_name || 'this friend'}.`,
-          duplicate: true,
-        });
-        return;
-      }
-
-      // Ensure an active invite token exists for this server
+      // Ensure an active invite token exists for this server first (needed for duplicate DM check too)
       const nowIso = new Date().toISOString();
       let inviteToken = typeof req.body?.inviteToken === 'string' ? req.body.inviteToken.trim() : '';
       let activeInviteRow: Record<string, any> | null = null;
@@ -5235,24 +7281,110 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         entity_id: groupId,
       };
 
-      let notifRes = await supabase
-        .from('notifications')
-        .insert({ ...notifBase, metadata: notifMetadata })
+      const canonicalInviteUrl = buildCanonicalInviteUrlForServer(inviteToken);
+
+      // Find or create the real 1-on-1 DM conversation so the invite arrives directly in chat!
+      const pairKey = [caller.id, friendUserId].sort().join(':');
+      let dmConvId: string | null = null;
+      const existingDmRes = await supabase
+        .from('conversations')
+        .select('id')
+        .eq('dm_pair_key', pairKey)
+        .maybeSingle();
+
+      if (existingDmRes.data?.id) {
+        dmConvId = String(existingDmRes.data.id);
+      } else {
+        const upsertedDm = await supabase
+          .from('conversations')
+          .upsert(
+            { type: 'dm', dm_pair_key: pairKey, created_by: caller.id, updated_at: nowIso },
+            { onConflict: 'dm_pair_key' }
+          )
+          .select('id')
+          .single();
+        if (upsertedDm.error) {
+          throw upsertedDm.error;
+        }
+        dmConvId = String(upsertedDm.data.id);
+      }
+
+      // Ensure both sender and recipient belong to the DM conversation
+      await supabase
+        .from('conversation_members')
+        .upsert(
+          [
+            { conversation_id: dmConvId, user_id: caller.id, role: 'member' },
+            { conversation_id: dmConvId, user_id: friendUserId, role: 'member' },
+          ],
+          { onConflict: 'conversation_id,user_id', ignoreDuplicates: true }
+        );
+
+      // Prevent duplicate invite messages within 5 minutes for the same token in this DM
+      const dedupeWindowIso = new Date(Date.now() - 5 * 60_000).toISOString();
+      const { data: recentMsg } = await supabase
+        .from('messages')
+        .select('id, content, created_at')
+        .eq('conversation_id', dmConvId)
+        .eq('sender_id', caller.id)
+        .ilike('content', `%${inviteToken}%`)
+        .gte('created_at', dedupeWindowIso)
+        .limit(1)
+        .maybeSingle();
+
+      if (recentMsg) {
+        res.status(409).json({
+          error: `An invitation to ${ctx.group.name || 'this server'} was already sent to ${targetUser.display_name || 'this friend'}.`,
+          duplicate: true,
+          dmConversationId: dmConvId,
+          inviteToken,
+          inviteUrl: canonicalInviteUrl,
+        });
+        return;
+      }
+
+      // Insert the ACTUAL invitation message into public.messages so Realtime delivers it immediately
+      const msgInsert = await supabase
+        .from('messages')
+        .insert({
+          conversation_id: dmConvId,
+          sender_id: caller.id,
+          content: canonicalInviteUrl,
+          message_type: 'text',
+        })
         .select('*')
         .single();
 
+      if (msgInsert.error) {
+        throw msgInsert.error;
+      }
+
+      await supabase
+        .from('conversations')
+        .update({ updated_at: new Date().toISOString() })
+        .eq('id', dmConvId);
+
+      // Best-effort notification & push (never fails the real DM invite delivery)
+      let savedNotif: any = null;
+      const notifRes = await supabase
+        .from('notifications')
+        .insert({ ...notifBase, metadata: { ...notifMetadata, invite_url: canonicalInviteUrl, dm_conversation_id: dmConvId } })
+        .select('*')
+        .maybeSingle();
+
       if (notifRes.error && (notifRes.error.code === '42703' || String(notifRes.error.message || '').includes('metadata'))) {
-        notifRes = await supabase
+        const fbNotif = await supabase
           .from('notifications')
           .insert({
             ...notifBase,
             body: `${notifBase.body} [code:${inviteToken}]`,
           })
           .select('*')
-          .single();
+          .maybeSingle();
+        savedNotif = fbNotif.data ?? null;
+      } else {
+        savedNotif = notifRes.data ?? null;
       }
-
-      if (notifRes.error) throw notifRes.error;
 
       const push = await sendPushToUser(
         supabase,
@@ -5269,11 +7401,13 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
             groupId,
             groupName: String(ctx.group.name || 'Server'),
             inviteToken,
-            notificationId: String(notifRes.data?.id ?? ''),
+            inviteUrl: canonicalInviteUrl,
+            dmConversationId: dmConvId,
+            notificationId: String(savedNotif?.id ?? ''),
           },
         },
         { hasFirebaseAdminCredential: deps.hasFirebaseAdminCredential?.() }
-      );
+      ).catch(() => null);
 
       await recordAudit(supabase, {
         conversationId: groupId,
@@ -5281,13 +7415,16 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         action: 'friend_invited',
         targetType: 'member',
         targetId: friendUserId,
-        details: { inviteToken },
+        details: { inviteToken, dmConversationId: dmConvId, messageId: msgInsert.data?.id ?? null },
       });
 
       res.status(201).json({
         sent: true,
         inviteToken,
-        notification: notifRes.data,
+        inviteUrl: canonicalInviteUrl,
+        dmConversationId: dmConvId,
+        message: msgInsert.data,
+        notification: savedNotif,
         push,
       });
     } catch (err) {
@@ -7471,8 +9608,466 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     });
   });
 
-  // 19. Community Server Boost
-  router.post('/:groupId/boost', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+  // 19. Complete Server Boost Endpoints (Overview, Allocate, Remove, Reallocate, Sequential Activation)
+  router.get('/:groupId/boosts', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group) {
+      res.status(404).json({ error: 'Server not found.' });
+      return;
+    }
+    if (ctx.isBanned || !ctx.member) {
+      res.status(403).json({ error: 'You must be a member to view Server Boosts.' });
+      return;
+    }
+    const startedAt = Date.now();
+    try {
+      const overview = await buildServerBoostOverview(supabase, groupId, caller.id, {
+        group: ctx.group,
+        member: ctx.member,
+        permissions: ctx.permissions,
+      });
+      if (process.env.NODE_ENV !== 'production') {
+        const elapsedMs = Date.now() - startedAt;
+        if (elapsedMs > 200) {
+          console.warn(`[perf][groupsRouter] GET /${groupId}/boosts took ${elapsedMs}ms`);
+        }
+      }
+      res.json(overview);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load Server Boosts.' });
+    }
+  });
+
+  const handleAllocateBoost = async (req: GroupsAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group) {
+      res.status(404).json({ error: 'Server not found.' });
+      return;
+    }
+    if (ctx.isBanned || !ctx.member) {
+      res.status(403).json({ error: 'You must be a member to boost this community.' });
+      return;
+    }
+
+    const rate = checkSlidingRateLimit(`boost:${caller.id}:${groupId}`, 10, 60_000);
+    if (!rate.allowed) {
+      res.status(429).json({ error: `Boost limit reached. Retry in ${rate.retryAfterSec}s.` });
+      return;
+    }
+
+    const quantity =
+      typeof req.body?.quantity === 'number' && Number.isFinite(req.body.quantity)
+        ? Math.max(1, Math.min(25, Math.floor(req.body.quantity)))
+        : 1;
+    const idempotencyKey =
+      typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+        ? req.body.idempotencyKey.trim().slice(0, 128)
+        : null;
+
+    try {
+      const result = await allocateBoostsToServerCore({
+        supabase,
+        userId: caller.id,
+        groupId,
+        quantity,
+        idempotencyKey,
+      });
+
+      if (!result.alreadyProcessed && ctx.group.system_boost_messages !== false) {
+        const boostMsgPayload: Record<string, unknown> = {
+          conversation_id: groupId,
+          sender_id: caller.id,
+          content: `Boosted the server with +${quantity} boost${quantity > 1 ? 's' : ''}! (Total: ${result.serverBoostCount} boosts · Eligible Level ${result.eligibleLevel})`,
+          message_type: 'system',
+        };
+        if (ctx.group.system_channel_id) {
+          boostMsgPayload.channel_id = ctx.group.system_channel_id;
+        }
+        await supabase.from('messages').insert(boostMsgPayload).then(() => undefined, () => undefined);
+      }
+
+      if (!result.alreadyProcessed) {
+        await recordAudit(supabase, {
+          conversationId: groupId,
+          actorId: caller.id,
+          action: 'community_boosted',
+          targetType: 'boost',
+          targetId: groupId,
+          details: {
+            quantity,
+            boostCount: result.serverBoostCount,
+            eligibleLevel: result.eligibleLevel,
+          },
+        });
+      }
+
+      const refreshedCtx = await getGroupContext(supabase, groupId, caller.id);
+      const overview = await buildServerBoostOverview(supabase, groupId, caller.id, {
+        group: refreshedCtx.group ?? ctx.group,
+        member: refreshedCtx.member ?? ctx.member,
+        permissions: refreshedCtx.permissions,
+      });
+
+      res.status(result.alreadyProcessed ? 200 : 201).json({
+        ...overview,
+        boost_count: overview.boostCount,
+        boost_level: overview.eligibleLevel,
+        activated_boost_level: overview.activatedLevel,
+        alreadyProcessed: result.alreadyProcessed,
+      });
+    } catch (err) {
+      const status = (err as { status?: number })?.status ?? 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to allocate boosts.' });
+    }
+  };
+
+  router.post('/:groupId/boost/allocate', deps.authMiddleware, handleAllocateBoost);
+  router.post('/:groupId/boosts/allocate', deps.authMiddleware, handleAllocateBoost);
+  router.post('/:groupId/boost', deps.authMiddleware, handleAllocateBoost);
+
+  // Atomic one-step Boost A Server flow: supports free credit (0 coins) or 10,000 coins per boost
+  router.post('/:groupId/boosts/quick', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group) {
+      res.status(404).json({ error: 'Server not found.' });
+      return;
+    }
+    if (ctx.isBanned || !ctx.member) {
+      res.status(403).json({ error: 'You must join this server before boosting it.' });
+      return;
+    }
+
+    const rate = checkSlidingRateLimit(`boost-quick:${caller.id}`, 12, 60_000);
+    if (!rate.allowed) {
+      res.status(429).json({ error: `Rate limit reached. Retry in ${rate.retryAfterSec}s.` });
+      return;
+    }
+
+    const quantity =
+      typeof req.body?.quantity === 'number' && Number.isFinite(req.body.quantity)
+        ? Math.max(1, Math.min(10, Math.floor(req.body.quantity)))
+        : 1;
+    const paymentSource: 'credit' | 'coins' = req.body?.paymentSource === 'coins' ? 'coins' : 'credit';
+    const idempotencyKey =
+      typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+        ? req.body.idempotencyKey.trim().slice(0, 128)
+        : null;
+
+    try {
+      const wallet = await syncAndFetchBoostWallet(supabase, caller.id);
+      let coinsCharged = 0;
+
+      if (paymentSource === 'coins') {
+        const totalCost = quantity * BOOST_ACQUIRE_COIN_COST;
+        if (wallet.coinBalance < totalCost) {
+          res.status(400).json({
+            error: `Insufficient FLICK Coins. Boosting requires ${totalCost.toLocaleString()} coins (you have ${wallet.coinBalance.toLocaleString()}).`,
+          });
+          return;
+        }
+        // Step 1: Acquire boost atomically via boost_acquire_with_coins RPC (deducts only in DB transaction)
+        const acquireKey = idempotencyKey ? `${idempotencyKey}:acq` : null;
+        if (typeof (supabase as { rpc?: unknown }).rpc === 'function') {
+          const acqRes = await (supabase as any).rpc('boost_acquire_with_coins', {
+            p_user_id: caller.id,
+            p_quantity: quantity,
+            p_coin_cost_per_boost: BOOST_ACQUIRE_COIN_COST,
+            p_idempotency_key: acquireKey,
+          });
+          if (acqRes.error) {
+            res.status(400).json({ error: String(acqRes.error.message || 'Coin purchase failed.') });
+            return;
+          }
+          coinsCharged = totalCost;
+        } else {
+          res.status(503).json({ error: 'Boost purchase RPC unavailable.' });
+          return;
+        }
+      } else {
+        if (wallet.available < quantity) {
+          res.status(400).json({
+            error: `Not enough free boost credits (need ${quantity}, available ${wallet.available}). You can boost using ${BOOST_ACQUIRE_COIN_COST.toLocaleString()} coins instead.`,
+          });
+          return;
+        }
+      }
+
+      // Step 2: Allocate onto the server
+      const result = await allocateBoostsToServerCore({
+        supabase,
+        userId: caller.id,
+        groupId,
+        quantity,
+        idempotencyKey: idempotencyKey ? `${idempotencyKey}:alloc` : null,
+      });
+
+      if (!result.alreadyProcessed && ctx.group.system_boost_messages !== false) {
+        const boostMsgPayload: Record<string, unknown> = {
+          conversation_id: groupId,
+          sender_id: caller.id,
+          content: `Boosted the server with +${quantity} boost${quantity > 1 ? 's' : ''}! (Total: ${result.serverBoostCount} boosts · Eligible Level ${result.eligibleLevel})`,
+          message_type: 'system',
+        };
+        if (ctx.group.system_channel_id) {
+          boostMsgPayload.channel_id = ctx.group.system_channel_id;
+        }
+        await supabase.from('messages').insert(boostMsgPayload).then(() => undefined, () => undefined);
+      }
+
+      if (!result.alreadyProcessed) {
+        await recordAudit(supabase, {
+          conversationId: groupId,
+          actorId: caller.id,
+          action: 'community_boosted',
+          targetType: 'boost',
+          targetId: groupId,
+          details: {
+            quantity,
+            paymentSource,
+            coinsCharged,
+            boostCount: result.serverBoostCount,
+            eligibleLevel: result.eligibleLevel,
+          },
+        });
+      }
+
+      const refreshedCtx = await getGroupContext(supabase, groupId, caller.id);
+      const overview = await buildServerBoostOverview(supabase, groupId, caller.id, {
+        group: refreshedCtx.group ?? ctx.group,
+        member: refreshedCtx.member ?? ctx.member,
+        permissions: refreshedCtx.permissions,
+      });
+
+      res.status(result.alreadyProcessed ? 200 : 201).json({
+        ...overview,
+        paymentSource,
+        coinsCharged,
+        alreadyProcessed: result.alreadyProcessed,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to boost server.' });
+    }
+  });
+
+  const handleRemoveBoost = async (req: GroupsAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group || ctx.isBanned || !ctx.member) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+
+    const quantity =
+      typeof req.body?.quantity === 'number' && Number.isFinite(req.body.quantity)
+        ? Math.max(1, Math.min(25, Math.floor(req.body.quantity)))
+        : 1;
+    const idempotencyKey =
+      typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+        ? req.body.idempotencyKey.trim().slice(0, 128)
+        : null;
+
+    try {
+      const result = await removeBoostsFromServerCore({
+        supabase,
+        userId: caller.id,
+        groupId,
+        quantity,
+        idempotencyKey,
+      });
+
+      if (!result.alreadyProcessed) {
+        await recordAudit(supabase, {
+          conversationId: groupId,
+          actorId: caller.id,
+          action: 'community_boost_removed',
+          targetType: 'boost',
+          targetId: groupId,
+          details: {
+            quantity,
+            boostCount: result.serverBoostCount,
+            eligibleLevel: result.eligibleLevel,
+            activatedLevel: result.activatedLevel,
+          },
+        });
+      }
+
+      const refreshedCtx = await getGroupContext(supabase, groupId, caller.id);
+      const overview = await buildServerBoostOverview(supabase, groupId, caller.id, {
+        group: refreshedCtx.group ?? ctx.group,
+        member: refreshedCtx.member ?? ctx.member,
+        permissions: refreshedCtx.permissions,
+      });
+
+      res.json({
+        ...overview,
+        alreadyProcessed: result.alreadyProcessed,
+      });
+    } catch (err) {
+      const status = (err as { status?: number })?.status ?? 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to remove boosts.' });
+    }
+  };
+  router.post('/:groupId/boost/remove', deps.authMiddleware, handleRemoveBoost);
+  router.post('/:groupId/boosts/remove', deps.authMiddleware, handleRemoveBoost);
+
+  const handleReallocateBoost = async (req: GroupsAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const targetGroupId = req.params.groupId;
+    const sourceGroupId = typeof req.body?.sourceGroupId === 'string' ? req.body.sourceGroupId.trim() : '';
+    const quantity =
+      typeof req.body?.quantity === 'number' && Number.isFinite(req.body.quantity)
+        ? Math.max(1, Math.min(25, Math.floor(req.body.quantity)))
+        : 1;
+    const baseKey =
+      typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+        ? req.body.idempotencyKey.trim().slice(0, 100)
+        : null;
+
+    if (!sourceGroupId || sourceGroupId === targetGroupId) {
+      res.status(400).json({ error: 'Select a different source server to reallocate boosts from.' });
+      return;
+    }
+
+    const [sourceCtx, targetCtx] = await Promise.all([
+      getGroupContext(supabase, sourceGroupId, caller.id),
+      getGroupContext(supabase, targetGroupId, caller.id),
+    ]);
+
+    if (!sourceCtx.group || !sourceCtx.member) {
+      res.status(403).json({ error: 'You do not have active membership in the source server.' });
+      return;
+    }
+    if (!targetCtx.group || targetCtx.isBanned || !targetCtx.member) {
+      res.status(403).json({ error: 'You must be a member of the target server to reallocate boosts here.' });
+      return;
+    }
+
+    try {
+      const removeRes = await removeBoostsFromServerCore({
+        supabase,
+        userId: caller.id,
+        groupId: sourceGroupId,
+        quantity,
+        idempotencyKey: baseKey ? `${baseKey}:out` : null,
+      });
+
+      let allocateRes;
+      try {
+        allocateRes = await allocateBoostsToServerCore({
+          supabase,
+          userId: caller.id,
+          groupId: targetGroupId,
+          quantity,
+          idempotencyKey: baseKey ? `${baseKey}:in` : null,
+        });
+      } catch (allocErr) {
+        // Attempt rollback back into source server
+        await allocateBoostsToServerCore({
+          supabase,
+          userId: caller.id,
+          groupId: sourceGroupId,
+          quantity,
+          idempotencyKey: baseKey ? `${baseKey}:rollback` : null,
+        }).catch(() => undefined);
+        throw allocErr;
+      }
+
+      if (!allocateRes.alreadyProcessed) {
+        await Promise.all([
+          recordAudit(supabase, {
+            conversationId: sourceGroupId,
+            actorId: caller.id,
+            action: 'community_boost_reallocated_out',
+            targetType: 'boost',
+            targetId: targetGroupId,
+            details: { quantity, remainingBoosts: removeRes.serverBoostCount },
+          }),
+          recordAudit(supabase, {
+            conversationId: targetGroupId,
+            actorId: caller.id,
+            action: 'community_boost_reallocated_in',
+            targetType: 'boost',
+            targetId: sourceGroupId,
+            details: { quantity, newBoostCount: allocateRes.serverBoostCount },
+          }),
+        ]);
+      }
+
+      const refreshedTarget = await getGroupContext(supabase, targetGroupId, caller.id);
+      const overview = await buildServerBoostOverview(supabase, targetGroupId, caller.id, {
+        group: refreshedTarget.group ?? targetCtx.group,
+        member: refreshedTarget.member ?? targetCtx.member,
+        permissions: refreshedTarget.permissions,
+      });
+
+      res.json({
+        ...overview,
+        sourceUpdate: removeRes,
+        targetUpdate: allocateRes,
+        alreadyProcessed: allocateRes.alreadyProcessed,
+      });
+    } catch (err) {
+      const status = (err as { status?: number })?.status ?? 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to reallocate boosts.' });
+    }
+  };
+  router.post('/:groupId/boost/reallocate', deps.authMiddleware, handleReallocateBoost);
+  router.post('/:groupId/boosts/reallocate', deps.authMiddleware, handleReallocateBoost);
+
+  const handleActivateBoostLevel = async (req: GroupsAuthenticatedRequest, res: Response) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
       res.status(503).json({ error: 'Database service unavailable.' });
@@ -7486,74 +10081,402 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
     const groupId = req.params.groupId;
     const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group) {
+      res.status(404).json({ error: 'Server not found.' });
+      return;
+    }
+    if (ctx.isBanned || !ctx.member) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+
+    const canActivate =
+      ctx.group.created_by === caller.id ||
+      ctx.member.role === 'owner' ||
+      ctx.member.role === 'admin' ||
+      Boolean(
+        ctx.permissions.administrator ||
+          ctx.permissions.manage_community ||
+          ctx.permissions.manage_group_settings
+      );
+    if (!canActivate) {
+      res.status(403).json({
+        error: 'Only the server owner or authorized admins can activate Server Boost levels.',
+      });
+      return;
+    }
+
+    const targetLevel = Number(req.body?.level) as TargetBoostLevelNumber;
+    if (targetLevel !== 1 && targetLevel !== 2 && targetLevel !== 3) {
+      res.status(400).json({ error: 'Target boost level must be 1, 2, or 3.' });
+      return;
+    }
+    const idempotencyKey =
+      typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+        ? req.body.idempotencyKey.trim().slice(0, 128)
+        : null;
+
+    try {
+      // Pre-validate sequential unlock & active boosts cleanly
+      const boostsRes = await supabase
+        .from('community_boosts')
+        .select('id, quantity, status')
+        .eq('conversation_id', groupId)
+        .limit(5000);
+      const activeCount = !boostsRes.error
+        ? computeActiveBoostCountFromRows((boostsRes.data ?? []) as Array<Record<string, any>>)
+        : Math.max(0, Number(ctx.group.boost_count ?? 0));
+      const currentActivated = resolveServerActivatedBoostLevel({
+        ...ctx.group,
+        boost_count: activeCount,
+      });
+
+      const gateCheck = canActivateBoostLevel(targetLevel, activeCount, currentActivated);
+      if (!gateCheck.ok) {
+        if (gateCheck.code === 'ALREADY_ACTIVATED') {
+          const overview = await buildServerBoostOverview(supabase, groupId, caller.id, {
+            group: ctx.group,
+            member: ctx.member,
+            permissions: ctx.permissions,
+          });
+          res.json({ ...overview, alreadyActivated: true });
+          return;
+        }
+        res.status(400).json({ error: gateCheck.message, code: gateCheck.code });
+        return;
+      }
+
+      let usedFallback = true;
+      if (typeof (supabase as { rpc?: unknown }).rpc === 'function') {
+        const rpcRes = await (supabase as any).rpc('boost_activate_server_level', {
+          p_user_id: caller.id,
+          p_conversation_id: groupId,
+          p_target_level: targetLevel,
+          p_idempotency_key: idempotencyKey,
+        });
+        if (!rpcRes.error) {
+          usedFallback = false;
+        } else if (!isMissingMigration052Error(rpcRes.error)) {
+          res.status(400).json({ error: String(rpcRes.error.message || 'Unable to activate boost level.') });
+          return;
+        }
+      }
+
+      if (usedFallback) {
+        const nextBitrate = targetLevel === 3 ? 384 : targetLevel === 2 ? 256 : 128;
+        const hdStreaming = targetLevel >= 2 ? true : Boolean(ctx.group.hd_streaming_enabled);
+        const upd = await supabase
+          .from('conversations')
+          .update({
+            boost_count: activeCount,
+            boost_level: computeBoostLevelFromCount(activeCount),
+            activated_boost_level: targetLevel,
+            voice_bitrate_kbps: nextBitrate,
+            hd_streaming_enabled: hdStreaming,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', groupId);
+        if (upd.error) {
+          res.status(400).json({ error: upd.error.message });
+          return;
+        }
+
+        await supabase
+          .from('boost_level_activations')
+          .upsert(
+            {
+              conversation_id: groupId,
+              level: targetLevel,
+              activated_by: caller.id,
+              status: 'active',
+              activated_at: new Date().toISOString(),
+              deactivated_at: null,
+            },
+            { onConflict: 'conversation_id,level' }
+          )
+          .then(() => undefined, () => undefined);
+
+        const wallet = await syncAndFetchBoostWallet(supabase, caller.id);
+        if (wallet.schemaReady) {
+          await supabase
+            .from('boost_transactions')
+            .insert({
+              user_id: caller.id,
+              conversation_id: groupId,
+              tx_type: 'level_activate',
+              boost_delta: 0,
+              balance_available_after: wallet.available,
+              balance_spent_after: wallet.spent,
+              balance_total_after: wallet.total,
+              level_affected: targetLevel,
+              idempotency_key: idempotencyKey,
+              metadata: { activated_level: targetLevel, boost_count: activeCount },
+            })
+            .then(() => undefined, () => undefined);
+        }
+      }
+
+      if (ctx.group.system_boost_messages !== false) {
+        const msgPayload: Record<string, unknown> = {
+          conversation_id: groupId,
+          sender_id: caller.id,
+          content: `Server Boost Level ${targetLevel} activated! New server perks are now live.`,
+          message_type: 'system',
+        };
+        if (ctx.group.system_channel_id) msgPayload.channel_id = ctx.group.system_channel_id;
+        await supabase.from('messages').insert(msgPayload).then(() => undefined, () => undefined);
+      }
+
+      await recordAudit(supabase, {
+        conversationId: groupId,
+        actorId: caller.id,
+        action: 'boost_level_activated',
+        targetType: 'group',
+        targetId: groupId,
+        details: { level: targetLevel, activeBoostCount: activeCount },
+      });
+
+      const refreshedCtx = await getGroupContext(supabase, groupId, caller.id);
+      const overview = await buildServerBoostOverview(supabase, groupId, caller.id, {
+        group: refreshedCtx.group ?? ctx.group,
+        member: refreshedCtx.member ?? ctx.member,
+        permissions: refreshedCtx.permissions,
+      });
+
+      res.json({
+        ...overview,
+        activatedLevel: targetLevel,
+        alreadyActivated: false,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to activate boost level.' });
+    }
+  };
+  router.post('/:groupId/boost/activate-level', deps.authMiddleware, handleActivateBoostLevel);
+  router.post('/:groupId/boosts/activate', deps.authMiddleware, handleActivateBoostLevel);
+
+  // 19b. Community Soundboard (8 base / 24 L1 / 36 L2 / 48 L3 slots)
+  router.get('/:groupId/soundboard', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
     if (!ctx.group || ctx.isBanned || !ctx.member) {
-      res.status(403).json({ error: 'You must be a member to boost this community.' });
+      res.status(403).json({ error: 'Forbidden.' });
       return;
     }
 
-    const rate = checkSlidingRateLimit(`boost:${caller.id}:${groupId}`, 5, 60_000);
-    if (!rate.allowed) {
-      res.status(429).json({ error: `Boost limit reached. Retry in ${rate.retryAfterSec}s.` });
+    const { data, error } = await supabase
+      .from('community_soundboard')
+      .select('*')
+      .eq('conversation_id', groupId)
+      .order('created_at', { ascending: false })
+      .limit(64);
+    if (error) {
+      if (isMissingMigration052Error(error) || isMissingMigration027Error(error)) {
+        res.json({ sounds: [], entitlements: getServerBoostEntitlements(resolveServerActivatedBoostLevel(ctx.group)) });
+        return;
+      }
+      res.status(400).json({ error: error.message });
       return;
     }
 
-    const tier = typeof req.body?.tier === 'number' ? Math.max(1, Math.min(3, Math.round(req.body.tier))) : 1;
+    const rows = (data ?? []) as Array<Record<string, any>>;
+    const signed = await resolveChatMediaAssetUrlsBatch(
+      supabase,
+      rows.map((r) => r.audio_url)
+    );
+    res.json({
+      sounds: rows.map((r) => ({
+        ...r,
+        audio_url: signed.get(String(r.audio_url || '').trim()) || r.audio_url,
+      })),
+      entitlements: getServerBoostEntitlements(resolveServerActivatedBoostLevel(ctx.group)),
+    });
+  });
+
+  router.post('/:groupId/soundboard/upload', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (
+      !ctx.group ||
+      (!ctx.permissions.manage_community &&
+        !ctx.permissions.edit_group_info &&
+        !ctx.permissions.manage_voice_rooms &&
+        !ctx.permissions.administrator)
+    ) {
+      res.status(403).json({ error: 'Forbidden: missing permission to manage soundboard clips.' });
+      return;
+    }
+
+    const entitlements = getServerBoostEntitlements(resolveServerActivatedBoostLevel(ctx.group));
+    const existingRes = await supabase
+      .from('community_soundboard')
+      .select('id')
+      .eq('conversation_id', groupId);
+    if (existingRes.error) {
+      res.status(isMissingMigration052Error(existingRes.error) ? 503 : 400).json({
+        error: isMissingMigration052Error(existingRes.error)
+          ? 'Soundboard requires Migration 052 in Supabase SQL Editor.'
+          : existingRes.error.message,
+      });
+      return;
+    }
+    const currentCount = (existingRes.data ?? []).length;
+    if (currentCount >= entitlements.maxSoundboardSlots) {
+      res.status(403).json({
+        error: `Soundboard slot limit reached (${currentCount}/${entitlements.maxSoundboardSlots}). Boost this server to unlock up to 48 slots.`,
+        limit: entitlements.maxSoundboardSlots,
+        used: currentCount,
+      });
+      return;
+    }
+
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 32) : '';
+    const emoji = typeof req.body?.emoji === 'string' && req.body.emoji.trim() ? req.body.emoji.trim().slice(0, 8) : '🔊';
+    const rawDataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+    const durationSeconds =
+      typeof req.body?.durationSeconds === 'number' && Number.isFinite(req.body.durationSeconds)
+        ? Math.max(1, Math.min(10, Math.round(req.body.durationSeconds)))
+        : 3;
+    const volume =
+      typeof req.body?.volume === 'number' && Number.isFinite(req.body.volume)
+        ? Math.max(10, Math.min(100, Math.round(req.body.volume)))
+        : 80;
+
+    const commaIdx = rawDataUrl.indexOf(',');
+    if (name.length < 2 || !rawDataUrl.startsWith('data:audio/') || commaIdx <= 0) {
+      res.status(400).json({ error: 'Sound name (2+ chars) and valid MP3/WAV/OGG/WebM audio data are required.' });
+      return;
+    }
+    const header = rawDataUrl.slice(0, commaIdx);
+    const b64 = rawDataUrl.slice(commaIdx + 1).replace(/\s+/g, '');
+    const match = /^data:(audio\/(?:mpeg|mp3|wav|x-wav|ogg|webm|mp4));base64$/i.exec(header);
+    if (!match || !/^[A-Za-z0-9+/=]+$/.test(b64)) {
+      res.status(400).json({ error: 'Supported audio formats: MP3, WAV, OGG, WebM, M4A.' });
+      return;
+    }
+    const mimeType = match[1].toLowerCase();
+    const audioBuf = Buffer.from(b64, 'base64');
+    if (audioBuf.length <= 0 || audioBuf.length > 3 * 1024 * 1024) {
+      res.status(413).json({ error: 'Soundboard clip must be 3 MB or smaller.' });
+      return;
+    }
+
+    const ext = mimeType.includes('wav')
+      ? 'wav'
+      : mimeType.includes('ogg')
+      ? 'ogg'
+      : mimeType.includes('webm')
+      ? 'webm'
+      : mimeType.includes('mp4')
+      ? 'm4a'
+      : 'mp3';
+    const objectPath = `soundboard/${groupId}/clip-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    const bucket = supabase.storage.from('chat-media');
+    const up = await bucket.upload(objectPath, audioBuf, {
+      contentType: mimeType,
+      cacheControl: '86400',
+      upsert: false,
+    });
+    if (up.error) {
+      res.status(500).json({ error: up.error.message || 'Failed to upload soundboard clip.' });
+      return;
+    }
+
+    const signed = await bucket.createSignedUrl(objectPath, 31536000);
+    const audioUrl = signed?.data?.signedUrl || bucket.getPublicUrl(objectPath)?.data?.publicUrl || '';
+    if (!audioUrl) {
+      await bucket.remove([objectPath]).catch(() => {});
+      res.status(500).json({ error: 'Unable to resolve soundboard audio URL.' });
+      return;
+    }
+
     const ins = await supabase
-      .from('community_boosts')
+      .from('community_soundboard')
       .insert({
         conversation_id: groupId,
-        user_id: caller.id,
+        created_by: caller.id,
+        name,
+        emoji,
+        audio_url: audioUrl,
+        mime_type: mimeType,
+        duration_seconds: durationSeconds,
+        volume,
       })
       .select('*')
       .single();
 
     if (ins.error) {
-      res.status(isMissingMigration027Error(ins.error) ? 503 : 400).json({
-        error: isMissingMigration027Error(ins.error)
-          ? 'Server Boosts require Migration 027 in Supabase SQL Editor.'
-          : ins.error.message,
-      });
+      await bucket.remove([objectPath]).catch(() => {});
+      res.status(400).json({ error: ins.error.message });
       return;
     }
-
-    const { count } = await supabase
-      .from('community_boosts')
-      .select('id', { count: 'exact', head: true })
-      .eq('conversation_id', groupId);
-
-    const boostCount = typeof count === 'number' ? count : 1;
-    const boostLevel = computeBoostLevel(boostCount);
-
-    const boostConvRes = await supabase
-      .from('conversations')
-      .update({ boost_count: boostCount, boost_level: boostLevel, updated_at: new Date().toISOString() })
-      .eq('id', groupId);
-    if (boostConvRes.error) {
-      const msg =
-        boostConvRes.error.code === '42501'
-          ? 'Database permission trigger blocked updating boost progress. Apply supabase/migrations/030_group_permissions_and_sb_secret_fix.sql in Supabase SQL Editor and retry.'
-          : boostConvRes.error.message;
-      res.status(boostConvRes.error.code === '42501' ? 403 : 500).json({ error: msg });
-      return;
-    }
-
-    await supabase.from('messages').insert({
-      conversation_id: groupId,
-      sender_id: caller.id,
-      content: `Boosted the community! (Level ${boostLevel} • ${boostCount} total boosts)`,
-      message_type: 'system',
-    });
 
     await recordAudit(supabase, {
       conversationId: groupId,
       actorId: caller.id,
-      action: 'community_boosted',
-      targetType: 'boost',
-      targetId: ins.data.id,
-      details: { boostCount, boostLevel },
+      action: 'soundboard_clip_uploaded',
+      targetType: 'soundboard',
+      targetId: String(ins.data.id),
+      details: { name, emoji },
     });
 
-    res.status(201).json({ boost: ins.data, boost_count: boostCount, boost_level: boostLevel });
+    res.status(201).json({ sound: ins.data });
+  });
+
+  router.delete('/:groupId/soundboard/:soundId', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const { groupId, soundId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (
+      !ctx.group ||
+      (!ctx.permissions.manage_community &&
+        !ctx.permissions.edit_group_info &&
+        !ctx.permissions.manage_voice_rooms &&
+        !ctx.permissions.administrator)
+    ) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+
+    const { error } = await supabase
+      .from('community_soundboard')
+      .delete()
+      .eq('id', soundId)
+      .eq('conversation_id', groupId);
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    res.json({ deleted: true });
   });
 
   // 20. Community Expressions (Custom Emoji / Stickers / Icons)
@@ -7583,6 +10506,32 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     if (!name || !mediaUrl) {
       res.status(400).json({ error: 'Valid name and safe image URL are required.' });
       return;
+    }
+
+    const exprEnt = getServerBoostEntitlements(resolveServerActivatedBoostLevel(ctx.group));
+    if (kind === 'icon' && isAnimatedGifUrl(mediaUrl) && !exprEnt.animatedServerIcon) {
+      res.status(403).json({
+        error: 'Animated Server Icon unlocks at Server Boost Level 1 (2 boosts).',
+        requiredBoostLevel: 1,
+      });
+      return;
+    }
+    if (kind === 'emoji' || kind === 'sticker') {
+      const existingKindRes = await supabase
+        .from('community_expressions')
+        .select('id')
+        .eq('conversation_id', groupId)
+        .eq('kind', kind);
+      const usedCount = existingKindRes.error ? 0 : (existingKindRes.data ?? []).length;
+      const maxSlots = kind === 'sticker' ? exprEnt.maxStickerSlots : exprEnt.maxEmojiSlots;
+      if (usedCount >= maxSlots) {
+        res.status(403).json({
+          error: `${kind === 'sticker' ? 'Sticker' : 'Emoji'} slot limit reached (${usedCount}/${maxSlots}). Boost this server to unlock more slots.`,
+          used: usedCount,
+          limit: maxSlots,
+        });
+        return;
+      }
     }
 
     const { data, error } = await supabase
@@ -7628,21 +10577,56 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     const kind =
       req.body?.kind === 'sticker' || req.body?.kind === 'icon' ? req.body.kind : 'emoji';
     const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    const cleanName = rawName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
-    const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+    const cleanName = rawName.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 32);
+    const rawDataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
 
-    if (!cleanName || !dataUrl.startsWith('data:image/')) {
+    if (!cleanName || !rawDataUrl.startsWith('data:image/')) {
       res.status(400).json({ error: 'Valid name and image file data are required.' });
       return;
     }
 
-    const match = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
-    if (!match) {
+    const commaIdx = rawDataUrl.indexOf(',');
+    if (commaIdx <= 0) {
+      res.status(400).json({ error: 'Malformed image data URL.' });
+      return;
+    }
+    const header = rawDataUrl.slice(0, commaIdx);
+    const base64Body = rawDataUrl.slice(commaIdx + 1).replace(/\s+/g, '');
+    const match = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64$/i.exec(header);
+    if (!match || !/^[A-Za-z0-9+/=]+$/.test(base64Body)) {
       res.status(400).json({ error: 'Only PNG, JPG, WEBP, or GIF images are allowed.' });
       return;
     }
-    const mimeType = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
-    const fileBuf = Buffer.from(match[2], 'base64');
+    const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const isAnimated = mimeType === 'image/gif';
+
+    const exprEnt = getServerBoostEntitlements(resolveServerActivatedBoostLevel(ctx.group));
+    if (kind === 'icon' && isAnimated && !exprEnt.animatedServerIcon) {
+      res.status(403).json({
+        error: 'Animated Server Icon unlocks at Server Boost Level 1 (2 boosts).',
+        requiredBoostLevel: 1,
+      });
+      return;
+    }
+    if (kind === 'emoji' || kind === 'sticker') {
+      const existingKindRes = await supabase
+        .from('community_expressions')
+        .select('id')
+        .eq('conversation_id', groupId)
+        .eq('kind', kind);
+      const usedCount = existingKindRes.error ? 0 : (existingKindRes.data ?? []).length;
+      const maxSlots = kind === 'sticker' ? exprEnt.maxStickerSlots : exprEnt.maxEmojiSlots;
+      if (usedCount >= maxSlots) {
+        res.status(403).json({
+          error: `${kind === 'sticker' ? 'Sticker' : 'Emoji'} slot limit reached (${usedCount}/${maxSlots}). Boost this server to unlock more slots.`,
+          used: usedCount,
+          limit: maxSlots,
+        });
+        return;
+      }
+    }
+
+    const fileBuf = Buffer.from(base64Body, 'base64');
     const maxBytes = kind === 'sticker' ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
     if (fileBuf.length <= 0 || fileBuf.length > maxBytes) {
       res.status(413).json({ error: `Image must be ${kind === 'sticker' ? '4 MB' : '2 MB'} or smaller.` });
@@ -7659,34 +10643,129 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     });
 
     if (uploadRes.error) {
-      res.status(500).json({ error: uploadRes.error.message || 'Failed to upload image.' });
+      res.status(500).json({ error: uploadRes.error.message || 'Failed to upload image to storage bucket chat-media.' });
       return;
     }
 
-    let finalUrl = bucket.getPublicUrl(objectPath)?.data?.publicUrl || '';
-    if (!finalUrl) {
-      const signed = await bucket.createSignedUrl(objectPath, 31536000);
-      finalUrl = signed.data?.signedUrl || '';
+    // Always prefer a signed URL so assets render identically whether chat-media is PUBLIC or PRIVATE
+    let finalUrl = '';
+    const signed = await bucket.createSignedUrl(objectPath, 31536000);
+    if (signed?.data?.signedUrl) {
+      finalUrl = signed.data.signedUrl;
+    } else {
+      finalUrl = bucket.getPublicUrl(objectPath)?.data?.publicUrl || '';
     }
     if (!finalUrl) {
       res.status(500).json({ error: 'Unable to resolve uploaded expression URL.' });
       return;
     }
 
-    const { data, error } = await supabase
+    const parseOptionalImage = (raw: unknown, allowGif: boolean, maxSizeBytes: number) => {
+      if (typeof raw !== 'string' || !raw.trim().startsWith('data:image/')) return null;
+      const trimmed = raw.trim();
+      const cIdx = trimmed.indexOf(',');
+      if (cIdx <= 0) return null;
+      const h = trimmed.slice(0, cIdx);
+      const b64 = trimmed.slice(cIdx + 1).replace(/\s+/g, '');
+      const re = allowGif
+        ? /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64$/i
+        : /^data:(image\/(?:png|jpeg|jpg|webp));base64$/i;
+      const m = re.exec(h);
+      if (!m || !/^[A-Za-z0-9+/=]+$/.test(b64)) return null;
+      const mt = m[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : m[1].toLowerCase();
+      const buf = Buffer.from(b64, 'base64');
+      if (buf.length <= 0 || buf.length > maxSizeBytes) return null;
+      const e = mt === 'image/gif' ? 'gif' : mt === 'image/webp' ? 'webp' : mt === 'image/png' ? 'png' : 'jpg';
+      return { buf, mimeType: mt, ext: e };
+    };
+
+    const uploadedPaths: string[] = [objectPath];
+    let originalUrl: string | null = null;
+    let thumbnailUrl: string | null = null;
+
+    const origParsed = parseOptionalImage(req.body?.originalDataUrl, true, 4 * 1024 * 1024);
+    if (origParsed) {
+      const origPath = `group-expressions/${groupId}/originals/${kind}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${origParsed.ext}`;
+      const origUp = await bucket.upload(origPath, origParsed.buf, {
+        contentType: origParsed.mimeType,
+        cacheControl: '86400',
+        upsert: false,
+      });
+      if (!origUp.error) {
+        uploadedPaths.push(origPath);
+        originalUrl = bucket.getPublicUrl(origPath)?.data?.publicUrl || null;
+      }
+    }
+
+    const thumbParsed = parseOptionalImage(req.body?.thumbnailDataUrl, false, 1 * 1024 * 1024);
+    if (thumbParsed) {
+      const thumbPath = `group-expressions/${groupId}/thumbs/${kind}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${thumbParsed.ext}`;
+      const thumbUp = await bucket.upload(thumbPath, thumbParsed.buf, {
+        contentType: thumbParsed.mimeType,
+        cacheControl: '86400',
+        upsert: false,
+      });
+      if (!thumbUp.error) {
+        uploadedPaths.push(thumbPath);
+        const signedThumb = await bucket.createSignedUrl(thumbPath, 31536000);
+        thumbnailUrl =
+          signedThumb?.data?.signedUrl ||
+          bucket.getPublicUrl(thumbPath)?.data?.publicUrl ||
+          null;
+      }
+    }
+
+    let insertRes = await supabase
       .from('community_expressions')
       .insert({
         conversation_id: groupId,
         kind,
         name: cleanName,
         url: finalUrl,
+        original_url: originalUrl,
+        thumbnail_url: thumbnailUrl,
+        is_animated: isAnimated,
+        mime_type: mimeType,
         created_by: caller.id,
       })
       .select('*')
       .single();
 
+    // Compatibility if Migration 048 columns aren't applied yet
+    if (insertRes.error && /original_url|thumbnail_url|schema cache/i.test(String(insertRes.error.message || ''))) {
+      insertRes = await supabase
+        .from('community_expressions')
+        .insert({
+          conversation_id: groupId,
+          kind,
+          name: cleanName,
+          url: finalUrl,
+          is_animated: isAnimated,
+          mime_type: mimeType,
+          created_by: caller.id,
+        })
+        .select('*')
+        .single();
+    }
+
+    // Compatibility if Migration 047 columns aren't applied yet
+    if (insertRes.error && /is_animated|mime_type|schema cache/i.test(String(insertRes.error.message || ''))) {
+      insertRes = await supabase
+        .from('community_expressions')
+        .insert({
+          conversation_id: groupId,
+          kind,
+          name: cleanName,
+          url: finalUrl,
+          created_by: caller.id,
+        })
+        .select('*')
+        .single();
+    }
+
+    const { data, error } = insertRes;
     if (error) {
-      await bucket.remove([objectPath]).catch(() => {});
+      await bucket.remove(uploadedPaths).catch(() => {});
       res.status(isMissingMigration027Error(error) ? 503 : 400).json({ error: error.message });
       return;
     }
@@ -7697,10 +10776,289 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       action: 'expression_uploaded',
       targetType: 'expression',
       targetId: String(data.id),
-      details: { kind, name: cleanName },
+      details: { kind, name: cleanName, is_animated: isAnimated, has_original: Boolean(originalUrl) },
     });
 
-    res.status(201).json({ expression: { ...data, media_url: data.url } });
+    res.status(201).json({
+      expression: {
+        ...data,
+        media_url: data.url,
+        original_url: data.original_url ?? originalUrl,
+        thumbnail_url: data.thumbnail_url ?? thumbnailUrl,
+        is_animated: isAnimated,
+      },
+    });
+  });
+
+  // Upload custom Server Tag icon (PNG, JPG, WebP) to Supabase Storage
+  router.post('/:groupId/server-tag/icon', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.permissions.manage_community && !ctx.permissions.edit_group_info && !ctx.permissions.administrator) {
+      res.status(403).json({ error: 'Forbidden: missing permission to update server tag icon.' });
+      return;
+    }
+
+    const rawDataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+    const commaIdx = rawDataUrl.indexOf(',');
+    if (!rawDataUrl.startsWith('data:image/') || commaIdx <= 0) {
+      res.status(400).json({ error: 'Valid PNG, JPG, or WebP image data is required.' });
+      return;
+    }
+    const header = rawDataUrl.slice(0, commaIdx);
+    const b64 = rawDataUrl.slice(commaIdx + 1).replace(/\s+/g, '');
+    const match = /^data:(image\/(?:png|jpeg|jpg|webp));base64$/i.exec(header);
+    if (!match || !/^[A-Za-z0-9+/=]+$/.test(b64)) {
+      res.status(400).json({ error: 'Only PNG, JPG, or WebP images are supported for server tag icons.' });
+      return;
+    }
+    const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const buf = Buffer.from(b64, 'base64');
+    if (buf.length <= 0 || buf.length > 2 * 1024 * 1024) {
+      res.status(413).json({ error: 'Server tag icon must be 2 MB or smaller.' });
+      return;
+    }
+
+    const ext = mimeType === 'image/webp' ? 'webp' : mimeType === 'image/png' ? 'png' : 'jpg';
+    const objectPath = `server-tags/${groupId}/icon-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    const bucket = supabase.storage.from('chat-media');
+    const up = await bucket.upload(objectPath, buf, {
+      contentType: mimeType,
+      cacheControl: '86400',
+      upsert: false,
+    });
+    if (up.error) {
+      res.status(500).json({ error: up.error.message || 'Failed to upload server tag icon.' });
+      return;
+    }
+
+    // Always prefer signed URL so custom Server Tag icons load cleanly on BOTH private & public buckets
+    let iconUrl = '';
+    const signedIcon = await bucket.createSignedUrl(objectPath, 31536000);
+    if (signedIcon?.data?.signedUrl) {
+      iconUrl = signedIcon.data.signedUrl;
+    } else {
+      iconUrl = bucket.getPublicUrl(objectPath)?.data?.publicUrl || '';
+    }
+    if (!iconUrl) {
+      res.status(500).json({ error: 'Unable to resolve uploaded icon URL.' });
+      return;
+    }
+
+    let originalUrl: string | null = null;
+    if (typeof req.body?.originalDataUrl === 'string' && req.body.originalDataUrl.startsWith('data:image/')) {
+      const origRaw = req.body.originalDataUrl.trim();
+      const oc = origRaw.indexOf(',');
+      const om = oc > 0 ? /^data:(image\/(?:png|jpeg|jpg|webp));base64$/i.exec(origRaw.slice(0, oc)) : null;
+      const ob64 = oc > 0 ? origRaw.slice(oc + 1).replace(/\s+/g, '') : '';
+      if (om && /^[A-Za-z0-9+/=]+$/.test(ob64)) {
+        const omt = om[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : om[1].toLowerCase();
+        const obuf = Buffer.from(ob64, 'base64');
+        if (obuf.length > 0 && obuf.length <= 2 * 1024 * 1024) {
+          const oext = omt === 'image/webp' ? 'webp' : omt === 'image/png' ? 'png' : 'jpg';
+          const origPath = `server-tags/${groupId}/originals/icon-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${oext}`;
+          const oup = await bucket.upload(origPath, obuf, { contentType: omt, cacheControl: '86400', upsert: false });
+          if (!oup.error) {
+            originalUrl = bucket.getPublicUrl(origPath)?.data?.publicUrl || null;
+          }
+        }
+      }
+    }
+
+    // Explicitly persist custom icon URL on conversations row (never fake success!)
+    const persistRes = await supabase
+      .from('conversations')
+      .update({ server_tag_icon_url: iconUrl, updated_at: new Date().toISOString() })
+      .eq('id', groupId)
+      .select('id, server_tag_icon_url')
+      .single();
+
+    if (persistRes.error) {
+      await bucket.remove([objectPath]).catch(() => {});
+      const missingCol = /server_tag_icon_url|schema cache|42703/i.test(
+        String(persistRes.error.message || persistRes.error.code || '')
+      );
+      res.status(missingCol ? 503 : 500).json({
+        error: missingCol
+          ? 'Database Migration 048 is required to save custom Server Tag icons. Run supabase/migrations/048_server_tags_official_tags_expressions.sql in Supabase SQL Editor.'
+          : persistRes.error.message || 'Failed to save custom Server Tag icon URL.',
+        migrationRequired: missingCol,
+      });
+      return;
+    }
+
+    res.status(201).json({
+      iconUrl: persistRes.data?.server_tag_icon_url || iconUrl,
+      originalUrl,
+    });
+  });
+
+  // Fetch server-scoped expressions for authorized members
+  router.get('/:groupId/expressions', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (ctx.isBanned || (!ctx.member && !ctx.permissions.administrator)) {
+      res.status(403).json({ error: 'Forbidden: you are not a member of this server.' });
+      return;
+    }
+    const { data, error } = await supabase
+      .from('community_expressions')
+      .select('*')
+      .eq('conversation_id', groupId)
+      .order('created_at', { ascending: false })
+      .limit(120);
+    if (error) {
+      if (isMissingMigration027Error(error)) {
+        res.json({ expressions: [] });
+        return;
+      }
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    const exprRows = (data ?? []) as any[];
+    const signedExprMap = await resolveChatMediaAssetUrlsBatch(
+      supabase,
+      exprRows.flatMap((e) => [e.url, e.thumbnail_url])
+    );
+
+    res.json({
+      expressions: exprRows.map((e: any) => {
+        const rawUrl = String(e.url || '').trim();
+        const rawThumb = typeof e.thumbnail_url === 'string' ? e.thumbnail_url.trim() : '';
+        const resolvedUrl = rawUrl ? signedExprMap.get(rawUrl) || rawUrl : '';
+        const resolvedThumb = rawThumb ? signedExprMap.get(rawThumb) || rawThumb : null;
+        return {
+          ...e,
+          url: resolvedUrl,
+          media_url: resolvedUrl,
+          thumbnail_url: resolvedThumb,
+          is_animated: Boolean(e.is_animated || /\.gif(\?|$)/i.test(resolvedUrl)),
+        };
+      }),
+    });
+  });
+
+  // Server-enforced validation before using a server emoji or sticker in a DM or server
+  router.post('/:groupId/validate-expression-use', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const groupId = req.params.groupId;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (ctx.isBanned || (!ctx.member && !ctx.permissions.administrator)) {
+      res.status(403).json({ allowed: false, error: 'You are not an authorized member of this server.' });
+      return;
+    }
+
+    const expressionId = typeof req.body?.expressionId === 'string' ? req.body.expressionId.trim() : '';
+    const targetType = req.body?.targetType === 'dm' ? 'dm' : 'group';
+    const targetGroupId = typeof req.body?.targetGroupId === 'string' ? req.body.targetGroupId.trim() : groupId;
+
+    if (!expressionId) {
+      res.status(400).json({ allowed: false, error: 'expressionId is required.' });
+      return;
+    }
+
+    const { data: expr, error } = await supabase
+      .from('community_expressions')
+      .select('id, conversation_id, kind, name, url, is_animated, mime_type')
+      .eq('id', expressionId)
+      .eq('conversation_id', groupId)
+      .maybeSingle();
+
+    if (error || !expr) {
+      res.status(404).json({ allowed: false, error: 'Server expression not found.' });
+      return;
+    }
+
+    const isAnimated = Boolean(
+      (expr as any).is_animated ||
+      (expr as any).mime_type === 'image/gif' ||
+      /\.gif(\?|$)/i.test(String(expr.url || ''))
+    );
+
+    // Same server usage is always allowed for authorized members
+    if (targetType === 'group' && targetGroupId === groupId) {
+      res.json({ allowed: true, expression: { ...expr, is_animated: isAnimated } });
+      return;
+    }
+
+    // Cross-server / DM usage checks Shards entitlements strictly on backend
+    const effective = await resolveUserEffectiveShardsTier(supabase, caller.id);
+    const tier = effective.effectiveTier;
+    const ent = getTierEntitlements(tier);
+
+    if (expr.kind === 'emoji') {
+      if (targetType === 'dm' && isAnimated) {
+        res.status(403).json({
+          allowed: false,
+          code: 'ANIMATED_SERVER_EMOJI_BLOCKED_IN_DM',
+          error: 'Animated server emojis cannot be used in Direct Messages.',
+        });
+        return;
+      }
+      if (!ent.customEmojiAnywhere) {
+        res.status(403).json({
+          allowed: false,
+          code: 'SHARDS_REQUIRED_FOR_DM_EMOJI',
+          error: 'Using static server emojis outside this server requires Basic or Shards plan.',
+        });
+        return;
+      }
+      res.json({ allowed: true, expression: { ...expr, is_animated: isAnimated } });
+      return;
+    }
+
+    if (expr.kind === 'sticker') {
+      if (targetType === 'dm' && tier !== 'shards') {
+        res.status(403).json({
+          allowed: false,
+          code: 'SHARDS_PLAN_REQUIRED_FOR_DM_STICKER',
+          error: 'Using server stickers in Direct Messages requires the Shards plan.',
+        });
+        return;
+      }
+      if (targetType === 'group' && tier !== 'shards') {
+        res.status(403).json({
+          allowed: false,
+          code: 'SHARDS_PLAN_REQUIRED_FOR_CROSS_SERVER_STICKER',
+          error: 'Using server stickers in another server requires the Shards plan.',
+        });
+        return;
+      }
+      res.json({ allowed: true, expression: { ...expr, is_animated: isAnimated } });
+      return;
+    }
+
+    res.json({ allowed: true, expression: { ...expr, is_animated: isAnimated } });
   });
 
   // Security alerts log & resolution
@@ -7786,6 +11144,66 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     res.json({ alert: data });
   });
 
+  // Rename an existing server emoji/sticker/icon without deleting or re-uploading its image
+  router.patch('/:groupId/expressions/:exprId', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+
+    const { groupId, exprId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.permissions.manage_community && !ctx.permissions.edit_group_info && !ctx.permissions.administrator) {
+      res.status(403).json({ error: 'Forbidden: only authorized server administrators can rename emojis.' });
+      return;
+    }
+
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const cleanName = rawName.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '').slice(0, 32);
+    if (cleanName.length < 2) {
+      res.status(400).json({ error: 'Emoji name must be 2–32 letters, numbers, hyphens, or underscores.' });
+      return;
+    }
+
+    const updateRes = await supabase
+      .from('community_expressions')
+      .update({ name: cleanName })
+      .eq('id', exprId)
+      .eq('conversation_id', groupId)
+      .select('*')
+      .single();
+
+    if (updateRes.error || !updateRes.data) {
+      const notFound = updateRes.error?.code === 'PGRST116';
+      res.status(notFound ? 404 : 400).json({
+        error: notFound ? 'Emoji not found in this server.' : updateRes.error?.message || 'Unable to rename emoji.',
+      });
+      return;
+    }
+
+    await recordAudit(supabase, {
+      conversationId: groupId,
+      actorId: caller.id,
+      action: 'expression_renamed',
+      targetType: 'expression',
+      targetId: String(updateRes.data.id),
+      details: { name: cleanName },
+    });
+
+    res.json({
+      expression: {
+        ...updateRes.data,
+        media_url: updateRes.data.url,
+      },
+    });
+  });
+
   router.delete('/:groupId/expressions/:exprId', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
@@ -7800,18 +11218,55 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
 
     const { groupId, exprId } = req.params;
     const ctx = await getGroupContext(supabase, groupId, caller.id);
-    if (!ctx.permissions.manage_community && !ctx.permissions.edit_group_info) {
+    if (!ctx.permissions.manage_community && !ctx.permissions.edit_group_info && !ctx.permissions.administrator) {
       res.status(403).json({ error: 'Forbidden: missing manage_community permission.' });
       return;
     }
 
-    await supabase
+    const delRes = await supabase
       .from('community_expressions')
       .delete()
       .eq('id', exprId)
-      .eq('conversation_id', groupId);
+      .eq('conversation_id', groupId)
+      .select('id, url, original_url, thumbnail_url')
+      .maybeSingle();
 
-    res.json({ deleted: true });
+    if (delRes.error) {
+      res.status(400).json({ error: delRes.error.message || 'Unable to delete expression.' });
+      return;
+    }
+
+    const deletedRow = delRes.data as {
+      id?: string;
+      url?: string | null;
+      original_url?: string | null;
+      thumbnail_url?: string | null;
+    } | null;
+
+    if (!deletedRow) {
+      res.status(404).json({ error: 'Expression not found in this server.' });
+      return;
+    }
+
+    // Safely remove orphaned files scoped strictly to this server's expression folder
+    const marker = `/chat-media/group-expressions/${groupId}/`;
+    const objectPaths = [deletedRow.url, deletedRow.original_url, deletedRow.thumbnail_url]
+      .filter((u): u is string => typeof u === 'string' && u.includes(marker))
+      .map((u) => {
+        const clean = u.split('?')[0];
+        const idx = clean.indexOf('/chat-media/');
+        return idx >= 0 ? clean.slice(idx + '/chat-media/'.length) : '';
+      })
+      .filter((p) => p.startsWith(`group-expressions/${groupId}/`));
+
+    if (objectPaths.length > 0 && supabase.storage?.from) {
+      void supabase.storage
+        .from('chat-media')
+        .remove(Array.from(new Set(objectPaths)))
+        .catch(() => {});
+    }
+
+    res.json({ deleted: true, id: String(deletedRow.id) });
   });
 
   // 21. Community Slash Command System (Server-validated RBAC)
@@ -9000,6 +12455,263 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       }
     }
   );
+
+  // Discord-style Community Activation Endpoint (never duplicates existing channels)
+  router.post('/:groupId/community/activate', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const caller = await resolveCallerProfile(req, supabase);
+    if (!caller) {
+      res.status(401).json({ error: 'Authenticated profile not found.' });
+      return;
+    }
+    const { groupId } = req.params;
+    const ctx = await getGroupContext(supabase, groupId, caller.id);
+    if (!ctx.group) {
+      res.status(404).json({ error: 'Server not found.' });
+      return;
+    }
+    if (
+      ctx.group.created_by !== caller.id &&
+      !ctx.permissions.manage_community &&
+      !ctx.permissions.administrator
+    ) {
+      res.status(403).json({ error: 'Forbidden: only the server owner or community managers can configure Community.' });
+      return;
+    }
+
+    const disable = Boolean(req.body?.disable);
+    if (disable) {
+      const offRes = await supabase
+        .from('conversations')
+        .update({ community_enabled: false, updated_at: new Date().toISOString() })
+        .eq('id', groupId)
+        .select('*')
+        .single();
+      if (offRes.error) {
+        res.status(400).json({ error: offRes.error.message });
+        return;
+      }
+      await recordAudit(supabase, {
+        conversationId: groupId,
+        actorId: caller.id,
+        action: 'community_disabled',
+        targetType: 'group',
+        targetId: groupId,
+        details: {},
+      });
+      res.json({ ok: true, group: offRes.data, createdChannels: [] });
+      return;
+    }
+
+    const createMissing = Boolean(req.body?.createMissingChannels);
+    const welcomeMessage =
+      typeof req.body?.welcomeMessage === 'string'
+        ? req.body.welcomeMessage.trim().slice(0, 500)
+        : undefined;
+    const memberRules =
+      typeof req.body?.memberRules === 'string'
+        ? req.body.memberRules.trim().slice(0, 2000)
+        : undefined;
+    const verificationLevel =
+      typeof req.body?.verificationLevel === 'string' &&
+      ['none', 'low', 'medium', 'high', 'highest'].includes(req.body.verificationLevel)
+        ? req.body.verificationLevel
+        : undefined;
+
+    let rulesChannelId =
+      typeof req.body?.rulesChannelId === 'string' && req.body.rulesChannelId.trim()
+        ? req.body.rulesChannelId.trim()
+        : null;
+    let announcementsChannelId =
+      typeof req.body?.announcementsChannelId === 'string' && req.body.announcementsChannelId.trim()
+        ? req.body.announcementsChannelId.trim()
+        : null;
+
+    const existingChsRes = await supabase
+      .from('group_channels')
+      .select('id, name, slug, channel_type, position, category_id')
+      .eq('conversation_id', groupId)
+      .order('position', { ascending: true });
+    const existingChs = (existingChsRes.data ?? []) as any[];
+    const existingIds = new Set(existingChs.map((c) => String(c.id)));
+    const createdChannels: any[] = [];
+
+    if (rulesChannelId && !existingIds.has(rulesChannelId)) rulesChannelId = null;
+    if (announcementsChannelId && !existingIds.has(announcementsChannelId)) announcementsChannelId = null;
+
+    if (!rulesChannelId) {
+      const existingRules = existingChs.find((c) =>
+        /^(rules|guidelines)$/i.test(String(c.slug || c.name || ''))
+      );
+      if (existingRules) rulesChannelId = String(existingRules.id);
+    }
+    if (!announcementsChannelId) {
+      const existingAnn = existingChs.find(
+        (c) =>
+          c.channel_type === 'announcement' ||
+          /^announcements?$/i.test(String(c.slug || c.name || ''))
+      );
+      if (existingAnn) announcementsChannelId = String(existingAnn.id);
+    }
+
+    if (createMissing) {
+      const catRes = await supabase
+        .from('group_categories')
+        .select('id, name')
+        .eq('conversation_id', groupId)
+        .order('position', { ascending: true })
+        .limit(5);
+      const infoCatId =
+        (catRes.data ?? []).find((c: any) => /info|general/i.test(String(c.name || '')))?.id ??
+        (catRes.data ?? [])[0]?.id ??
+        null;
+
+      if (!rulesChannelId) {
+        const ins = await supabase
+          .from('group_channels')
+          .upsert(
+            {
+              conversation_id: groupId,
+              name: 'rules',
+              slug: 'rules',
+              description: 'Community guidelines and expectations',
+              channel_type: 'announcement',
+              position: 0,
+              is_private: false,
+              is_readonly: true,
+              allowed_roles: ['owner', 'admin', 'moderator', 'staff', 'member'],
+              ...(infoCatId ? { category_id: infoCatId } : {}),
+            },
+            { onConflict: 'conversation_id,slug' }
+          )
+          .select('*')
+          .single();
+        if (!ins.error && ins.data) {
+          rulesChannelId = String((ins.data as any).id);
+          createdChannels.push(ins.data);
+        }
+      }
+
+      if (!announcementsChannelId) {
+        const ins = await supabase
+          .from('group_channels')
+          .upsert(
+            {
+              conversation_id: groupId,
+              name: 'announcements',
+              slug: 'announcements',
+              description: 'Official community updates and news',
+              channel_type: 'announcement',
+              position: 1,
+              is_private: false,
+              is_readonly: true,
+              allowed_roles: ['owner', 'admin', 'moderator', 'staff', 'member'],
+              ...(infoCatId ? { category_id: infoCatId } : {}),
+            },
+            { onConflict: 'conversation_id,slug' }
+          )
+          .select('*')
+          .single();
+        if (!ins.error && ins.data) {
+          announcementsChannelId = String((ins.data as any).id);
+          createdChannels.push(ins.data);
+        }
+      }
+    }
+
+    if (!rulesChannelId || !announcementsChannelId) {
+      res.status(400).json({
+        error: 'Select both a Rules channel and an Announcements channel (or choose to create missing channels).',
+        missing: {
+          rules: !rulesChannelId,
+          announcements: !announcementsChannelId,
+        },
+      });
+      return;
+    }
+
+    // Ensure rules & announcements channels are read-only for regular members
+    await supabase
+      .from('group_channels')
+      .update({ is_readonly: true, channel_type: 'announcement' })
+      .in('id', Array.from(new Set([rulesChannelId, announcementsChannelId])))
+      .eq('conversation_id', groupId);
+
+    const nowIso = new Date().toISOString();
+    const updatePayload: Record<string, unknown> = {
+      community_enabled: true,
+      rules_channel_id: rulesChannelId,
+      announcements_channel_id: announcementsChannelId,
+      community_activated_at: nowIso,
+      updated_at: nowIso,
+    };
+    if (welcomeMessage !== undefined) updatePayload.welcome_message = welcomeMessage;
+    if (memberRules !== undefined) updatePayload.member_rules = memberRules;
+    if (verificationLevel) updatePayload.security_verification_level = verificationLevel;
+
+    let updRes = await supabase
+      .from('conversations')
+      .update(updatePayload)
+      .eq('id', groupId)
+      .select('*')
+      .single();
+
+    if (
+      updRes.error &&
+      /rules_channel_id|announcements_channel_id|community_activated_at|schema cache/i.test(
+        String(updRes.error.message || '')
+      )
+    ) {
+      delete updatePayload.rules_channel_id;
+      delete updatePayload.announcements_channel_id;
+      delete updatePayload.community_activated_at;
+      updRes = await supabase
+        .from('conversations')
+        .update(updatePayload)
+        .eq('id', groupId)
+        .select('*')
+        .single();
+    }
+
+    if (updRes.error) {
+      res.status(400).json({ error: updRes.error.message || 'Failed to activate Community.' });
+      return;
+    }
+
+    await recordAudit(supabase, {
+      conversationId: groupId,
+      actorId: caller.id,
+      action: 'community_activated',
+      targetType: 'group',
+      targetId: groupId,
+      details: {
+        rulesChannelId,
+        announcementsChannelId,
+        createdChannelsCount: createdChannels.length,
+      },
+    });
+
+    res.json({
+      ok: true,
+      group: updRes.data,
+      rulesChannelId,
+      announcementsChannelId,
+      createdChannels,
+    });
+  });
+
+  // Register complete Server Templates endpoints
+  registerServerTemplateRoutes(router, {
+    authMiddleware: deps.authMiddleware,
+    resolveSupabaseAdmin: deps.resolveSupabaseAdmin,
+    resolveCallerProfile,
+    getGroupContext,
+    recordAudit,
+  });
 
   return router;
 }

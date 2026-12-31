@@ -162,6 +162,7 @@ describe('Duplicate React Key Protection & Winter Collection Animations', () => 
     };
 
     for (const [decId, markers] of Object.entries(expectedMarkers)) {
+      const expectedExt = decId === 'christmas_wreath' ? 'png' : 'webp';
       const animatedHtml = renderToStaticMarkup(
         <AnimatedAvatarDecoration
           avatarUrl="https://cdn.example.com/user.png"
@@ -171,7 +172,7 @@ describe('Duplicate React Key Protection & Winter Collection Animations', () => 
           name="Player One"
         />
       );
-      expect(animatedHtml).toContain(`/assets/decorations/${decId}.png`);
+      expect(animatedHtml).toContain(`/assets/decorations/${decId}.${expectedExt}`);
       expect(animatedHtml).toContain('fc-dec-animated');
       for (const marker of markers) {
         expect(animatedHtml).toContain(marker);
@@ -187,7 +188,7 @@ describe('Duplicate React Key Protection & Winter Collection Animations', () => 
         />
       );
       expect(staticHtml).toContain('fc-dec-static');
-      expect(staticHtml).toContain(`/assets/decorations/${decId}.png`);
+      expect(staticHtml).toContain(`/assets/decorations/${decId}.${expectedExt}`);
       expect(staticHtml).not.toContain('fc-fx-icicle-shard');
       expect(staticHtml).not.toContain('fc-fx-glass-shard');
       expect(staticHtml).not.toContain('fc-fx-queen-walker');

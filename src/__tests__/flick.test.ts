@@ -4597,7 +4597,7 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
     expect(html).toContain('fc-dec-animated');
     expect(html).toContain('fc-dec-anim-inferno');
     expect(html).toContain('fc-dec-motion-inferno');
-    expect(html).toContain('/assets/decorations/inferno_aura.png');
+    expect(html).toContain('/assets/decorations/inferno_aura.webp');
     expect(html).toContain('absolute inset-0 w-full h-full object-cover object-center');
     expect(html).not.toContain('HUSS');
 
@@ -4670,7 +4670,11 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
     expect(shopHomeHtml).not.toContain('🌌');
     for (const dec of DEFAULT_AVATAR_DECORATIONS) {
       expect(shopHomeHtml).toContain(dec.name);
-      expect(shopHomeHtml).toContain(dec.image_url!);
+      const renderedPath =
+        dec.id === 'christmas_wreath'
+          ? dec.image_url!
+          : dec.image_url!.replace(/\.png$/, '.webp');
+      expect(shopHomeHtml).toContain(renderedPath);
     }
     expect(shopHomeHtml).not.toContain('Shadow King');
     expect(shopHomeHtml).toContain(player.avatar_url!);
@@ -5240,7 +5244,7 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
     );
     expect(transparentOverlayHtml).toContain('fc-dec-anim-inferno');
     expect(transparentOverlayHtml).toContain('fc-dec-motion-inferno');
-    expect(transparentOverlayHtml).toContain('/assets/decorations/inferno_aura.png');
+    expect(transparentOverlayHtml).toContain('/assets/decorations/inferno_aura.webp');
 
     const migration020 = fs.readFileSync(
       path.resolve(process.cwd(), 'supabase/migrations/020_nine_decorations_and_admin_coins.sql'),
@@ -6038,7 +6042,11 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
         name: dec.name,
       });
       const html = renderToStaticMarkup(el);
-      expect(html).toContain(dec.image_url!);
+      const renderedPath =
+        dec.id === 'christmas_wreath'
+          ? dec.image_url!
+          : dec.image_url!.replace(/\.png$/, '.webp');
+      expect(html).toContain(renderedPath);
       expect(html).toContain('fc-dec-animated');
       expect(html).toContain(expectedAnimClasses[dec.id]);
     }
@@ -6718,7 +6726,7 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
       })
     );
     expect(thunderHtml).toContain('overflow-visible');
-    expect(thunderHtml).toContain('translate(-3.2%, 0%)');
+    expect(thunderHtml).toContain('translate(-2.6%, 0%)');
     expect(thunderHtml).toContain('transform-origin:center center');
 
     // 5. ShopView hides prices/coin icons and displays OWNED for owned decorations

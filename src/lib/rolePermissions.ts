@@ -27,6 +27,8 @@ export type CanonicalPermissionKey =
   | 'embed_links'
   | 'add_reactions'
   | 'use_emojis'
+  | 'create_polls'
+  | 'manage_polls'
   // VOICE
   | 'connect_voice'
   | 'speak_voice'
@@ -171,6 +173,18 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
     description: 'Use standard emojis, custom group emojis, and stickers.',
     category: 'MESSAGES',
   },
+  {
+    key: 'create_polls',
+    label: 'Create Polls',
+    description: 'Create and publish interactive polls inside server channels.',
+    category: 'MESSAGES',
+  },
+  {
+    key: 'manage_polls',
+    label: 'Manage Polls',
+    description: 'Close or delete polls posted by other members.',
+    category: 'MESSAGES',
+  },
 
   // VOICE
   {
@@ -267,6 +281,7 @@ export const ROLE_TEMPLATES: RoleTemplateDef[] = [
       embed_links: true,
       add_reactions: true,
       use_emojis: true,
+      create_polls: true,
       connect_voice: true,
       speak_voice: true,
       invite_members: true,
@@ -293,6 +308,8 @@ export const ROLE_TEMPLATES: RoleTemplateDef[] = [
       embed_links: true,
       add_reactions: true,
       use_emojis: true,
+      create_polls: true,
+      manage_polls: true,
       connect_voice: true,
       speak_voice: true,
       voice_mute_members: true,
@@ -322,6 +339,8 @@ export const ROLE_TEMPLATES: RoleTemplateDef[] = [
       embed_links: true,
       add_reactions: true,
       use_emojis: true,
+      create_polls: true,
+      manage_polls: true,
       connect_voice: true,
       speak_voice: true,
       voice_mute_members: true,

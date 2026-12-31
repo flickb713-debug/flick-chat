@@ -63,13 +63,16 @@ class ScreenSharePlugin : Plugin(), ScreenShareManager.Listener {
         }
 
         val appCtx = context.applicationContext
+        val startEpoch = ScreenShareService.prepareStart()
         val startServiceIntent = Intent(appCtx, ScreenShareService::class.java).apply {
             action = ScreenShareService.ACTION_START
+            putExtra(ScreenShareService.EXTRA_START_EPOCH, startEpoch)
         }
 
         try {
             ContextCompat.startForegroundService(appCtx, startServiceIntent)
         } catch (err: Throwable) {
+            ScreenShareService.clearCallbacksForEpoch(startEpoch)
             call.reject("Unable to start Android screen-share foreground service: ${err.message}")
             return
         }
@@ -77,9 +80,23 @@ class ScreenSharePlugin : Plugin(), ScreenShareManager.Listener {
         var settled = false
         val mainHandler = Handler(Looper.getMainLooper())
 
-        fun beginProjection() {
+        fun rejectOnce(message: String) {
             if (settled) return
             settled = true
+            ScreenShareService.clearCallbacksForEpoch(startEpoch)
+            call.reject(message)
+        }
+
+        fun beginProjection() {
+            if (settled) return
+            if (!ScreenShareService.isForegroundActive()) {
+                val reason = ScreenShareService.getLastStartError()
+                    ?: "Android screen-share foreground service is not active."
+                rejectOnce("Unable to capture device screen: $reason")
+                return
+            }
+            settled = true
+            ScreenShareService.clearCallbacksForEpoch(startEpoch)
             try {
                 val (width, height) = ScreenShareManager.start(
                     appCtx,
@@ -102,17 +119,27 @@ class ScreenSharePlugin : Plugin(), ScreenShareManager.Listener {
             mainHandler.post { beginProjection() }
         }
 
+        ScreenShareService.runOnForegroundFailed { errorMessage ->
+            mainHandler.post {
+                rejectOnce("Unable to start Android screen-share foreground service: $errorMessage")
+            }
+        }
+
         // Safety timeout: never invoke getMediaProjection() before foreground promotion on Android 14+
         mainHandler.postDelayed({
             if (!settled) {
                 if (ScreenShareService.isForegroundActive()) {
                     beginProjection()
                 } else {
-                    settled = true
-                    call.reject("Android screen-share foreground service did not start in time. Please try again.")
+                    val reason = ScreenShareService.getLastStartError()
+                    if (reason != null) {
+                        rejectOnce("Unable to start Android screen-share foreground service: $reason")
+                    } else {
+                        rejectOnce("Android screen-share foreground service did not start in time. Please try again.")
+                    }
                 }
             }
-        }, 2500L)
+        }, 3500L)
     }
 
     @PluginMethod

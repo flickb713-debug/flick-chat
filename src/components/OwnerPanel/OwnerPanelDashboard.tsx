@@ -2,21 +2,26 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Activity,
+  Ban,
+  BarChart3,
   Bell,
-  ChevronDown,
   ChevronRight,
   Coins,
+  Cpu,
   Database,
   Download,
   FileText,
   Flag,
   Gem,
   Gift,
+  Image as ImageIcon,
   Key,
   Layers,
   Lock,
   Megaphone,
   Menu,
+  MessageSquare,
+  Plus,
   Receipt,
   RefreshCw,
   Search,
@@ -24,25 +29,70 @@ import {
   Settings,
   Shield,
   ShieldAlert,
+  ShieldCheck,
   ShoppingBag,
   Sliders,
+  Sparkles,
+  Tag,
   Terminal,
   Trash2,
+  UserCheck,
   Users,
+  VolumeX,
   X,
-  Plus,
+  Zap,
 } from 'lucide-react';
 import { BrandLogo } from '../BrandLogo';
 import { dedupeById, dedupeByKey } from '../../lib/dedupe';
+import {
+  DEFAULT_PLATFORM_OWNER_SETTINGS,
+  type PlatformOwnerSettings,
+} from '../../lib/ownerSettingsSchema';
 import * as ownerApi from '../../services/ownerApi';
-import type { Profile } from '../../types/flick';
+import type {
+  CoinReportSummary,
+  CustomTagPreset,
+  OwnerSettingsHistoryEntry,
+  Profile,
+} from '../../types/flick';
+import { ProfileTagBadge } from '../ProfileTagBadge';
+import { StaffTeamBadge } from '../RoleBadge';
+import { OwnerCustomTagsManagerSection } from './OwnerCustomTagBuilder';
 import {
   CopyIdButton,
+  OwnerCoinReportsCard,
   OwnerCurrencyGrantSection,
   OwnerShardPlansSection,
   OwnerTransactionsSection,
   type SelectedOwnerUser,
 } from './OwnerEconomySections';
+import { OwnerRolesPermissionsSection } from './OwnerRolesPermissionsSection';
+import {
+  OwnerActivityLogsSection,
+  OwnerAnalyticsSection,
+  OwnerBansSection,
+  OwnerChatsSection,
+  OwnerFriendsSection,
+  OwnerMediaSection,
+  OwnerMessagesSection,
+  OwnerMutesSection,
+  OwnerPerformanceSection,
+  OwnerStaffSection,
+  OwnerUserModerationControls,
+} from './OwnerModerationSections';
+import { OwnerAdvancedSettingsSection } from './OwnerAdvancedSettingsSection';
+import { OwnerAnnouncementsSection } from './OwnerAnnouncementsSection';
+import { OwnerAppInfoSection } from './OwnerAppInfoSection';
+import {
+  OwnerAssignRoleModal,
+  OwnerAssignTagModal,
+  type OwnerModalUserSummary,
+} from './OwnerUserActionModals';
+import { OwnerUserOfficialBadgesCard } from './OwnerUserOfficialBadgesCard';
+import { GiftShardsPlanModal, type GiftShardsTargetUser } from './GiftShardsPlanModal';
+import { OwnerGiftHistorySection } from './OwnerGiftHistorySection';
+import { OwnerPollsSection } from './OwnerPollsSection';
+import { OwnerBoostsSection } from './OwnerBoostsSection';
 
 interface OwnerPanelDashboardProps {
   profile: Profile;
@@ -52,75 +102,123 @@ interface OwnerPanelDashboardProps {
 
 type OwnerSection =
   | 'dashboard'
+  | 'analytics'
+  | 'performance'
+  | 'health'
   | 'users'
+  | 'roles'
+  | 'permissions'
+  | 'custom_tags'
+  | 'staff'
+  | 'bans'
+  | 'mutes'
+  | 'chats'
+  | 'groups'
+  | 'messages'
+  | 'friends'
+  | 'media'
+  | 'reports'
   | 'give_coins'
-  | 'give_shards'
+  | 'gift_history'
   | 'shard_plans'
   | 'transactions'
-  | 'audit'
-  | 'roles'
-  | 'panels'
-  | 'app_mgmt'
-  | 'groups'
-  | 'reports'
-  | 'shop'
   | 'economy'
+  | 'boosts'
+  | 'shop'
   | 'subscriptions'
+  | 'owner_settings'
+  | 'security_settings'
+  | 'app_mgmt'
+  | 'feature_flags'
   | 'announcements'
+  | 'polls'
   | 'notifications'
+  | 'panels'
+  | 'activity_logs'
+  | 'audit'
   | 'app_logs'
   | 'security_logs'
-  | 'health'
-  | 'feature_flags'
   | 'api_status'
   | 'db_status'
-  | 'backup'
-  | 'owner_settings';
-
-const PRIMARY_SECTIONS: OwnerSection[] = [
-  'dashboard',
-  'users',
-  'give_coins',
-  'give_shards',
-  'shard_plans',
-  'transactions',
-  'audit',
-];
+  | 'backup';
 
 const OWNER_ONLY_UI_SECTIONS = new Set<OwnerSection>([
   'give_coins',
-  'give_shards',
+  'gift_history',
   'shard_plans',
   'transactions',
   'owner_settings',
+  'security_settings',
 ]);
 
-const OWNER_SECTIONS: Array<{ id: OwnerSection; label: string; Icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'dashboard', label: 'Overview', Icon: Activity },
-  { id: 'users', label: 'Users', Icon: Users },
-  { id: 'give_coins', label: 'Give Coins', Icon: Coins },
-  { id: 'give_shards', label: 'Give Shards', Icon: Gem },
-  { id: 'shard_plans', label: 'Shards Plans', Icon: Gift },
-  { id: 'transactions', label: 'Transactions', Icon: Receipt },
-  { id: 'audit', label: 'Audit Logs', Icon: FileText },
-  { id: 'roles', label: 'Roles & Permissions', Icon: Shield },
-  { id: 'panels', label: 'Panel Management', Icon: Layers },
-  { id: 'app_mgmt', label: 'App Management', Icon: Sliders },
-  { id: 'groups', label: 'Groups Management', Icon: Users },
-  { id: 'reports', label: 'Reports & Moderation', Icon: ShieldAlert },
-  { id: 'shop', label: 'Shop Management', Icon: ShoppingBag },
-  { id: 'economy', label: 'Coins & Economy', Icon: Coins },
-  { id: 'subscriptions', label: 'Subscriptions', Icon: Key },
-  { id: 'announcements', label: 'Announcements', Icon: Megaphone },
-  { id: 'notifications', label: 'Notifications', Icon: Bell },
-  { id: 'app_logs', label: 'App Logs', Icon: Terminal },
-  { id: 'security_logs', label: 'Security Logs', Icon: Lock },
-  { id: 'health', label: 'System Health', Icon: Activity },
-  { id: 'feature_flags', label: 'Feature Flags', Icon: Flag },
-  { id: 'api_status', label: 'API & Integrations Status', Icon: Server },
-  { id: 'db_status', label: 'Database Status', Icon: Database },
-  { id: 'backup', label: 'Backup Status', Icon: Server },
-  { id: 'owner_settings', label: 'Owner Settings', Icon: Settings },
+type NavCategory =
+  | 'Overview & Analytics'
+  | 'Users & RBAC'
+  | 'Chats & Moderation'
+  | 'Economy & Shop'
+  | 'Platform & Settings'
+  | 'Logs & Infrastructure';
+
+const NAV_CATEGORY_ORDER: NavCategory[] = [
+  'Overview & Analytics',
+  'Users & RBAC',
+  'Chats & Moderation',
+  'Economy & Shop',
+  'Platform & Settings',
+  'Logs & Infrastructure',
+];
+
+const OWNER_SECTIONS: Array<{
+  id: OwnerSection;
+  label: string;
+  category: NavCategory;
+  Icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'dashboard', label: 'Dashboard', category: 'Overview & Analytics', Icon: Activity },
+  { id: 'analytics', label: 'Analytics Dashboard', category: 'Overview & Analytics', Icon: BarChart3 },
+  { id: 'performance', label: 'Performance', category: 'Overview & Analytics', Icon: Cpu },
+  { id: 'health', label: 'System Health', category: 'Overview & Analytics', Icon: Activity },
+
+  { id: 'users', label: 'User Management', category: 'Users & RBAC', Icon: Users },
+  { id: 'roles', label: 'Role Management', category: 'Users & RBAC', Icon: Shield },
+  { id: 'permissions', label: 'Permission Matrix', category: 'Users & RBAC', Icon: Key },
+  { id: 'custom_tags', label: 'Custom Tags', category: 'Users & RBAC', Icon: Sparkles },
+  { id: 'staff', label: 'Staff Management', category: 'Users & RBAC', Icon: ShieldCheck },
+  { id: 'bans', label: 'Ban Management', category: 'Users & RBAC', Icon: Ban },
+  { id: 'mutes', label: 'Mute Management', category: 'Users & RBAC', Icon: VolumeX },
+
+  { id: 'chats', label: 'Chat Management', category: 'Chats & Moderation', Icon: MessageSquare },
+  { id: 'groups', label: 'Group Management', category: 'Chats & Moderation', Icon: Users },
+  { id: 'messages', label: 'Message Moderation', category: 'Chats & Moderation', Icon: MessageSquare },
+  { id: 'friends', label: 'Friend Management', category: 'Chats & Moderation', Icon: UserCheck },
+  { id: 'media', label: 'Media Management', category: 'Chats & Moderation', Icon: ImageIcon },
+  { id: 'reports', label: 'Reports & Disputes', category: 'Chats & Moderation', Icon: ShieldAlert },
+
+  { id: 'give_coins', label: 'Give / Deduct Coins', category: 'Economy & Shop', Icon: Coins },
+  { id: 'gift_history', label: 'Gift History', category: 'Economy & Shop', Icon: Gift },
+  { id: 'shard_plans', label: 'Shards Plans', category: 'Economy & Shop', Icon: Gem },
+  { id: 'transactions', label: 'Transactions', category: 'Economy & Shop', Icon: Receipt },
+  { id: 'economy', label: 'Coins & Economy', category: 'Economy & Shop', Icon: Coins },
+  { id: 'boosts', label: 'Boost Management', category: 'Economy & Shop', Icon: Zap },
+  { id: 'shop', label: 'Shop Management', category: 'Economy & Shop', Icon: ShoppingBag },
+  { id: 'subscriptions', label: 'Subscriptions', category: 'Economy & Shop', Icon: Key },
+
+  { id: 'owner_settings', label: 'Owner Settings (14)', category: 'Platform & Settings', Icon: Settings },
+  { id: 'security_settings', label: 'Security Settings', category: 'Platform & Settings', Icon: Shield },
+  { id: 'app_mgmt', label: 'App Management', category: 'Platform & Settings', Icon: Sliders },
+  { id: 'feature_flags', label: 'Feature Flags', category: 'Platform & Settings', Icon: Flag },
+  { id: 'announcements', label: 'Announcements', category: 'Platform & Settings', Icon: Megaphone },
+  { id: 'polls', label: 'Poll Management', category: 'Platform & Settings', Icon: BarChart3 },
+  { id: 'notifications', label: 'Notifications', category: 'Platform & Settings', Icon: Bell },
+  { id: 'panels', label: 'Panel Management', category: 'Platform & Settings', Icon: Layers },
+
+  { id: 'activity_logs', label: 'Activity Logs', category: 'Logs & Infrastructure', Icon: Activity },
+  { id: 'audit', label: 'Audit Logs', category: 'Logs & Infrastructure', Icon: FileText },
+  { id: 'app_logs', label: 'App Logs', category: 'Logs & Infrastructure', Icon: Terminal },
+  { id: 'security_logs', label: 'Security Logs', category: 'Logs & Infrastructure', Icon: Lock },
+  { id: 'api_status', label: 'API & Integrations', category: 'Logs & Infrastructure', Icon: Server },
+  { id: 'db_status', label: 'Database Status', category: 'Logs & Infrastructure', Icon: Database },
+  { id: 'backup', label: 'Backup Status', category: 'Logs & Infrastructure', Icon: Server },
 ];
 
 const CARD = 'rounded-[24px] bg-[#0B0B0B] border-[1.5px] border-white p-5';
@@ -180,19 +278,47 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
   const [selectedUserDetail, setSelectedUserDetail] = useState<any>(null);
   const [modReason, setModReason] = useState('');
   const [prefillGrantUser, setPrefillGrantUser] = useState<SelectedOwnerUser | null>(null);
+  const [coinActionMode, setCoinActionMode] = useState<'grant' | 'deduct'>('grant');
+  const [customTags, setCustomTags] = useState<CustomTagPreset[]>([]);
+  const [coinReport, setCoinReport] = useState<{
+    report: CoinReportSummary | null;
+    recentTransactions: Array<Record<string, any>>;
+  }>({ report: null, recentTransactions: [] });
+  const [settingsHistory, setSettingsHistory] = useState<OwnerSettingsHistoryEntry[]>([]);
 
   const [roles, setRoles] = useState<any[]>([]);
   const [roleAssignments, setRoleAssignments] = useState<any[]>([]);
   const [roleSearch, setRoleSearch] = useState('');
-  const [permCatalog, setPermCatalog] = useState<Record<string, string[]>>({});
-  const [editingRole, setEditingRole] = useState<{
-    id?: string;
-    name: string;
-    description: string;
-    permissions: Record<string, boolean>;
-  } | null>(null);
-  const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({});
-  const [assignRoleUserId, setAssignRoleUserId] = useState('');
+
+  const [staffList, setStaffList] = useState<any[]>([]);
+  const [bans, setBans] = useState<any[]>([]);
+  const [bansActiveOnly, setBansActiveOnly] = useState(true);
+  const [mutes, setMutes] = useState<any[]>([]);
+  const [mutesActiveOnly, setMutesActiveOnly] = useState(true);
+  const [chats, setChats] = useState<any[]>([]);
+  const [adminMessages, setAdminMessages] = useState<any[]>([]);
+  const [messageConvFilter, setMessageConvFilter] = useState('');
+  const [friendships, setFriendships] = useState<any[]>([]);
+  const [friendsStatusFilter, setFriendsStatusFilter] = useState<'all' | 'accepted' | 'pending' | 'blocked'>('all');
+  const [mediaInventory, setMediaInventory] = useState<{ customMedia: any[]; chatAttachments: any[] }>({
+    customMedia: [],
+    chatAttachments: [],
+  });
+  const [activityLogs, setActivityLogs] = useState<any[]>([]);
+  const [performanceData, setPerformanceData] = useState<any>(null);
+  const [analyticsData, setAnalyticsData] = useState<{ summary: any; generatedAt: string | null }>({
+    summary: null,
+    generatedAt: null,
+  });
+  const [platformSettingsState, setPlatformSettingsState] = useState<{
+    settings: PlatformOwnerSettings;
+    version: number;
+    updatedAt: string | null;
+  }>({
+    settings: DEFAULT_PLATFORM_OWNER_SETTINGS,
+    version: 1,
+    updatedAt: null,
+  });
 
   const [panels, setPanels] = useState<any[]>([]);
   const [editingPanel, setEditingPanel] = useState<{
@@ -214,9 +340,10 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
   const [economy, setEconomy] = useState<any>(null);
   const [subscriptions, setSubscriptions] = useState<any[]>([]);
   const [announcements, setAnnouncements] = useState<any[]>([]);
-  const [newAnnTitle, setNewAnnTitle] = useState('');
-  const [newAnnBody, setNewAnnBody] = useState('');
-  const [newAnnCat, setNewAnnCat] = useState('general');
+  const [announcementHistory, setAnnouncementHistory] = useState<any[]>([]);
+  const [roleModalUser, setRoleModalUser] = useState<OwnerModalUserSummary | null>(null);
+  const [tagModalUser, setTagModalUser] = useState<OwnerModalUserSummary | null>(null);
+  const [giftShardsTargetUser, setGiftShardsTargetUser] = useState<GiftShardsTargetUser | null>(null);
 
   const [notifTitle, setNotifTitle] = useState('');
   const [notifBody, setNotifBody] = useState('');
@@ -255,7 +382,6 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
         setAccessInfo(info);
         if (info.isOwner || info.isPanelAdmin) {
           setAccessState('authorized');
-          if (info.permissionCatalog) setPermCatalog(info.permissionCatalog);
         } else {
           setAccessState('denied');
         }
@@ -288,29 +414,96 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             break;
           }
           case 'users': {
-            const d = await ownerApi.fetchOwnerUsers({
-              q: userSearch,
-              status: userStatusFilter,
-              page: userPage,
-              limit: 20,
-            });
+            const [d, rRes, tRes] = await Promise.all([
+              ownerApi.fetchOwnerUsers({
+                q: userSearch,
+                status: userStatusFilter,
+                page: userPage,
+                limit: 20,
+              }),
+              roles.length === 0 ? ownerApi.fetchOwnerRoles('').catch(() => null) : Promise.resolve(null),
+              customTags.length === 0 ? ownerApi.fetchOwnerCustomTags().catch(() => null) : Promise.resolve(null),
+            ]);
             setUsers(dedupeById(d.users ?? []));
             setUserTotal(Number(d.total ?? 0));
             setUserTotalPages(Number(d.totalPages ?? 1));
             if (d.migration033Applied === false) setMigration033Missing(true);
+            if (rRes?.roles) setRoles(dedupeById(rRes.roles));
+            if (tRes?.customTags) setCustomTags(dedupeById(tRes.customTags));
             break;
           }
-          case 'give_coins':
-          case 'give_shards':
+          case 'custom_tags': {
+            const tRes = await ownerApi.fetchOwnerCustomTags();
+            setCustomTags(dedupeById(tRes.customTags ?? []));
+            break;
+          }
+          case 'give_coins': {
+            const rep = await ownerApi.fetchOwnerCoinReport().catch(() => null);
+            if (rep) setCoinReport({ report: rep.report, recentTransactions: rep.recentTransactions ?? [] });
+            break;
+          }
+          case 'gift_history':
           case 'shard_plans':
           case 'transactions':
             break;
-          case 'roles': {
+          case 'roles':
+          case 'permissions': {
             const d = await ownerApi.fetchOwnerRoles(roleSearch);
             setRoles(dedupeById(d.roles ?? []));
             setRoleAssignments(dedupeById(d.assignments ?? []));
-            if (d.permissionCatalog) setPermCatalog(d.permissionCatalog);
             if (d.migration033Applied === false) setMigration033Missing(true);
+            break;
+          }
+          case 'staff': {
+            const d = await ownerApi.fetchStaffList();
+            setStaffList(dedupeById(d.staff ?? []));
+            break;
+          }
+          case 'bans': {
+            const d = await ownerApi.fetchBans(bansActiveOnly);
+            setBans(dedupeById(d.bans ?? []));
+            break;
+          }
+          case 'mutes': {
+            const d = await ownerApi.fetchMutes(mutesActiveOnly);
+            setMutes(dedupeById(d.mutes ?? []));
+            break;
+          }
+          case 'chats': {
+            const d = await ownerApi.fetchChatsAdmin();
+            setChats(dedupeById(d.chats ?? []));
+            break;
+          }
+          case 'messages': {
+            const d = await ownerApi.fetchMessagesAdmin({ conversationId: messageConvFilter });
+            setAdminMessages(dedupeById(d.messages ?? []));
+            break;
+          }
+          case 'friends': {
+            const d = await ownerApi.fetchFriendsAdmin(friendsStatusFilter);
+            setFriendships(dedupeById(d.friendships ?? []));
+            break;
+          }
+          case 'media': {
+            const d = await ownerApi.fetchMediaAdmin();
+            setMediaInventory({
+              customMedia: dedupeById(d.customMedia ?? []),
+              chatAttachments: dedupeById(d.chatAttachments ?? []),
+            });
+            break;
+          }
+          case 'activity_logs': {
+            const d = await ownerApi.fetchActivityLogs();
+            setActivityLogs(d.entries ?? []);
+            break;
+          }
+          case 'performance': {
+            setPerformanceData(await ownerApi.fetchPerformanceMetrics());
+            break;
+          }
+          case 'analytics': {
+            const d = await ownerApi.fetchAnalyticsSummary();
+            setAnalyticsData({ summary: d.summary, generatedAt: d.generatedAt });
             break;
           }
           case 'panels': {
@@ -330,7 +523,8 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             if (d.migration033Applied === false) setMigration033Missing(true);
             break;
           }
-          case 'groups': {
+          case 'groups':
+          case 'polls': {
             const d = await ownerApi.fetchOwnerGroups();
             setGroups(dedupeById(d.groups ?? []));
             break;
@@ -348,7 +542,12 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             break;
           }
           case 'economy': {
-            setEconomy(await ownerApi.fetchOwnerEconomy());
+            const [eco, rep] = await Promise.all([
+              ownerApi.fetchOwnerEconomy(),
+              ownerApi.fetchOwnerCoinReport().catch(() => null),
+            ]);
+            setEconomy(eco);
+            if (rep) setCoinReport({ report: rep.report, recentTransactions: rep.recentTransactions ?? [] });
             break;
           }
           case 'subscriptions': {
@@ -359,6 +558,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
           case 'announcements': {
             const d = await ownerApi.fetchOwnerAnnouncements();
             setAnnouncements(dedupeById(d.announcements ?? []));
+            setAnnouncementHistory(dedupeById(d.history ?? []));
             if (d.migration033Applied === false) setMigration033Missing(true);
             break;
           }
@@ -410,8 +610,14 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             if (d.migration033Applied === false) setMigration033Missing(true);
             break;
           }
+          case 'security_settings':
           case 'owner_settings': {
-            setOwnerSettings(await ownerApi.fetchOwnerSettings());
+            const [legacyRes, advRes] = await Promise.all([
+              ownerApi.fetchOwnerSettings(),
+              ownerApi.fetchPlatformOwnerSettings().catch(() => null),
+            ]);
+            setOwnerSettings(legacyRes);
+            if (advRes) setPlatformSettingsState(advRes);
             break;
           }
         }
@@ -421,7 +627,24 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
         setLoading(false);
       }
     },
-    [accessState, userSearch, userStatusFilter, userPage, roleSearch, logFilter, logQuery, logFrom, logTo, logPage]
+    [
+      accessState,
+      userSearch,
+      userStatusFilter,
+      userPage,
+      roleSearch,
+      roles.length,
+      customTags.length,
+      bansActiveOnly,
+      mutesActiveOnly,
+      messageConvFilter,
+      friendsStatusFilter,
+      logFilter,
+      logQuery,
+      logFrom,
+      logTo,
+      logPage,
+    ]
   );
 
   useEffect(() => {
@@ -519,6 +742,24 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {(accessInfo?.isOwner || accessInfo?.permittedModules?.includes('owner_settings')) && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveSection('owner_settings');
+                setDrawerOpen(false);
+              }}
+              aria-label="Open Owner Settings"
+              className={`min-h-[40px] px-3 rounded-[16px] border-[1.5px] flex items-center gap-1.5 text-xs font-bold cursor-pointer press-scale transition ${
+                activeSection === 'owner_settings'
+                  ? 'bg-white text-black border-white'
+                  : 'bg-[#111111] text-white border-white/75 hover:border-white'
+              }`}
+            >
+              <Settings className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Settings</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void loadSection(activeSection)}
@@ -539,7 +780,53 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
       </header>
 
       <div className="flex-1 flex overflow-hidden relative">
-        {/* Navigation Drawer */}
+        {/* Desktop Persistent Categorized Sidebar */}
+        <aside
+          aria-label="Owner Panel Desktop Navigation"
+          className="hidden lg:flex w-72 h-full bg-[#000000] border-r-[1.5px] border-white flex-col overflow-y-auto shrink-0"
+        >
+          <div className="px-4 py-3 border-b border-white/25 flex items-center justify-between">
+            <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#DADADA]">
+              Modules ({visibleSections.length})
+            </span>
+          </div>
+          <div className="p-2.5 space-y-3">
+            {NAV_CATEGORY_ORDER.map((cat) => {
+              const items = visibleSections.filter((s) => s.category === cat);
+              if (items.length === 0) return null;
+              return (
+                <div key={cat} className="space-y-1">
+                  <p className="px-3 pt-1 text-[10px] font-bold uppercase tracking-[0.14em] text-[#BDBDBD]">
+                    {cat}
+                  </p>
+                  {items.map(({ id, label, Icon }) => {
+                    const active = activeSection === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setActiveSection(id)}
+                        className={`w-full px-3.5 py-2 rounded-[14px] text-xs font-semibold flex items-center justify-between transition cursor-pointer ${
+                          active
+                            ? 'bg-white text-black border border-white'
+                            : 'bg-transparent text-white hover:bg-white/10 border border-transparent'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <Icon className="w-4 h-4 shrink-0" />
+                          <span className="truncate">{label}</span>
+                        </span>
+                        <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </div>
+        </aside>
+
+        {/* Mobile Navigation Drawer */}
         <AnimatePresence>
           {drawerOpen && (
             <React.Fragment key="owner-drawer-content">
@@ -558,7 +845,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                 animate={{ x: 0, opacity: 1 }}
                 exit={reducedMotion ? undefined : { x: -290, opacity: 0 }}
                 transition={{ duration: reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
-                className="absolute lg:relative z-30 w-72 h-full bg-[#000000] border-r-[1.5px] border-white flex flex-col overflow-y-auto shrink-0"
+                className="absolute lg:hidden z-30 w-72 h-full bg-[#000000] border-r-[1.5px] border-white flex flex-col overflow-y-auto shrink-0"
               >
                 <div className="px-4 py-3 border-b border-white/25 flex items-center justify-between">
                   <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#DADADA]">
@@ -573,41 +860,16 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                     <X className="w-4 h-4" />
                   </button>
                 </div>
-                <div className="p-2.5 space-y-1">
-                  {visibleSections
-                    .filter((s) => PRIMARY_SECTIONS.includes(s.id))
-                    .map(({ id, label, Icon }) => {
-                      const active = activeSection === id;
-                      return (
-                        <button
-                          key={id}
-                          type="button"
-                          onClick={() => {
-                            setActiveSection(id);
-                            setDrawerOpen(false);
-                          }}
-                          className={`w-full px-3.5 py-2.5 rounded-[16px] text-xs font-semibold flex items-center justify-between transition cursor-pointer ${
-                            active
-                              ? 'bg-white text-black border border-white'
-                              : 'bg-transparent text-white hover:bg-white/10 border border-transparent'
-                          }`}
-                        >
-                          <span className="flex items-center gap-2.5 min-w-0">
-                            <Icon className="w-4 h-4 shrink-0" />
-                            <span className="truncate">{label}</span>
-                          </span>
-                          <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-75" />
-                        </button>
-                      );
-                    })}
-                  {visibleSections.some((s) => !PRIMARY_SECTIONS.includes(s.id)) && (
-                    <div className="pt-3 mt-2 border-t border-white/15 space-y-1">
-                      <p className="px-3 pb-1 text-[10px] font-bold uppercase tracking-[0.14em] text-[#BDBDBD]">
-                        System &amp; Moderation
-                      </p>
-                      {visibleSections
-                        .filter((s) => !PRIMARY_SECTIONS.includes(s.id))
-                        .map(({ id, label, Icon }) => {
+                <div className="p-2.5 space-y-3">
+                  {NAV_CATEGORY_ORDER.map((cat) => {
+                    const items = visibleSections.filter((s) => s.category === cat);
+                    if (items.length === 0) return null;
+                    return (
+                      <div key={cat} className="space-y-1">
+                        <p className="px-3 pt-1 text-[10px] font-bold uppercase tracking-[0.14em] text-[#BDBDBD]">
+                          {cat}
+                        </p>
+                        {items.map(({ id, label, Icon }) => {
                           const active = activeSection === id;
                           return (
                             <button
@@ -617,7 +879,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                                 setActiveSection(id);
                                 setDrawerOpen(false);
                               }}
-                              className={`w-full px-3.5 py-2.5 rounded-[16px] text-xs font-semibold flex items-center justify-between transition cursor-pointer ${
+                              className={`w-full px-3.5 py-2 rounded-[14px] text-xs font-semibold flex items-center justify-between transition cursor-pointer ${
                                 active
                                   ? 'bg-white text-black border border-white'
                                   : 'bg-transparent text-white hover:bg-white/10 border border-transparent'
@@ -631,8 +893,9 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                             </button>
                           );
                         })}
-                    </div>
-                  )}
+                      </div>
+                    );
+                  })}
                 </div>
               </motion.nav>
             </React.Fragment>
@@ -758,6 +1021,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                         </div>
                       )}
                     </div>
+                    <OwnerAppInfoSection />
                   </>
                 )}
               </div>
@@ -812,20 +1076,54 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                 {selectedUserDetail && (
                   <div className={`${CARD} space-y-4`}>
                     <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 space-y-1">
-                        <h3 className="font-display text-base font-bold uppercase text-white">
-                          {selectedUserDetail.user?.display_name || 'Player'}{' '}
-                          <span className="text-xs font-sans font-normal text-[#DADADA]">
-                            @{selectedUserDetail.user?.username || 'unknown'}
-                          </span>
-                        </h3>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-[11px] text-[#DADADA] break-all">
-                            ID: {selectedUserDetail.user?.id}
-                          </span>
-                          {selectedUserDetail.user?.id && (
-                            <CopyIdButton value={selectedUserDetail.user.id} onCopied={showToast} />
-                          )}
+                      <div className="flex items-start gap-3 min-w-0">
+                        {selectedUserDetail.user?.avatar_url ? (
+                          <img
+                            src={selectedUserDetail.user.avatar_url}
+                            alt={selectedUserDetail.user?.display_name || 'Player'}
+                            loading="lazy"
+                            decoding="async"
+                            className="w-11 h-11 rounded-[12px] object-cover border border-white/30 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-11 h-11 rounded-[12px] bg-[#181818] border border-white/30 flex items-center justify-center font-display font-bold text-sm text-white shrink-0">
+                            {String(selectedUserDetail.user?.display_name || selectedUserDetail.user?.username || 'P').slice(0, 1).toUpperCase()}
+                          </div>
+                        )}
+                        <div className="min-w-0 space-y-1">
+                          <h3 className="font-display text-base font-bold uppercase text-white flex flex-wrap items-center gap-2">
+                            <span>{selectedUserDetail.user?.display_name || 'Player'}</span>
+                            <span className="text-xs font-sans font-normal text-[#DADADA]">
+                              @{selectedUserDetail.user?.username || 'unknown'}
+                            </span>
+                            <StaffTeamBadge
+                              isStaff={Boolean(selectedUserDetail.user?.is_staff)}
+                              label={selectedUserDetail.user?.staff_badge_label}
+                              compact
+                            />
+                            <ProfileTagBadge profile={selectedUserDetail.user} compact />
+                          </h3>
+                          {Array.isArray(selectedUserDetail.user?.assigned_roles) &&
+                            selectedUserDetail.user.assigned_roles.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {selectedUserDetail.user.assigned_roles.map((r: any) => (
+                                  <span
+                                    key={r.id || r.name}
+                                    className="px-2 py-0.5 rounded-[6px] bg-[#181818] border border-white/25 text-[10px] font-bold uppercase text-white"
+                                  >
+                                    {r.name}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-[11px] text-[#DADADA] break-all">
+                              ID: {selectedUserDetail.user?.id}
+                            </span>
+                            {selectedUserDetail.user?.id && (
+                              <CopyIdButton value={selectedUserDetail.user.id} onCopied={showToast} />
+                            )}
+                          </div>
                         </div>
                       </div>
                       <button
@@ -889,6 +1187,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                         <button
                           type="button"
                           onClick={() => {
+                            setCoinActionMode('grant');
                             setPrefillGrantUser(selectedUserDetail.user);
                             setActiveSection('give_coins');
                           }}
@@ -900,13 +1199,22 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                         <button
                           type="button"
                           onClick={() => {
+                            setCoinActionMode('deduct');
                             setPrefillGrantUser(selectedUserDetail.user);
-                            setActiveSection('give_shards');
+                            setActiveSection('give_coins');
                           }}
                           className={BTN_OUTLINE}
                         >
-                          <Gem className="w-3.5 h-3.5 inline mr-1.5" />
-                          Give Shards
+                          <Coins className="w-3.5 h-3.5 inline mr-1.5" />
+                          Deduct Coins
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setGiftShardsTargetUser(selectedUserDetail.user)}
+                          className={BTN_OUTLINE}
+                        >
+                          <Gift className="w-3.5 h-3.5 inline mr-1.5" />
+                          GIFT SHARDS
                         </button>
                       </div>
                     )}
@@ -949,6 +1257,32 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                       placeholder="Moderation note / reason for next action..."
                       className={INPUT_CLS}
                     />
+                    {selectedUserDetail.user?.id && (
+                      <OwnerUserOfficialBadgesCard
+                        userId={selectedUserDetail.user.id}
+                        canManage={Boolean(accessInfo?.isOwner || accessInfo?.permissions?.['tags.manage'])}
+                        onToast={showToast}
+                      />
+                    )}
+                    <OwnerUserModerationControls
+                      user={selectedUserDetail.user}
+                      availableRoles={roles}
+                      customTags={customTags}
+                      isOwner={Boolean(accessInfo?.isOwner)}
+                      canBan={Boolean(accessInfo?.isOwner || accessInfo?.permissions?.['users.ban'])}
+                      canMute={Boolean(accessInfo?.isOwner || accessInfo?.permissions?.['users.mute'])}
+                      canManageStaff={Boolean(accessInfo?.isOwner || accessInfo?.permissions?.['users.staff_badge'])}
+                      canManageTags={Boolean(accessInfo?.isOwner || accessInfo?.permissions?.['tags.manage'])}
+                      modReason={modReason}
+                      onRefreshUser={async () => {
+                        const refreshed = await ownerApi.fetchOwnerUserDetail(selectedUserDetail.user.id);
+                        setSelectedUserDetail(refreshed);
+                        await loadSection('users');
+                      }}
+                      onToast={showToast}
+                      onError={setErrorMsg}
+                      onConfirmDialog={setConfirmDialog}
+                    />
                     <div className="space-y-2">
                       <p className="text-[11px] font-bold uppercase text-[#DADADA]">Moderation History</p>
                       {(selectedUserDetail.moderationHistory ?? []).length === 0 ? (
@@ -975,17 +1309,36 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                     {users.map((u) => (
                       <div key={u.id} className={`${CARD} space-y-3`}>
                         <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="font-display text-sm font-bold text-white truncate">
-                              {u.display_name || 'Player'}
-                            </p>
-                            <p className="text-xs text-[#DADADA] truncate">
-                              @{u.username || 'unknown'} · Joined {formatDate(u.created_at)}
-                            </p>
-                            {accessInfo?.isOwner && u.email && (
-                              <p className="text-[11px] text-[#BDBDBD] truncate">{u.email}</p>
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            {u.avatar_url ? (
+                              <img
+                                src={u.avatar_url}
+                                alt={u.display_name || 'Player'}
+                                loading="lazy"
+                                decoding="async"
+                                className="w-9 h-9 rounded-[10px] object-cover border border-white/25 shrink-0"
+                              />
+                            ) : (
+                              <div className="w-9 h-9 rounded-[10px] bg-[#181818] border border-white/25 flex items-center justify-center font-display font-bold text-xs text-white shrink-0">
+                                {String(u.display_name || u.username || 'P').slice(0, 1).toUpperCase()}
+                              </div>
                             )}
-                            <p className="font-mono text-[10px] text-[#BDBDBD] truncate">ID: {u.id}</p>
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <p className="font-display text-sm font-bold text-white truncate">
+                                  {u.display_name || 'Player'}
+                                </p>
+                                <StaffTeamBadge isStaff={Boolean(u.is_staff)} label={u.staff_badge_label} compact />
+                                <ProfileTagBadge profile={u} compact />
+                              </div>
+                              <p className="text-xs text-[#DADADA] truncate">
+                                @{u.username || 'unknown'} · Joined {formatDate(u.created_at)}
+                              </p>
+                              {accessInfo?.isOwner && u.email && (
+                                <p className="text-[11px] text-[#BDBDBD] truncate">{u.email}</p>
+                              )}
+                              <p className="font-mono text-[10px] text-[#BDBDBD] truncate">ID: {u.id}</p>
+                            </div>
                           </div>
                           <span className="px-2.5 py-1 rounded-[12px] bg-white text-black font-bold text-[10px] uppercase shrink-0">
                             {u.account_status || 'active'}
@@ -1019,6 +1372,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  setCoinActionMode('grant');
                                   setPrefillGrantUser(u);
                                   setActiveSection('give_coins');
                                 }}
@@ -1028,13 +1382,11 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setPrefillGrantUser(u);
-                                  setActiveSection('give_shards');
-                                }}
+                                onClick={() => setGiftShardsTargetUser(u)}
                                 className={BTN_OUTLINE}
                               >
-                                + Shards
+                                <Gift className="w-3.5 h-3.5 inline mr-1.5" />
+                                GIFT SHARDS
                               </button>
                             </>
                           )}
@@ -1079,6 +1431,22 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                               Suspend
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => setRoleModalUser(u)}
+                            className={`${BTN_OUTLINE} inline-flex items-center gap-1.5`}
+                          >
+                            <Shield className="w-3.5 h-3.5" />
+                            Add Role
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTagModalUser(u)}
+                            className={`${BTN_OUTLINE} inline-flex items-center gap-1.5`}
+                          >
+                            <Tag className="w-3.5 h-3.5" />
+                            Add Tag
+                          </button>
                         </div>
                       </div>
                     ))}
@@ -1110,24 +1478,49 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             )}
 
             {activeSection === 'give_coins' && accessInfo?.isOwner && (
-              <OwnerCurrencyGrantSection
-                currency="coins"
-                initialUser={prefillGrantUser}
-                onConsumeInitialUser={() => setPrefillGrantUser(null)}
-                onConfirmDialog={setConfirmDialog}
-                onToast={showToast}
-                onMigration038Missing={() => setMigration038Missing(true)}
-              />
+              <div className="space-y-4">
+                <OwnerCurrencyGrantSection
+                  currency="coins"
+                  initialMode={coinActionMode}
+                  initialUser={prefillGrantUser}
+                  onConsumeInitialUser={() => setPrefillGrantUser(null)}
+                  onConfirmDialog={setConfirmDialog}
+                  onToast={showToast}
+                  onMigration038Missing={() => setMigration038Missing(true)}
+                  onGranted={() => {
+                    void ownerApi
+                      .fetchOwnerCoinReport()
+                      .then((rep) =>
+                        setCoinReport({
+                          report: rep.report,
+                          recentTransactions: rep.recentTransactions ?? [],
+                        })
+                      )
+                      .catch(() => null);
+                  }}
+                />
+                <OwnerCoinReportsCard
+                  report={coinReport.report}
+                  recentTransactions={coinReport.recentTransactions}
+                  onRefresh={() => {
+                    void ownerApi
+                      .fetchOwnerCoinReport()
+                      .then((rep) =>
+                        setCoinReport({
+                          report: rep.report,
+                          recentTransactions: rep.recentTransactions ?? [],
+                        })
+                      )
+                      .catch(() => null);
+                  }}
+                />
+              </div>
             )}
 
-            {activeSection === 'give_shards' && accessInfo?.isOwner && (
-              <OwnerCurrencyGrantSection
-                currency="shards"
-                initialUser={prefillGrantUser}
-                onConsumeInitialUser={() => setPrefillGrantUser(null)}
+            {activeSection === 'gift_history' && accessInfo?.isOwner && (
+              <OwnerGiftHistorySection
                 onConfirmDialog={setConfirmDialog}
                 onToast={showToast}
-                onMigration038Missing={() => setMigration038Missing(true)}
               />
             )}
 
@@ -1145,229 +1538,147 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
               />
             )}
 
-            {activeSection === 'roles' && (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h2 className="font-display text-lg font-bold uppercase">Roles &amp; Permissions</h2>
-                  <div className="flex items-center gap-2">
-                    <input
-                      value={roleSearch}
-                      onChange={(e) => setRoleSearch(e.target.value)}
-                      placeholder="Search roles..."
-                      className={`${INPUT_CLS} w-44`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditingRole({ name: '', description: '', permissions: {} })
-                      }
-                      className={`${BTN_PRIMARY} flex items-center gap-1.5`}
-                    >
-                      <Plus className="w-4 h-4" /> New Role
-                    </button>
-                  </div>
-                </div>
+            {(activeSection === 'roles' || activeSection === 'permissions') && (
+              <OwnerRolesPermissionsSection
+                mode={activeSection === 'permissions' ? 'permissions' : 'roles'}
+                roles={roles}
+                roleAssignments={roleAssignments}
+                roleSearch={roleSearch}
+                onRoleSearchChange={setRoleSearch}
+                loading={loading}
+                canManageRoles={Boolean(accessInfo?.isOwner || accessInfo?.permissions?.['roles.manage'])}
+                onReload={() => loadSection(activeSection)}
+                onOpenCustomTags={() => setActiveSection('custom_tags')}
+                onToast={showToast}
+                onError={setErrorMsg}
+                onConfirmDialog={setConfirmDialog}
+              />
+            )}
 
-                {editingRole && (
-                  <div className={`${CARD} space-y-4`}>
-                    <h3 className="font-display text-sm font-bold uppercase">
-                      {editingRole.id ? 'Edit Role' : 'Create Custom Role'}
-                    </h3>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <input
-                        value={editingRole.name}
-                        onChange={(e) => setEditingRole({ ...editingRole, name: e.target.value })}
-                        placeholder="Role Name"
-                        className={INPUT_CLS}
-                      />
-                      <input
-                        value={editingRole.description}
-                        onChange={(e) => setEditingRole({ ...editingRole, description: e.target.value })}
-                        placeholder="Description"
-                        className={INPUT_CLS}
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      {Object.entries(permCatalog).map(([cat, perms]) => {
-                        const open = expandedCats[cat] ?? true;
-                        return (
-                          <div key={cat} className={INNER_CARD}>
-                            <button
-                              type="button"
-                              onClick={() => setExpandedCats((prev) => ({ ...prev, [cat]: !open }))}
-                              className="w-full flex items-center justify-between text-xs font-bold uppercase tracking-wider cursor-pointer"
-                            >
-                              <span>{cat}</span>
-                              <ChevronDown className={`w-4 h-4 transition-transform ${open ? 'rotate-180' : ''}`} />
-                            </button>
-                            {open && (
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-3">
-                                {Array.from(new Set(perms)).map((p) => {
-                                  const checked = Boolean(editingRole.permissions[p]);
-                                  return (
-                                    <label
-                                      key={p}
-                                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-[14px] bg-[#000000] border border-white/25 text-xs cursor-pointer"
-                                    >
-                                      <span className="font-mono text-white">{p}</span>
-                                      <input
-                                        type="checkbox"
-                                        checked={checked}
-                                        onChange={(e) =>
-                                          setEditingRole({
-                                            ...editingRole,
-                                            permissions: { ...editingRole.permissions, [p]: e.target.checked },
-                                          })
-                                        }
-                                        className="w-4 h-4 accent-white"
-                                      />
-                                    </label>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                    <div className="flex items-center gap-2 justify-end">
-                      <button type="button" onClick={() => setEditingRole(null)} className={BTN_OUTLINE}>
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            if (editingRole.id) {
-                              await ownerApi.updateOwnerRole(editingRole.id, editingRole);
-                              showToast('Role updated.');
-                            } else {
-                              await ownerApi.createOwnerRole(editingRole);
-                              showToast('Role created.');
-                            }
-                            setEditingRole(null);
-                            await loadSection('roles');
-                          } catch (err) {
-                            setErrorMsg(err instanceof Error ? err.message : 'Unable to save role.');
-                          }
-                        }}
-                        className={BTN_PRIMARY}
-                      >
-                        Save Role
-                      </button>
-                    </div>
-                  </div>
-                )}
+            {activeSection === 'custom_tags' && (
+              <OwnerCustomTagsManagerSection
+                tags={customTags}
+                loading={loading}
+                canManage={Boolean(accessInfo?.isOwner || accessInfo?.permissions?.['tags.manage'])}
+                onReload={() => loadSection('custom_tags')}
+                onToast={showToast}
+                onError={setErrorMsg}
+                onConfirmDialog={setConfirmDialog}
+              />
+            )}
 
-                {loading ? (
-                  <SkeletonList rows={3} />
-                ) : (
-                  <div className="space-y-3">
-                    {roles.map((r) => (
-                      <div key={r.id} className={`${CARD} space-y-3`}>
-                        <div className="flex items-center justify-between gap-3">
-                          <div>
-                            <p className="font-display text-sm font-bold text-white flex items-center gap-2">
-                              {r.name}
-                              {r.is_protected && (
-                                <span className="px-2 py-0.5 rounded-full bg-white text-black text-[10px] font-bold uppercase">
-                                  Protected
-                                </span>
-                              )}
-                            </p>
-                            <p className="text-xs text-[#DADADA]">{r.description || r.slug}</p>
-                          </div>
-                          {!r.is_protected && (
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setEditingRole({
-                                    id: r.id,
-                                    name: r.name,
-                                    description: r.description || '',
-                                    permissions: r.permissions || {},
-                                  })
-                                }
-                                className={BTN_OUTLINE}
-                              >
-                                Edit
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setConfirmDialog({
-                                    title: 'Delete Role',
-                                    message: `Delete role "${r.name}"? Assigned users will lose its permissions.`,
-                                    confirmLabel: 'Delete',
-                                    onConfirm: async () => {
-                                      await ownerApi.deleteOwnerRole(r.id);
-                                      showToast('Role deleted.');
-                                      await loadSection('roles');
-                                    },
-                                  })
-                                }
-                                className={BTN_OUTLINE}
-                                aria-label={`Delete ${r.name}`}
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                        {!r.is_protected && (
-                          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/15">
-                            <input
-                              value={assignRoleUserId}
-                              onChange={(e) => setAssignRoleUserId(e.target.value)}
-                              placeholder="Profile UUID to assign..."
-                              className={`${INPUT_CLS} max-w-xs`}
-                            />
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                if (!assignRoleUserId.trim()) return;
-                                try {
-                                  await ownerApi.assignOwnerRole(r.id, assignRoleUserId.trim());
-                                  setAssignRoleUserId('');
-                                  showToast(`Assigned user to ${r.name}.`);
-                                  await loadSection('roles');
-                                } catch (err) {
-                                  setErrorMsg(err instanceof Error ? err.message : 'Unable to assign user.');
-                                }
-                              }}
-                              className={BTN_OUTLINE}
-                            >
-                              Assign
-                            </button>
-                            {dedupeById(roleAssignments)
-                              .filter((a) => a.role_id === r.id)
-                              .map((a) => (
-                                <span
-                                  key={a.id}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-white/40 text-[11px]"
-                                >
-                                  @{a.profiles?.username || a.user_id.slice(0, 8)}
-                                  <button
-                                    type="button"
-                                    onClick={async () => {
-                                      await ownerApi.unassignOwnerRole(r.id, a.user_id);
-                                      await loadSection('roles');
-                                    }}
-                                    className="cursor-pointer"
-                                    aria-label="Remove assignment"
-                                  >
-                                    <X className="w-3 h-3" />
-                                  </button>
-                                </span>
-                              ))}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+            {activeSection === 'staff' && (
+              <OwnerStaffSection
+                staff={staffList}
+                canManageStaff={Boolean(accessInfo?.isOwner || accessInfo?.permissions?.['users.staff_badge'])}
+                onReload={() => loadSection('staff')}
+                onToast={showToast}
+                onError={setErrorMsg}
+              />
+            )}
+
+            {activeSection === 'bans' && (
+              <OwnerBansSection
+                bans={bans}
+                activeOnly={bansActiveOnly}
+                onToggleActiveOnly={(val) => {
+                  setBansActiveOnly(val);
+                }}
+                onUnban={async (userId) => {
+                  await ownerApi.unbanUser(userId, { reason: 'Lifted from Ban Management' });
+                  showToast('User unbanned.');
+                  await loadSection('bans');
+                }}
+              />
+            )}
+
+            {activeSection === 'mutes' && (
+              <OwnerMutesSection
+                mutes={mutes}
+                activeOnly={mutesActiveOnly}
+                onToggleActiveOnly={(val) => {
+                  setMutesActiveOnly(val);
+                }}
+                onUnmute={async (userId) => {
+                  await ownerApi.unmuteUser(userId, { reason: 'Lifted from Mute Management' });
+                  showToast('User unmuted.');
+                  await loadSection('mutes');
+                }}
+              />
+            )}
+
+            {activeSection === 'chats' && (
+              <OwnerChatsSection
+                chats={chats}
+                onFilter={async (q, type) => {
+                  const res = await ownerApi.fetchChatsAdmin({ q, type });
+                  setChats(dedupeById(res.chats ?? []));
+                }}
+                onInspectMessages={(conversationId) => {
+                  setMessageConvFilter(conversationId);
+                  setActiveSection('messages');
+                }}
+              />
+            )}
+
+            {activeSection === 'messages' && (
+              <OwnerMessagesSection
+                messages={adminMessages}
+                initialConversationId={messageConvFilter}
+                onSearch={async (q, conversationId) => {
+                  setMessageConvFilter(conversationId);
+                  const res = await ownerApi.fetchMessagesAdmin({ q, conversationId });
+                  setAdminMessages(dedupeById(res.messages ?? []));
+                }}
+                onDeleteMessage={async (messageId, reason) => {
+                  await ownerApi.deleteMessageAdmin(messageId, reason);
+                  showToast('Message removed by moderation.');
+                  await loadSection('messages');
+                }}
+                onConfirmDialog={setConfirmDialog}
+              />
+            )}
+
+            {activeSection === 'friends' && (
+              <OwnerFriendsSection
+                friendships={friendships}
+                statusFilter={friendsStatusFilter}
+                onStatusFilterChange={setFriendsStatusFilter}
+                onDeleteFriendship={async (id) => {
+                  await ownerApi.deleteFriendshipAdmin(id);
+                  showToast('Friendship record removed.');
+                  await loadSection('friends');
+                }}
+                onConfirmDialog={setConfirmDialog}
+              />
+            )}
+
+            {activeSection === 'media' && (
+              <OwnerMediaSection
+                customMedia={mediaInventory.customMedia}
+                chatAttachments={mediaInventory.chatAttachments}
+                onDeleteMedia={async (source, id) => {
+                  await ownerApi.deleteMediaAdmin(source, id);
+                  showToast('Media item removed.');
+                  await loadSection('media');
+                }}
+                onConfirmDialog={setConfirmDialog}
+              />
+            )}
+
+            {activeSection === 'activity_logs' && (
+              <OwnerActivityLogsSection entries={activityLogs} />
+            )}
+
+            {activeSection === 'performance' && (
+              <OwnerPerformanceSection data={performanceData} />
+            )}
+
+            {activeSection === 'analytics' && (
+              <OwnerAnalyticsSection
+                summary={analyticsData.summary}
+                generatedAt={analyticsData.generatedAt}
+              />
             )}
 
             {activeSection === 'panels' && (
@@ -1716,34 +2027,41 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             )}
 
             {activeSection === 'economy' && (
-              <div className={`${CARD} space-y-4`}>
-                <h2 className="font-display text-lg font-bold uppercase">Coins &amp; Economy</h2>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className={INNER_CARD}>
-                    <p className="text-[11px] uppercase text-[#DADADA]">Sampled Accounts</p>
-                    <p className="font-display text-xl font-bold">{economy?.sampledAccounts ?? 0}</p>
-                  </div>
-                  <div className={INNER_CARD}>
-                    <p className="text-[11px] uppercase text-[#DADADA]">Total Coins (Sampled)</p>
-                    <p className="font-display text-xl font-bold">
-                      {Number(economy?.totalCoinsSampled ?? 0).toLocaleString()}
-                    </p>
-                  </div>
-                  <div className={INNER_CARD}>
-                    <p className="text-[11px] uppercase text-[#DADADA]">Total Shards (Sampled)</p>
-                    <p className="font-display text-xl font-bold">
-                      {Number(economy?.totalShardsSampled ?? 0).toLocaleString()}
-                    </p>
-                  </div>
-                </div>
-                <div className="space-y-2">
-                  <p className="text-[11px] font-bold uppercase text-[#DADADA]">Recent Coin Ledger</p>
-                  {dedupeById(economy?.recentTransactions ?? []).map((tx: any) => (
-                    <div key={tx.id} className={`${INNER_CARD} flex items-center justify-between text-xs`}>
-                      <span>{tx.tx_type} ({tx.source_type})</span>
-                      <span className="font-mono font-bold">{tx.amount > 0 ? `+${tx.amount}` : tx.amount}</span>
+              <div className="space-y-4">
+                <OwnerCoinReportsCard
+                  report={coinReport.report}
+                  recentTransactions={coinReport.recentTransactions}
+                  onRefresh={() => void loadSection('economy')}
+                />
+                <div className={`${CARD} space-y-4`}>
+                  <h2 className="font-display text-lg font-bold uppercase">Coins &amp; Economy</h2>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className={INNER_CARD}>
+                      <p className="text-[11px] uppercase text-[#DADADA]">Sampled Accounts</p>
+                      <p className="font-display text-xl font-bold tabular-nums">{economy?.sampledAccounts ?? 0}</p>
                     </div>
-                  ))}
+                    <div className={INNER_CARD}>
+                      <p className="text-[11px] uppercase text-[#DADADA]">Total Coins (Sampled)</p>
+                      <p className="font-display text-xl font-bold tabular-nums">
+                        {Number(economy?.totalCoinsSampled ?? 0).toLocaleString()}
+                      </p>
+                    </div>
+                    <div className={INNER_CARD}>
+                      <p className="text-[11px] uppercase text-[#DADADA]">Total Shards (Sampled)</p>
+                      <p className="font-display text-xl font-bold tabular-nums">
+                        {Number(economy?.totalShardsSampled ?? 0).toLocaleString()}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    <p className="text-[11px] font-bold uppercase text-[#DADADA]">Recent Coin Ledger</p>
+                    {dedupeById(economy?.recentTransactions ?? []).map((tx: any) => (
+                      <div key={tx.id} className={`${INNER_CARD} flex items-center justify-between text-xs`}>
+                        <span>{tx.tx_type} ({tx.source_type})</span>
+                        <span className="font-mono font-bold tabular-nums">{tx.amount > 0 ? `+${tx.amount}` : tx.amount}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}
@@ -1770,59 +2088,27 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             )}
 
             {activeSection === 'announcements' && (
-              <div className={`${CARD} space-y-4`}>
-                <h2 className="font-display text-lg font-bold uppercase">Announcements</h2>
-                <div className="space-y-2.5">
-                  <input value={newAnnTitle} onChange={(e) => setNewAnnTitle(e.target.value)} placeholder="Title" className={INPUT_CLS} />
-                  <textarea value={newAnnBody} onChange={(e) => setNewAnnBody(e.target.value)} rows={3} placeholder="Announcement message..." className={INPUT_CLS} />
-                  <div className="flex items-center gap-2">
-                    <select value={newAnnCat} onChange={(e) => setNewAnnCat(e.target.value)} className={`${INPUT_CLS} max-w-[180px]`}>
-                      <option value="general">General</option>
-                      <option value="maintenance">Maintenance</option>
-                      <option value="release">Release</option>
-                      <option value="security">Security</option>
-                    </select>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          await ownerApi.createOwnerAnnouncement({ title: newAnnTitle, body: newAnnBody, category: newAnnCat });
-                          setNewAnnTitle('');
-                          setNewAnnBody('');
-                          showToast('Announcement published.');
-                          await loadSection('announcements');
-                        } catch (err) {
-                          setErrorMsg(err instanceof Error ? err.message : 'Unable to create announcement.');
-                        }
-                      }}
-                      className={BTN_PRIMARY}
-                    >
-                      Publish
-                    </button>
-                  </div>
-                </div>
-                <div className="space-y-2">
-                  {announcements.map((a) => (
-                    <div key={a.id} className={`${INNER_CARD} flex items-start justify-between gap-3 text-xs`}>
-                      <div>
-                        <p className="font-bold text-white">{a.title}</p>
-                        <p className="text-[#DADADA] mt-1">{a.body}</p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await ownerApi.deleteOwnerAnnouncement(a.id);
-                          await loadSection('announcements');
-                        }}
-                        className={BTN_OUTLINE}
-                        aria-label="Delete announcement"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <OwnerAnnouncementsSection
+                announcements={announcements}
+                history={announcementHistory}
+                onRefresh={() => loadSection('announcements')}
+                onToast={showToast}
+                onError={setErrorMsg}
+                onConfirmDialog={setConfirmDialog}
+              />
+            )}
+
+            {activeSection === 'boosts' && <OwnerBoostsSection />}
+
+            {activeSection === 'polls' && (
+              <OwnerPollsSection
+                servers={groups.map((g) => ({
+                  id: String(g.id),
+                  name: String(g.name || 'Unnamed Server'),
+                  icon_url: (g.icon_url as string | null) || null,
+                }))}
+                onNotify={showToast}
+              />
             )}
 
             {activeSection === 'notifications' && (
@@ -2031,16 +2317,35 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
               </div>
             )}
 
-            {activeSection === 'owner_settings' && (
-              <div className={`${CARD} space-y-3 text-xs`}>
-                <h2 className="font-display text-lg font-bold uppercase">Owner Settings</h2>
-                <div className={INNER_CARD}>Configured Owner Email: <strong>{ownerSettings?.ownerEmail || '—'}</strong></div>
-                <div className={INNER_CARD}>Owner UID Env Set: <strong>{ownerSettings?.ownerUidConfigured ? 'YES' : 'NO'}</strong></div>
-                <div className={INNER_CARD}>Firebase Admin Ready: <strong>{ownerSettings?.firebaseAdminReady ? 'YES' : 'NO'}</strong></div>
-                <div className={INNER_CARD}>Unity Test Mode: <strong>{ownerSettings?.unityTestMode ? 'TRUE' : 'FALSE'}</strong></div>
-                <div className={INNER_CARD}>Live Monetization: <strong>{ownerSettings?.liveMonetizationEnabled ? 'ENABLED' : 'DISABLED'}</strong></div>
-                <div className={INNER_CARD}>Active Profile ID: <strong className="font-mono">{profile.id}</strong></div>
-              </div>
+            {(activeSection === 'owner_settings' || activeSection === 'security_settings') && (
+              <OwnerAdvancedSettingsSection
+                focusMode={activeSection === 'security_settings' ? 'security' : 'all'}
+                initialSettings={platformSettingsState.settings}
+                version={platformSettingsState.version}
+                updatedAt={platformSettingsState.updatedAt}
+                legacyEnvSettings={activeSection === 'owner_settings' ? ownerSettings : undefined}
+                historyEntries={settingsHistory}
+                onLoadHistory={async () => {
+                  const res = await ownerApi.fetchOwnerSettingsHistory();
+                  setSettingsHistory(res.history ?? []);
+                }}
+                activeProfileId={profile.id}
+                onSave={async (nextSettings) => {
+                  try {
+                    const updated = await ownerApi.updatePlatformOwnerSettings(nextSettings);
+                    setPlatformSettingsState(updated);
+                    showToast(`Saved platform settings (v${updated.version}).`);
+                  } catch (err) {
+                    setErrorMsg(err instanceof Error ? err.message : 'Unable to save settings.');
+                  }
+                }}
+                onResetDefaults={async () => {
+                  const reset = await ownerApi.resetPlatformOwnerSettings();
+                  setPlatformSettingsState(reset);
+                  showToast('Restored default owner settings.');
+                }}
+                onConfirmDialog={setConfirmDialog}
+              />
             )}
           </div>
         </main>
@@ -2102,6 +2407,60 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
+      {/* User Management Quick Role & Tag Modals */}
+      {roleModalUser && (
+        <OwnerAssignRoleModal
+          user={roleModalUser}
+          availableRoles={roles}
+          isOwnerViewer={Boolean(accessInfo?.isOwner)}
+          onClose={() => setRoleModalUser(null)}
+          onSaved={async (msg) => {
+            showToast(msg);
+            if (selectedUserDetail?.user?.id === roleModalUser.id) {
+              const refreshed = await ownerApi.fetchOwnerUserDetail(roleModalUser.id).catch(() => null);
+              if (refreshed) setSelectedUserDetail(refreshed);
+            }
+            await loadSection('users');
+          }}
+        />
+      )}
+
+      {tagModalUser && (
+        <OwnerAssignTagModal
+          user={tagModalUser}
+          savedPresets={customTags}
+          onClose={() => setTagModalUser(null)}
+          onPresetsChanged={async () => {
+            const tRes = await ownerApi.fetchOwnerCustomTags().catch(() => null);
+            if (tRes?.customTags) setCustomTags(dedupeById(tRes.customTags));
+          }}
+          onSaved={async (msg) => {
+            showToast(msg);
+            if (selectedUserDetail?.user?.id === tagModalUser.id) {
+              const refreshed = await ownerApi.fetchOwnerUserDetail(tagModalUser.id).catch(() => null);
+              if (refreshed) setSelectedUserDetail(refreshed);
+            }
+            await loadSection('users');
+          }}
+        />
+      )}
+
+      <GiftShardsPlanModal
+        open={Boolean(giftShardsTargetUser)}
+        initialUser={giftShardsTargetUser}
+        availableUsers={users}
+        onClose={() => setGiftShardsTargetUser(null)}
+        onGifted={async (res) => {
+          showToast(
+            `Gifted ${res.gift.plan_name} (${Number(res.gift.shards_quantity).toLocaleString()} Shards) to @${res.gift.recipient_username}.`
+          );
+          if (selectedUserDetail?.user?.id === res.gift.recipient_id) {
+            const refreshed = await ownerApi.fetchOwnerUserDetail(res.gift.recipient_id).catch(() => null);
+            if (refreshed) setSelectedUserDetail(refreshed);
+          }
+          await loadSection('users');
+        }}
+      />
     </div>
   );
 };

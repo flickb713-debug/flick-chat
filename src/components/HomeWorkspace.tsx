@@ -22,6 +22,9 @@ import { StreakFlameBadge } from './ChatStreakModal';
 import { ChatThread } from './ChatThread';
 import type { VideoFullscreenLaunchPayload } from './ChatVideoMessage';
 import { AsyncStateView } from './LoadingSpinner';
+import { ProfileTagBadge } from './ProfileTagBadge';
+import { ServerTagBadge } from './ServerTagBadge';
+import { StaffTeamBadge } from './RoleBadge';
 import { dedupeById, dedupeByKey } from '../lib/dedupe';
 import { useI18n } from '../lib/i18n';
 import { isSafeMediaUrl } from '../lib/validation';
@@ -69,6 +72,8 @@ interface HomeWorkspaceProps {
   redGlowBorders: boolean;
   shardsState?: ShardsStatePayload | null;
   streaksByConv?: Record<string, ChatStreakState>;
+  coinSyncing?: boolean;
+  coinConfirmed?: boolean;
   onOpenShards?: () => void;
   onOpenCoinCenter?: () => void;
   onSelectConversation: (convId: string | null) => void;
@@ -98,6 +103,7 @@ interface HomeWorkspaceProps {
       channelId?: string | null;
     }
   ) => Promise<void>;
+  onRetryMessage?: (convId: string, message: Message) => Promise<void>;
   onEditMessage: (convId: string, messageId: string, newContent: string) => Promise<void>;
   onDeleteMessage: (convId: string, messageId: string) => Promise<void>;
   onToggleReaction: (convId: string, messageId: string, emoji: string) => Promise<void>;
@@ -181,6 +187,8 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   reducedMotion,
   shardsState,
   streaksByConv,
+  coinSyncing = false,
+  coinConfirmed = true,
   onOpenShards,
   onOpenCoinCenter,
   onSelectConversation,
@@ -195,6 +203,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   onSendFriendRequest,
   onLoadOlderMessages,
   onSendMessage,
+  onRetryMessage,
   onEditMessage,
   onDeleteMessage,
   onToggleReaction,
@@ -252,6 +261,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   const [activeTab, setActiveTab] = useState<HomeListTab>('friends');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
+  const [visibleFriendsCount, setVisibleFriendsCount] = useState(40);
   const [joiningGroupId, setJoiningGroupId] = useState<string | null>(null);
   const [groupFeedback, setGroupFeedback] = useState<string | null>(null);
 
@@ -488,6 +498,11 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                   channelId: p.channelId ?? activeChannelId,
                 })
               }
+              onRetryMessage={
+                onRetryMessage
+                  ? (msg) => onRetryMessage(activeConversation.id, msg)
+                  : undefined
+              }
               onEditMessage={(msgId, txt) => onEditMessage(activeConversation.id, msgId, txt)}
               onDeleteMessage={(msgId) => onDeleteMessage(activeConversation.id, msgId)}
               onToggleReaction={(msgId, emoji) =>
@@ -553,12 +568,21 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                     type="button"
                     onClick={onOpenCoinCenter}
                     aria-label={t('home.openCoinCenter')}
+                    title={coinSyncing ? 'Syncing latest balance...' : 'Confirmed Coin Balance'}
                     className="min-h-[44px] px-3 rounded-[18px] bg-[#151515] light:bg-[#F1F1F4] border border-[#303030] light:border-black/15 hover:border-white/50 light:hover:border-black/35 text-white light:text-[#0A0A0A] flex items-center justify-center gap-1.5 cursor-pointer press-scale transition-colors"
                   >
                     <Coins className="w-4 h-4 text-white light:text-[#0A0A0A] shrink-0" />
                     <span className="font-mono-tabular text-xs font-bold">
-                      {formatCoins(currentUser.coins ?? 0)}
+                      {!coinConfirmed && coinSyncing && !(currentUser.coins && currentUser.coins > 0)
+                        ? '—'
+                        : formatCoins(currentUser.coins ?? 0)}
                     </span>
+                    {coinSyncing && !coinConfirmed && (
+                      <span
+                        aria-label="Syncing coin balance"
+                        className="w-1.5 h-1.5 rounded-full bg-white/70 light:bg-black/60 animate-pulse shrink-0"
+                      />
+                    )}
                   </button>
                 )}
 
@@ -752,7 +776,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                         </div>
                       ) : (
                         <div className="space-y-3">
-                          {filteredFriends.map((friend) => {
+                          {filteredFriends.slice(0, visibleFriendsCount).map((friend) => {
                             const effectiveStatus = friend.show_online_status
                               ? friend.status
                               : 'offline';
@@ -780,13 +804,21 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                                   </button>
 
                                   <div className="min-w-0">
-                                    <button
-                                      type="button"
-                                      onClick={() => onOpenFriendProfile(friend)}
-                                      className="font-display font-bold text-base truncate hover:opacity-80 transition-opacity text-start block cursor-pointer"
-                                    >
-                                      {friend.display_name}
-                                    </button>
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenFriendProfile(friend)}
+                                        className="font-display font-bold text-base truncate hover:opacity-80 transition-opacity text-start block cursor-pointer"
+                                      >
+                                        {friend.display_name}
+                                      </button>
+                                      <StaffTeamBadge
+                                        isStaff={friend.is_staff}
+                                        label={friend.staff_badge_label}
+                                        compact
+                                      />
+                                      <ProfileTagBadge profile={friend} compact />
+                                    </div>
                                     <p className="text-xs text-[#9E9EA8] light:text-[#666666] font-mono-tabular truncate">
                                       @{friend.username || friend.flick_id}
                                     </p>
@@ -805,6 +837,15 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                               </div>
                             );
                           })}
+                          {filteredFriends.length > visibleFriendsCount && (
+                            <button
+                              type="button"
+                              onClick={() => setVisibleFriendsCount((n) => n + 40)}
+                              className="w-full min-h-[42px] rounded-2xl bg-[#15151A] light:bg-[#EAEAEF] border border-white/15 light:border-black/10 text-xs font-semibold hover:border-white/35 cursor-pointer"
+                            >
+                              Show more friends ({filteredFriends.length - visibleFriendsCount} remaining)
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -891,9 +932,17 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                                   decorationId={conv.peer?.equipped_decoration_id}
                                 />
                                 <div className="min-w-0">
-                                  <p className="font-display font-bold text-base truncate">
-                                    {peerName}
-                                  </p>
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <p className="font-display font-bold text-base truncate">
+                                      {peerName}
+                                    </p>
+                                    <StaffTeamBadge
+                                      isStaff={conv.peer?.is_staff}
+                                      label={conv.peer?.staff_badge_label}
+                                      compact
+                                    />
+                                    <ProfileTagBadge profile={conv.peer} compact />
+                                  </div>
                                   <p className="text-xs text-[#9E9EA8] light:text-[#666666] truncate">
                                     {lastPreview}
                                   </p>
@@ -1050,6 +1099,16 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                                       <p className="font-display font-bold text-base truncate">
                                         {group.name}
                                       </p>
+                                      {group.server_tag && (
+                                        <ServerTagBadge
+                                          label={group.server_tag}
+                                          iconKey={group.server_tag_icon_key}
+                                          iconUrl={group.server_tag_icon_url}
+                                          bgColor={group.server_tag_bg_color}
+                                          textColor={group.server_tag_text_color}
+                                          sizeConfig={group.server_tag_size_config}
+                                        />
+                                      )}
                                       {unread > 0 && (
                                         <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-white text-black light:bg-[#0A0A0A] light:text-white text-[10px] font-mono-tabular font-bold inline-flex items-center justify-center shrink-0">
                                           {unread > 99 ? '99+' : unread}
@@ -1138,6 +1197,16 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                                         <p className="font-display font-bold text-base truncate">
                                           {group.name}
                                         </p>
+                                        {group.server_tag && (
+                                          <ServerTagBadge
+                                            label={group.server_tag}
+                                            iconKey={group.server_tag_icon_key}
+                                            iconUrl={group.server_tag_icon_url}
+                                            bgColor={group.server_tag_bg_color}
+                                            textColor={group.server_tag_text_color}
+                                            sizeConfig={group.server_tag_size_config}
+                                          />
+                                        )}
                                         {group.is_verified && (
                                           <BadgeCheck className="w-4 h-4 shrink-0" />
                                         )}

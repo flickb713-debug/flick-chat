@@ -263,7 +263,14 @@ export async function getFreshFirebaseIdToken(forceRefresh = false): Promise<str
   }
 
   try {
-    await firebaseAuth.authStateReady();
+    let readyTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      firebaseAuth.authStateReady(),
+      new Promise<void>((resolve) => {
+        readyTimer = setTimeout(resolve, 3_000);
+      }),
+    ]);
+    if (readyTimer !== undefined) clearTimeout(readyTimer);
   } catch {
     // Continue and inspect currentUser safely
   }
@@ -395,8 +402,24 @@ const supabaseFetchWithDiagnostics: typeof fetch = async (input, init) => {
 
   lastSupabaseRequestDiagnostic = diagnostic;
 
+  const controller = new AbortController();
+  const externalSignal = init?.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal?.aborted) {
+    controller.abort();
+  } else if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer =
+    typeof window !== 'undefined'
+      ? window.setTimeout(() => controller.abort(), 15_000)
+      : setTimeout(() => controller.abort(), 15_000);
+
   try {
-    const response = await fetch(input, init);
+    const response = await fetch(input, {
+      ...init,
+      signal: controller.signal,
+    });
     diagnostic.httpStatus = response.status;
     lastSupabaseRequestDiagnostic = diagnostic;
     return response;
@@ -404,6 +427,11 @@ const supabaseFetchWithDiagnostics: typeof fetch = async (input, init) => {
     diagnostic.httpStatus = 0;
     lastSupabaseRequestDiagnostic = diagnostic;
     throw new Error(formatNetworkFetchError(err, 'Supabase'));
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 };
 

@@ -20,6 +20,8 @@ import {
   X,
 } from 'lucide-react';
 import type { CommunityEvent, Conversation, GroupPermissions } from '../types/flick';
+import { ServerIcon } from './ServerIcon';
+import { ServerTagBadge } from './ServerTagBadge';
 
 export function CommunityOverviewModal({
   group,
@@ -204,16 +206,43 @@ export function CommunityOverviewModal({
   const quickActions: Array<{
     label: string;
     icon: React.ComponentType<{ className?: string }>;
-    onClick: () => void;
+    onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
     visible: boolean;
   }> = [
-    { label: boosting ? '...' : 'Boost', icon: Sparkles, onClick: handleBoostClick, visible: true },
-    { label: 'Invite', icon: UserPlus, onClick: onInvite, visible: true },
-    { label: 'Notifications', icon: Bell, onClick: onNotifications, visible: true },
+    {
+      label: boosting ? 'Opening...' : 'Boost',
+      icon: Sparkles,
+      onClick: (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        void handleBoostClick();
+      },
+      visible: true,
+    },
+    {
+      label: 'Invite',
+      icon: UserPlus,
+      onClick: (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        onInvite();
+      },
+      visible: true,
+    },
+    {
+      label: 'Notifications',
+      icon: Bell,
+      onClick: (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        onNotifications();
+      },
+      visible: true,
+    },
     {
       label: 'Settings',
       icon: Settings,
-      onClick: () => onOpenSettings('menu'),
+      onClick: (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        onOpenSettings('menu');
+      },
       visible: canOpenSettings,
     },
   ].filter((a) => a.visible);
@@ -251,13 +280,13 @@ export function CommunityOverviewModal({
           {/* Header: Rounded-Square Logo, Name, Member & Online Count */}
           <div className="flex items-start justify-between gap-3 pt-1">
             <div className="flex items-center gap-3.5 min-w-0">
-              <div className="w-16 h-16 rounded-[20px] bg-[#1E1E1E] flex items-center justify-center overflow-hidden shrink-0 text-2xl font-bold text-white">
+              <div className="w-16 h-16 rounded-[20px] bg-[#1E1E1E] flex items-center justify-center overflow-hidden shrink-0 text-2xl font-bold text-white p-1.5">
                 {group.icon_url ? (
-                  <img
-                    src={group.icon_url}
-                    alt={group.name || 'Community logo'}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
+                  <ServerIcon
+                    serverId={group.id}
+                    serverName={group.name || 'Community'}
+                    customIconUrl={group.icon_url}
+                    className="w-full h-full flex items-center justify-center"
                   />
                 ) : (
                   <span>{group.icon_emoji || (group.name || 'G').slice(0, 1).toUpperCase()}</span>
@@ -272,9 +301,14 @@ export function CommunityOverviewModal({
                     <BadgeCheck className="w-4 h-4 text-white shrink-0" aria-label="Verified" />
                   )}
                   {group.server_tag && (
-                    <span className="px-1.5 py-0.5 rounded-md bg-white/10 text-[10px] font-bold tracking-wider text-neutral-200 shrink-0">
-                      {group.server_tag}
-                    </span>
+                    <ServerTagBadge
+                      label={group.server_tag}
+                      iconKey={group.server_tag_icon_key}
+                      iconUrl={group.server_tag_icon_url}
+                      bgColor={group.server_tag_bg_color}
+                      textColor={group.server_tag_text_color}
+                      sizeConfig={group.server_tag_size_config}
+                    />
                   )}
                 </div>
                 <div className="flex items-center gap-2.5 text-xs text-[#A0A0A0] mt-1 tabular-nums">

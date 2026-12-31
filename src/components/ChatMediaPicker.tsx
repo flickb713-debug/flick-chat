@@ -20,7 +20,33 @@ import {
   type GifSearchItem,
   type KlipyCategoryItem,
 } from '../services/flickApi';
-import type { CustomMediaItem } from '../types/flick';
+import { authApiFetch } from '../lib/authFetch';
+import { ServerEmojiImg } from './ServerTagBadge';
+import type { CustomMediaItem, ShardsTier } from '../types/flick';
+
+interface ServerExpressionItem {
+  id: string;
+  conversation_id: string;
+  server_name?: string;
+  server_icon_url?: string | null;
+  kind: 'emoji' | 'sticker' | 'icon';
+  name: string;
+  url: string;
+  is_animated?: boolean;
+  allowedInDm?: boolean;
+  lockReason?: string | null;
+}
+
+const ServerXMark: React.FC<{ className?: string }> = ({ className = 'w-3 h-3' }) => (
+  <svg viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+    <path
+      d="M3 3L13 13M13 3L3 13"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+    />
+  </svg>
+);
 
 export type MediaPickerTab = 'emoji' | 'gif' | 'sticker';
 
@@ -89,6 +115,10 @@ interface ChatMediaPickerProps {
   initialTab?: MediaPickerTab;
   userId: string;
   canUploadCustom: boolean;
+  groupId?: string | null;
+  groupName?: string | null;
+  isDm?: boolean;
+  shardsTier?: ShardsTier;
   onClose: () => void;
   onInsertEmoji: (emoji: string) => void;
   onSendMedia: (params: {
@@ -104,6 +134,10 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
   initialTab = 'gif',
   userId,
   canUploadCustom,
+  groupId = null,
+  groupName = null,
+  isDm = false,
+  shardsTier = 'free',
   onClose,
   onInsertEmoji,
   onSendMedia,
@@ -167,6 +201,12 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
   } | null>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+
+  // Server-scoped emojis & stickers
+  const [serverExpressions, setServerExpressions] = useState<ServerExpressionItem[]>([]);
+  const [serverExprLoading, setServerExprLoading] = useState(false);
+  const [serverExprError, setServerExprError] = useState<string | null>(null);
+  const [selectedServerExpr, setSelectedServerExpr] = useState<ServerExpressionItem | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -250,6 +290,46 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
     return () => clearTimeout(timer);
   }, [open, showEmojiOverlay, stickerQuery, stickerCategory, stickerPack, stickerReloadNonce, loadStickers]);
 
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    const loadServerExpressions = async () => {
+      setServerExprLoading(true);
+      setServerExprError(null);
+      try {
+        const endpoint = groupId && !isDm
+          ? `/api/groups/${encodeURIComponent(groupId)}/expressions`
+          : '/api/expressions/available-for-dm';
+        const res = await authApiFetch(endpoint);
+        if (!res.ok) {
+          if (active) setServerExpressions([]);
+          return;
+        }
+        const json = (await res.json()) as { expressions?: ServerExpressionItem[] };
+        if (active) {
+          setServerExpressions(Array.isArray(json.expressions) ? json.expressions : []);
+        }
+      } catch {
+        if (active) setServerExprError('Unable to load server emojis and stickers.');
+      } finally {
+        if (active) setServerExprLoading(false);
+      }
+    };
+    void loadServerExpressions();
+    return () => {
+      active = false;
+    };
+  }, [open, groupId, isDm]);
+
+  const serverEmojis = useMemo(
+    () => serverExpressions.filter((e) => e.kind === 'emoji'),
+    [serverExpressions]
+  );
+  const serverStickers = useMemo(
+    () => serverExpressions.filter((e) => e.kind === 'sticker'),
+    [serverExpressions]
+  );
+
   const recentGifs = useMemo(
     () => dedupeByKey(recentMedia.filter((r) => r.kind === 'gif'), (r) => r.id).slice(0, 6),
     [recentMedia]
@@ -305,6 +385,28 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
     setSending(true);
     setSendError(null);
     try {
+      // Backend-enforced validation when sending a server sticker/emoji
+      if (selectedServerExpr) {
+        const valRes = await authApiFetch(
+          `/api/groups/${encodeURIComponent(selectedServerExpr.conversation_id)}/validate-expression-use`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              expressionId: selectedServerExpr.id,
+              targetType: isDm ? 'dm' : 'group',
+              targetGroupId: groupId ?? undefined,
+            }),
+          }
+        );
+        const valJson = (await valRes.json().catch(() => ({}))) as {
+          allowed?: boolean;
+          error?: string;
+        };
+        if (!valRes.ok || valJson.allowed === false) {
+          throw new Error(valJson.error || 'This server expression cannot be sent here.');
+        }
+      }
       await onSendMedia(selectedItem);
       saveRecentMedia({
         id: `${selectedItem.kind}_${Date.now()}`,
@@ -314,6 +416,7 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
       });
       setRecentMedia(loadRecentMedia());
       setSelectedItem(null);
+      setSelectedServerExpr(null);
       onClose();
     } catch (err) {
       setSendError(formatErrorMessage(err, 'Failed to send media.'));
@@ -463,6 +566,81 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
                 {em}
               </button>
             ))}
+          </div>
+
+          {/* Server Emoji Section (scoped strictly to authorized server or DM plan rules) */}
+          <div className="pt-2 border-t border-[#222222] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="w-5 h-5 rounded-md bg-[#1A1A1A] border border-[#3A3A3A] text-[#FFFFFF] inline-flex items-center justify-center shrink-0">
+                  <ServerXMark className="w-2.5 h-2.5" />
+                </span>
+                <span className="text-[10px] font-bold uppercase tracking-wider text-[#FFFFFF] truncate">
+                  {groupName && !isDm ? `${groupName} · Server Emoji` : 'Server Emoji'}
+                </span>
+              </div>
+              {isDm && shardsTier === 'free' && (
+                <span className="text-[9px] text-[#9A9A9A] uppercase tracking-wider shrink-0">
+                  Basic / Shards
+                </span>
+              )}
+            </div>
+
+            {serverExprLoading ? (
+              <div className="py-2 flex items-center gap-2 text-[10px] text-[#9A9A9A]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FFFFFF]" />
+                <span>Loading server emojis...</span>
+              </div>
+            ) : serverExprError ? (
+              <p className="text-[10px] text-[#B3B3B3]">{serverExprError}</p>
+            ) : serverEmojis.length === 0 ? (
+              <p className="text-[10px] text-[#7A7A7A]">
+                {groupId && !isDm
+                  ? 'No server emojis uploaded yet.'
+                  : 'Join a server with custom emojis to browse them here.'}
+              </p>
+            ) : (
+              <div className="grid grid-cols-6 gap-1.5">
+                {serverEmojis.map((em) => {
+                  const locked = Boolean(isDm && em.allowedInDm === false);
+                  return (
+                    <button
+                      key={`semoji-${em.id}`}
+                      type="button"
+                      title={
+                        locked
+                          ? em.lockReason || 'Locked in Direct Messages'
+                          : `:${em.name}:${em.is_animated ? ' (Animated)' : ''}`
+                      }
+                      onClick={() => {
+                        if (locked) {
+                          setSendError(em.lockReason || 'This server emoji is not allowed in Direct Messages.');
+                          return;
+                        }
+                        setSendError(null);
+                        onInsertEmoji(`:${em.name}:`);
+                      }}
+                      className={`relative aspect-square rounded-lg bg-[#141414] border flex items-center justify-center p-1 cursor-pointer transition-colors ${
+                        locked
+                          ? 'border-[#262626] opacity-45'
+                          : 'border-[#2F2F2F] hover:border-[#FFFFFF]'
+                      }`}
+                    >
+                      <ServerEmojiImg
+                        src={em.url}
+                        name={em.name}
+                        className="w-full h-full"
+                      />
+                      {locked && (
+                        <span className="absolute bottom-0.5 right-0.5 w-3.5 h-3.5 rounded bg-[#000000] border border-[#444444] flex items-center justify-center">
+                          <Lock className="w-2 h-2 text-[#FFFFFF]" />
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       ) : (
@@ -1044,6 +1222,74 @@ export const ChatMediaPicker: React.FC<ChatMediaPickerProps> = ({
                     {stickerCustomError && (
                       <p className="text-[9.5px] text-[#B3B3B3] pt-0.5">{stickerCustomError}</p>
                     )}
+                  </div>
+                )}
+              </div>
+
+              {/* Server Stickers Section (X-style server icon, scoped strictly to authorized server or DM Shards rule) */}
+              <div className="pt-2 border-t border-[#222222] space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-1 min-w-0">
+                    <span className="w-4 h-4 rounded bg-[#1A1A1A] border border-[#3A3A3A] text-[#FFFFFF] inline-flex items-center justify-center shrink-0">
+                      <ServerXMark className="w-2.5 h-2.5" />
+                    </span>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#FFFFFF] truncate">
+                      Server Stickers
+                    </span>
+                  </div>
+                  {isDm && shardsTier !== 'shards' && (
+                    <Lock className="w-3 h-3 text-[#7A7A7A] shrink-0" aria-label="Shards plan required in DMs" />
+                  )}
+                </div>
+
+                {serverExprLoading ? (
+                  <div className="py-2 flex items-center gap-1.5 text-[10px] text-[#9A9A9A]">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FFFFFF]" />
+                    <span>Loading...</span>
+                  </div>
+                ) : serverStickers.length === 0 ? (
+                  <p className="text-[9.5px] text-[#7A7A7A]">
+                    No server stickers available.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {serverStickers.map((stk) => {
+                      const locked = Boolean(isDm && stk.allowedInDm === false);
+                      return (
+                        <button
+                          key={`sstk-${stk.id}`}
+                          type="button"
+                          title={locked ? stk.lockReason || 'Shards required in DMs' : stk.name}
+                          onClick={() => {
+                            if (locked) {
+                              setSendError(stk.lockReason || 'Server stickers in DMs require the Shards plan.');
+                              return;
+                            }
+                            setSendError(null);
+                            setSelectedServerExpr(stk);
+                            setSelectedItem({ kind: 'sticker', url: stk.url, title: stk.name });
+                          }}
+                          className={`relative aspect-square rounded-lg p-1 overflow-hidden bg-[#1A1A1A] border cursor-pointer ${
+                            locked
+                              ? 'border-[#262626] opacity-45'
+                              : selectedItem?.url === stk.url
+                              ? 'border-[#FFFFFF] ring-1 ring-[#FFFFFF]'
+                              : 'border-[#2E2E2E] hover:border-[#666666]'
+                          }`}
+                        >
+                          <ServerEmojiImg
+                            src={stk.url}
+                            name={stk.name}
+                            className="w-full h-full"
+                          />
+                          {locked && (
+                            <span className="absolute bottom-1 right-1 w-4 h-4 rounded bg-[#000000] border border-[#444444] flex items-center justify-center">
+                              <Lock className="w-2.5 h-2.5 text-[#FFFFFF]" />
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>

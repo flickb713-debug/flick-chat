@@ -40,6 +40,17 @@ public class MainActivity extends BridgeActivity {
                 WebSettings settings = webView.getSettings();
                 settings.setDomStorageEnabled(true);
                 settings.setDatabaseEnabled(true);
+                settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+                settings.setJavaScriptCanOpenWindowsAutomatically(false);
+                settings.setMediaPlaybackRequiresUserGesture(false);
+                settings.setLoadsImagesAutomatically(true);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    settings.setOffscreenPreRaster(true);
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    settings.setSafeBrowsingEnabled(true);
+                }
+                webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
             }
         } catch (Throwable ignored) {
             // Keep startup resilient on devices with restricted WebView initialization
@@ -74,12 +85,67 @@ public class MainActivity extends BridgeActivity {
             });
             ViewCompat.requestApplyInsets(contentView);
         }
+        try {
+            forwardNotificationIntent(getIntent());
+        } catch (Throwable ignored) {
+            // Keep startup resilient if launch intent has unexpected extras
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        forwardNotificationIntent(intent);
+    }
+
+    private void forwardNotificationIntent(Intent intent) {
+        if (intent == null || intent.getExtras() == null) return;
+        try {
+            Bundle extras = intent.getExtras();
+            String type = extras.getString("type", extras.getString("category", ""));
+            String conversationId = extras.getString("conversationId", extras.getString("conversation_id", ""));
+            String announcementId = extras.getString("announcementId", extras.getString("announcement_id", ""));
+            String callId = extras.getString("callId", extras.getString("call_id", ""));
+            String pollId = extras.getString("pollId", extras.getString("poll_id", ""));
+            String channelId = extras.getString("channelId", extras.getString("channel_id", ""));
+            if ((type == null || type.isEmpty())
+                    && (conversationId == null || conversationId.isEmpty())
+                    && (announcementId == null || announcementId.isEmpty())
+                    && (callId == null || callId.isEmpty())
+                    && (pollId == null || pollId.isEmpty())) {
+                return;
+            }
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                org.json.JSONObject json = new org.json.JSONObject();
+                if (type != null && !type.isEmpty()) json.put("type", type);
+                if (conversationId != null && !conversationId.isEmpty()) json.put("conversationId", conversationId);
+                if (announcementId != null && !announcementId.isEmpty()) json.put("announcementId", announcementId);
+                if (callId != null && !callId.isEmpty()) json.put("callId", callId);
+                if (pollId != null && !pollId.isEmpty()) json.put("pollId", pollId);
+                if (channelId != null && !channelId.isEmpty()) json.put("channelId", channelId);
+                String callerId = extras.getString("callerId", "");
+                if (callerId != null && !callerId.isEmpty()) json.put("callerId", callerId);
+                String callType = extras.getString("callType", "");
+                if (callType != null && !callType.isEmpty()) json.put("callType", callType);
+                String idempKey = extras.getString("idempotencyKey", "");
+                if (idempKey != null && !idempKey.isEmpty()) json.put("idempotencyKey", idempKey);
+
+                final String payloadStr = json.toString();
+                final WebView webView = getBridge().getWebView();
+                webView.post(() -> {
+                    try {
+                        webView.evaluateJavascript(
+                                "window.__FLICK_PENDING_NOTIF__=" + payloadStr + ";window.dispatchEvent(new CustomEvent('flick:notification-tap',{detail:" + payloadStr + "}));",
+                                null
+                        );
+                    } catch (Throwable ignored) {
+                    }
+                });
+            }
+        } catch (Throwable ignored) {
+            // Never crash on malformed notification extras
+        }
     }
 
     private void ensureNotificationChannels() {
@@ -124,6 +190,26 @@ public class MainActivity extends BridgeActivity {
             );
             invitesChannel.setDescription("Group invitations and friend updates");
             manager.createNotificationChannel(invitesChannel);
+
+            NotificationChannel announcementsChannel = new NotificationChannel(
+                    "flick_announcements",
+                    "Updates & Announcements",
+                    NotificationManager.IMPORTANCE_HIGH
+            );
+            announcementsChannel.setDescription("Official FLICK CHAT new version and release announcements");
+            announcementsChannel.enableVibration(true);
+            manager.createNotificationChannel(announcementsChannel);
+
+            NotificationChannel pollsChannel = new NotificationChannel(
+                    "flick_polls",
+                    "Polls & Votes",
+                    NotificationManager.IMPORTANCE_HIGH
+            );
+            pollsChannel.setDescription("New polls in your servers, DMs, and official announcements");
+            pollsChannel.enableLights(true);
+            pollsChannel.setLightColor(Color.WHITE);
+            pollsChannel.enableVibration(true);
+            manager.createNotificationChannel(pollsChannel);
 
             NotificationChannel generalChannel = new NotificationChannel(
                     "flick_general",

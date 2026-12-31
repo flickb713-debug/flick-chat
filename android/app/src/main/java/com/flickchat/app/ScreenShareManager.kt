@@ -51,7 +51,7 @@ object ScreenShareManager {
         resultData: Intent,
         captureListener: Listener
     ): Pair<Int, Int> {
-        stopInternal(context, emitStopped = false, reason = "restarted")
+        stopInternal(context, emitStopped = false, reason = "restarted", stopForegroundService = false)
 
         val appContext = context.applicationContext
         val projectionManager =
@@ -104,10 +104,16 @@ object ScreenShareManager {
     }
 
     fun stop(context: Context, reason: String = "stopped") {
-        stopInternal(context, emitStopped = true, reason = reason)
+        val shouldStopService = reason != "notification_stop" && reason != "task_removed"
+        stopInternal(context, emitStopped = true, reason = reason, stopForegroundService = shouldStopService)
     }
 
-    private fun stopInternal(context: Context, emitStopped: Boolean, reason: String) {
+    private fun stopInternal(
+        context: Context,
+        emitStopped: Boolean,
+        reason: String,
+        stopForegroundService: Boolean
+    ) {
         val prevListener: Listener?
         val wasActive: Boolean
         val proj: MediaProjection?
@@ -158,12 +164,15 @@ object ScreenShareManager {
             thread?.quitSafely()
         } catch (_: Throwable) {}
 
-        try {
-            val stopIntent = Intent(context.applicationContext, ScreenShareService::class.java).apply {
-                action = ScreenShareService.ACTION_STOP
-            }
-            context.applicationContext.stopService(stopIntent)
-        } catch (_: Throwable) {}
+        if (stopForegroundService) {
+            ScreenShareService.markStopping()
+            try {
+                val stopIntent = Intent(context.applicationContext, ScreenShareService::class.java).apply {
+                    action = ScreenShareService.ACTION_STOP
+                }
+                context.applicationContext.stopService(stopIntent)
+            } catch (_: Throwable) {}
+        }
 
         if (emitStopped && wasActive && prevListener != null) {
             Handler(Looper.getMainLooper()).post {

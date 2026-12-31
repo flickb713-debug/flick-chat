@@ -19,7 +19,10 @@ import { Avatar } from './Avatar';
 import { LoadingSpinner } from './LoadingSpinner';
 import { canSupportScreenShare } from '../lib/callManager';
 import { dedupeByKey } from '../lib/dedupe';
+import * as api from '../services/flickApi';
+import { isSafeMediaUrl } from '../lib/validation';
 import type {
+  CommunitySoundboardItem,
   GroupChannel,
   Profile,
   SpeechAlertsConfig,
@@ -27,6 +30,10 @@ import type {
 } from '../types/flick';
 
 interface VoiceRoomViewProps {
+  groupId?: string;
+  activatedBoostLevel?: number;
+  voiceBitrateKbps?: number;
+  hdStreaming?: boolean;
   channel: GroupChannel;
   groupName: string;
   currentUser: Profile;
@@ -57,6 +64,10 @@ interface VoiceRoomViewProps {
 }
 
 export const VoiceRoomView: React.FC<VoiceRoomViewProps> = ({
+  groupId,
+  activatedBoostLevel = 0,
+  voiceBitrateKbps = 64,
+  hdStreaming = false,
   channel,
   groupName,
   currentUser,
@@ -88,12 +99,47 @@ export const VoiceRoomView: React.FC<VoiceRoomViewProps> = ({
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
   const [leaving, setLeaving] = useState(false);
   const [togglingShare, setTogglingShare] = useState(false);
+  const [soundboardClips, setSoundboardClips] = useState<CommunitySoundboardItem[]>([]);
+  const [playingSoundId, setPlayingSoundId] = useState<string | null>(null);
+  const soundAudioRef = useRef<HTMLAudioElement | null>(null);
   const [speechAlertNotice, setSpeechAlertNotice] = useState<{
     speakers: string[];
     seconds: number;
   } | null>(null);
   const continuousSpeakStartRef = useRef<number | null>(null);
   const lastAlertSentAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!groupId || !isJoined) {
+      setSoundboardClips([]);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .fetchCommunitySoundboard(groupId)
+      .then((res) => {
+        if (!cancelled) setSoundboardClips(res.sounds ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [groupId, isJoined]);
+
+  const handlePlaySoundClip = (clip: CommunitySoundboardItem) => {
+    if (isDeafened || !isSafeMediaUrl(clip.audio_url)) return;
+    try {
+      soundAudioRef.current?.pause();
+      const el = new Audio(clip.audio_url);
+      el.volume = Math.max(0.1, Math.min(1, clip.volume ?? 0.85));
+      el.onended = () => setPlayingSoundId(null);
+      soundAudioRef.current = el;
+      setPlayingSoundId(clip.id);
+      void el.play().catch(() => setPlayingSoundId(null));
+    } catch {
+      setPlayingSoundId(null);
+    }
+  };
 
   const activeScreenStream = localScreenStream || remoteScreenShare?.stream || null;
   const activePresenterName = localScreenStream
@@ -241,9 +287,24 @@ export const VoiceRoomView: React.FC<VoiceRoomViewProps> = ({
           </div>
 
           <div className="min-w-0">
-            <p className="text-[10px] font-bold uppercase tracking-wider text-[#9A9AA6] truncate">
-              {groupName} · Voice Room
-            </p>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-[#9A9AA6] truncate">
+                {groupName} · Voice Room
+              </p>
+              <span className="px-1.5 py-0.5 rounded-md bg-white/10 text-[9px] font-mono font-bold text-white">
+                {voiceBitrateKbps} kbps
+              </span>
+              {hdStreaming && (
+                <span className="px-1.5 py-0.5 rounded-md bg-white text-black text-[9px] font-mono font-bold">
+                  HD 1080p
+                </span>
+              )}
+              {activatedBoostLevel > 0 && (
+                <span className="px-1.5 py-0.5 rounded-md bg-white/10 text-[9px] font-semibold text-white">
+                  Boost Lv.{activatedBoostLevel}
+                </span>
+              )}
+            </div>
             <h1 className="text-sm sm:text-base font-bold text-white truncate">
               {channel.name}
             </h1>
@@ -519,6 +580,38 @@ export const VoiceRoomView: React.FC<VoiceRoomViewProps> = ({
             </div>
           )}
         </section>
+
+        {/* Quick Soundboard Tray when Joined & Clips Exist */}
+        {isJoined && soundboardClips.length > 0 && (
+          <section className="max-w-4xl mx-auto rounded-[20px] bg-[#111114] border border-white/12 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[#9A9AA6]">
+                Server Soundboard
+              </span>
+              <span className="text-[10px] font-mono text-[#7E7E88]">
+                {soundboardClips.length} clips
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {soundboardClips.map((clip) => (
+                <button
+                  key={clip.id}
+                  type="button"
+                  disabled={isDeafened}
+                  onClick={() => handlePlaySoundClip(clip)}
+                  className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 press-scale ${
+                    playingSoundId === clip.id
+                      ? 'bg-white text-black border-white'
+                      : 'bg-[#18181D] text-white border-white/15 hover:border-white/40'
+                  }`}
+                >
+                  <span>{clip.emoji || '🔊'}</span>
+                  <span>{clip.name}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
       </div>
 
       {/* Bottom Controls Dock (when connected to Voice Room) */}

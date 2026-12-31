@@ -24,10 +24,18 @@ def hasReleaseSigning = releaseStoreFilePath &&
 
 def resolvedVersionCode = Math.max(1, (System.getenv('ANDROID_VERSION_CODE') ?: project.findProperty('VERSION_CODE') ?: '3').toString().toInteger())
 def resolvedVersionName = (System.getenv('ANDROID_VERSION_NAME') ?: project.findProperty('VERSION_NAME') ?: '1.0.2').toString()
+def resolvedBuildTimestamp = (System.getenv('BUILD_TIMESTAMP') ?: '').toString().replace('"', '')
+def resolvedGitCommitSha = (System.getenv('GIT_COMMIT_SHA') ?: '').toString().replace('"', '')
+def resolvedBuildId = (System.getenv('BUILD_ID') ?: '').toString().replace('"', '')
+def resolvedBuildNumber = (System.getenv('BUILD_NUMBER') ?: '').toString().replace('"', '')
 
 android {
     namespace = "com.flickchat.app"
     compileSdk = rootProject.ext.compileSdkVersion
+
+    buildFeatures {
+        buildConfig = true
+    }
 
     defaultConfig {
         applicationId "com.flickchat.app"
@@ -35,6 +43,10 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode resolvedVersionCode
         versionName resolvedVersionName
+        buildConfigField "String", "BUILD_TIMESTAMP", "\"${resolvedBuildTimestamp}\""
+        buildConfigField "String", "GIT_COMMIT_SHA", "\"${resolvedGitCommitSha}\""
+        buildConfigField "String", "BUILD_ID", "\"${resolvedBuildId}\""
+        buildConfigField "String", "BUILD_NUMBER", "\"${resolvedBuildNumber}\""
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'

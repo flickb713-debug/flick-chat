@@ -75,6 +75,7 @@ export interface ShardsPlanDefinition {
   shortLabel: string;
   durationLabel: string;
   durationDays: number;
+  defaultShardsAmount: number;
   highlight?: boolean;
   benefits: string[];
 }
@@ -88,8 +89,10 @@ export const SHARDS_PLAN_DEFINITIONS: ShardsPlanDefinition[] = [
     shortLabel: 'Shards',
     durationLabel: '1 month',
     durationDays: 30,
+    defaultShardsAmount: 300,
     highlight: true,
     benefits: [
+      '300 Bonus Shards',
       '2 GB file uploads',
       'Custom emoji anywhere',
       'Unlimited Super Reactions',
@@ -108,8 +111,10 @@ export const SHARDS_PLAN_DEFINITIONS: ShardsPlanDefinition[] = [
     shortLabel: 'Shards',
     durationLabel: '1 year',
     durationDays: 365,
+    defaultShardsAmount: 3600,
     highlight: true,
     benefits: [
+      '3,600 Bonus Shards',
       '2 GB file uploads',
       'Custom emoji anywhere',
       'Unlimited Super Reactions',
@@ -128,7 +133,9 @@ export const SHARDS_PLAN_DEFINITIONS: ShardsPlanDefinition[] = [
     shortLabel: 'Basic',
     durationLabel: '1 month',
     durationDays: 30,
+    defaultShardsAmount: 100,
     benefits: [
+      '100 Bonus Shards',
       '550 MB file uploads',
       'Custom emoji anywhere',
       'Special Shards badge',
@@ -144,7 +151,9 @@ export const SHARDS_PLAN_DEFINITIONS: ShardsPlanDefinition[] = [
     shortLabel: 'Basic',
     durationLabel: '1 year',
     durationDays: 365,
+    defaultShardsAmount: 1200,
     benefits: [
+      '1,200 Bonus Shards',
       '550 MB file uploads',
       'Custom emoji anywhere',
       'Special Shards badge',

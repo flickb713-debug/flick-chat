@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { Ban, Check, Loader2, ShoppingBag, X } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { AvatarDecoration } from './AvatarDecoration';
+import { preloadDecorationAssets } from './AnimatedAvatarDecoration';
 import { getDecorationMeta } from '../data/shopCatalog';
 import { dedupeById } from '../lib/dedupe';
 import type { AvatarDecoration as AvatarDecorationType, Profile, UserDecoration } from '../types/flick';
@@ -38,8 +39,8 @@ const PREVIEW_VARIATIONS: Array<{
   },
   {
     id: 'ember',
-    label: 'Crimson Stage',
-    backdrop: 'bg-gradient-to-b from-[#1F080A] to-[#0A0809]',
+    label: 'Studio Stage',
+    backdrop: 'bg-gradient-to-b from-[#1A1A20] to-[#0A0A0D]',
     previewSize: 112,
     animated: true,
   },
@@ -92,8 +93,11 @@ export const ChangeAvatarDecorationSheet: React.FC<ChangeAvatarDecorationSheetPr
       setDraftDecorationId(equippedDecorationId ?? null);
       setVariation('live');
       setError(null);
+      if (ownedDecorationIds.length > 0) {
+        preloadDecorationAssets(ownedDecorationIds.slice(0, 16));
+      }
     }
-  }, [open, equippedDecorationId]);
+  }, [open, equippedDecorationId, ownedDecorationIds]);
 
   useEffect(() => {
     if (!open) return;
@@ -243,7 +247,8 @@ export const ChangeAvatarDecorationSheet: React.FC<ChangeAvatarDecorationSheetPr
                               avatarUrl={profile.avatar_url}
                               decorationId={draftDecorationId}
                               name={profile.display_name}
-                              size={26}
+                              size={24}
+                              fitWithinPx={36}
                               animated={!reducedMotion && variant.animated}
                             />
                           </button>
@@ -358,8 +363,8 @@ export const ChangeAvatarDecorationSheet: React.FC<ChangeAvatarDecorationSheetPr
                             centerMode="transparent"
                             decorationId={dec.id}
                             name={dec.name}
-                            size={52}
-                            fitWithinPx={72}
+                            size={46}
+                            fitWithinPx={68}
                             animated={!reducedMotion}
                           />
                         </div>

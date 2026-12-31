@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 const SCHEMA_PATH = resolve(process.cwd(), 'supabase/schema.sql');
 
 const EXPECTED_TABLES = [
+  'users',
   'profiles',
   'friendships',
   'conversations',
@@ -21,9 +22,25 @@ const EXPECTED_TABLES = [
   'user_coin_balances',
   'coin_transactions',
   'reports',
+  'group_security_alerts',
+  'dm_message_requests',
+  'channel_reads',
+  'channel_threads',
+  'channel_notification_prefs',
+  'channel_permission_overrides',
+  'group_invites',
+  'group_bans',
+  'group_join_requests',
+  'group_audit_logs',
+  'community_expressions',
+  'server_templates',
+  'call_sessions',
+  'platform_bans',
+  'platform_mutes',
 ];
 
 const EXPECTED_REALTIME_TABLES = [
+  'users',
   'profiles',
   'friendships',
   'conversations',
@@ -36,6 +53,15 @@ const EXPECTED_REALTIME_TABLES = [
   'message_reads',
   'voice_room_participants',
   'notifications',
+  'group_security_alerts',
+  'dm_message_requests',
+  'reports',
+  'channel_permission_overrides',
+  'group_invites',
+  'group_bans',
+  'group_join_requests',
+  'community_expressions',
+  'call_sessions',
 ];
 
 async function bootstrapSupabaseEnv(db: PGlite) {
@@ -136,7 +162,7 @@ describe('Complete Supabase Schema (/supabase/schema.sql)', () => {
     }
   });
 
-  it('defaults new profiles to 0 coins and syncs user_coin_balances', async () => {
+  it('defaults new profiles to 0 coins and syncs public.users and user_coin_balances', async () => {
     const alice = await db.query<{ id: string; coins: number; shards: number }>(`
       insert into public.profiles (firebase_uid, email, username, flick_id, display_name)
       values ('fb_alice', 'alice@example.com', 'alice', 'FLICK-ALICE1', 'Alice')
@@ -153,6 +179,16 @@ describe('Complete Supabase Schema (/supabase/schema.sql)', () => {
 
     expect(alice.rows[0].coins).toBe(0);
     expect(alice.rows[0].shards).toBe(0);
+
+    const userRow = await db.query<{ id: string; firebase_uid: string; email: string }>(
+      `select id, firebase_uid, email from public.users where id = $1`,
+      [aliceId]
+    );
+    expect(userRow.rows[0]).toEqual({
+      id: aliceId,
+      firebase_uid: 'fb_alice',
+      email: 'alice@example.com',
+    });
 
     const bal = await db.query<{ balance: number }>(
       `select balance from public.user_coin_balances where user_id = $1`,
@@ -274,7 +310,19 @@ describe('Complete Supabase Schema (/supabase/schema.sql)', () => {
       await db.exec('rollback;');
     }
 
-    // Alice cannot read Bob's notifications or coin transactions
+    // Alice cannot tamper with her own privileged/staff/moderation fields
+    await db.exec('begin;');
+    await db.query(`select set_config('request.jwt.claims', $1, true)`, [claims]);
+    await db.exec('set local role authenticated;');
+    try {
+      await expect(
+        db.query(`update public.profiles set is_staff = true where id = $1`, [aliceId])
+      ).rejects.toThrow(/privileged profile, role, and moderation fields/i);
+    } finally {
+      await db.exec('rollback;');
+    }
+
+    // Alice cannot read Bob's notifications, coin transactions, or users row, but CAN read her own
     await db.exec('begin;');
     await db.query(`select set_config('request.jwt.claims', $1, true)`, [claims]);
     await db.exec('set local role authenticated;');
@@ -284,6 +332,18 @@ describe('Complete Supabase Schema (/supabase/schema.sql)', () => {
         [bobId]
       );
       expect(bobNotifs.rows).toHaveLength(0);
+
+      const bobUser = await db.query(
+        `select * from public.users where id = $1`,
+        [bobId]
+      );
+      expect(bobUser.rows).toHaveLength(0);
+
+      const aliceUser = await db.query(
+        `select id from public.users where id = $1`,
+        [aliceId]
+      );
+      expect(aliceUser.rows).toHaveLength(1);
 
       // Alice CAN read her own coin transaction
       const aliceTx = await db.query(
@@ -295,11 +355,19 @@ describe('Complete Supabase Schema (/supabase/schema.sql)', () => {
       await db.exec('rollback;');
     }
 
-    // Unauthenticated (anon) role cannot call protected RPCs or read profiles
+    // Unauthenticated (anon) role cannot call protected RPCs or read users/profiles
     await db.exec('begin;');
     await db.exec('set local role anon;');
     try {
       await expect(db.query(`select public.claim_daily_coins()`)).rejects.toThrow(/permission denied/i);
+    } finally {
+      await db.exec('rollback;');
+    }
+
+    await db.exec('begin;');
+    await db.exec('set local role anon;');
+    try {
+      await expect(db.query(`select * from public.users`)).rejects.toThrow(/permission denied/i);
     } finally {
       await db.exec('rollback;');
     }

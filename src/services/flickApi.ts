@@ -1,4 +1,5 @@
 import { FirebaseError } from 'firebase/app';
+import { buildCanonicalInviteUrl } from '../lib/inviteLinks';
 import {
   createUserWithEmailAndPassword,
   deleteUser,
@@ -32,7 +33,8 @@ import {
   openNativeExternalAuthUrl,
 } from '../lib/capacitorBridge';
 import { dedupeById, dedupeByKey } from '../lib/dedupe';
-import { createRequestDeduper } from '../lib/perfUtils';
+import { perfDiagnostics } from '../lib/perfDiagnostics';
+import { createRequestDeduper, createTtlCache } from '../lib/perfUtils';
 import {
   cacheSignedUrl,
   DEFAULT_SIGNED_URL_TTL_SECONDS,
@@ -43,11 +45,77 @@ import {
   resolveStorageRefsBatch,
 } from '../lib/videoMediaCache';
 import { firebaseAuth, googleAuthProvider } from '../lib/firebase';
+import {
+  computeActiveBoostCountByServer,
+  computeServerBoostProgress,
+} from '../lib/serverBoostConfig';
 
 const workspaceRequestDeduper = createRequestDeduper();
+const conversationsTtlCache = createTtlCache<{
+  memberConversations: Conversation[];
+  discoverPublicGroups: Conversation[];
+}>(5_000);
+const groupWorkspaceTtlCache = createTtlCache<GroupWorkspacePayload>(15_000);
+const serverBoostOverviewTtlCache =
+  createTtlCache<import('../types/flick').ServerBoostOverviewPayload>(15_000);
+const mediaGifsTtlCache = createTtlCache<{
+  trending: GifSearchItem[];
+  custom: import('../types/flick').CustomMediaItem[];
+  categories?: string[];
+  klipyCategories?: KlipyCategoryItem[];
+  providerConfigured: boolean;
+  providerName: string | null;
+  providerError?: string | null;
+  customError?: string | null;
+  migration023Applied: boolean;
+}>(60_000);
+const mediaStickersTtlCache = createTtlCache<{
+  stickers: import('../types/flick').CustomMediaItem[];
+  trending?: import('../types/flick').CustomMediaItem[];
+  externalTrending?: GifSearchItem[];
+  custom?: import('../types/flick').CustomMediaItem[];
+  packs: string[];
+  categories?: string[];
+  klipyCategories?: KlipyCategoryItem[];
+  providerConfigured?: boolean;
+  providerName?: string | null;
+  providerError?: string | null;
+  customError?: string | null;
+  migration023Applied: boolean;
+}>(60_000);
+
+export function invalidateServerBoostCache(groupId?: string): void {
+  if (groupId) {
+    serverBoostOverviewTtlCache.invalidate(groupId);
+  } else {
+    serverBoostOverviewTtlCache.clear();
+  }
+}
+
+export function invalidateGroupWorkspaceCache(groupId?: string): void {
+  if (groupId) {
+    groupWorkspaceTtlCache.invalidate(`${groupId}:lite`);
+    groupWorkspaceTtlCache.invalidate(`${groupId}:full`);
+    serverBoostOverviewTtlCache.invalidate(groupId);
+  } else {
+    groupWorkspaceTtlCache.clear();
+    serverBoostOverviewTtlCache.clear();
+  }
+}
+
+export function invalidateConversationsCache(userId?: string): void {
+  if (userId) {
+    conversationsTtlCache.invalidate(userId);
+  } else {
+    conversationsTtlCache.clear();
+  }
+}
 
 export function invalidateWorkspaceCaches(): void {
   workspaceRequestDeduper.clear();
+  conversationsTtlCache.clear();
+  groupWorkspaceTtlCache.clear();
+  serverBoostOverviewTtlCache.clear();
 }
 import {
   clearSupabaseBridgeToken,
@@ -107,6 +175,8 @@ import type {
   MemberDetailProfileResponse,
   Message,
   MessageReaction,
+  PlatformBanNotice,
+  PlatformMuteNotice,
   Profile,
   ReportTargetType,
   ReportWorkflowStatus,
@@ -510,8 +580,19 @@ export function clearCachedProfile(): void {
   }
 }
 
+export class AccountBannedError extends Error {
+  public readonly code = 'ACCOUNT_BANNED';
+  public readonly ban: PlatformBanNotice;
+  constructor(message: string, ban: PlatformBanNotice) {
+    super(message);
+    this.name = 'AccountBannedError';
+    this.ban = ban;
+  }
+}
+
 type SyncedFirebaseSessionResult = {
   profile: Profile;
+  moderation?: { ban: PlatformBanNotice; mute: PlatformMuteNotice };
   linkedExisting: boolean;
   tokenRoleClaim: string | null;
   hasAuthenticatedRoleClaim: boolean;
@@ -596,6 +677,9 @@ export async function syncFirebaseSessionWithBackend(
 
     const data = (await response.json().catch(() => ({}))) as {
       profile?: Profile;
+      moderation?: { ban: PlatformBanNotice; mute: PlatformMuteNotice };
+      code?: string;
+      ban?: PlatformBanNotice;
       supabaseAccessToken?: string;
       expiresAt?: number;
       linkedExisting?: boolean;
@@ -606,6 +690,14 @@ export async function syncFirebaseSessionWithBackend(
       claimError?: string | null;
       error?: string;
     };
+
+    if (response.status === 403 && data.code === 'ACCOUNT_BANNED' && data.ban) {
+      clearCachedProfile();
+      throw new AccountBannedError(
+        data.error || data.ban.reason || 'Your account has been banned or suspended.',
+        data.ban
+      );
+    }
 
     if (!response.ok || !data.profile || !data.supabaseAccessToken) {
       throw new Error(
@@ -647,9 +739,11 @@ export async function syncFirebaseSessionWithBackend(
     }
 
     saveCachedProfile(fbUser.uid, data.profile);
+    primePublicProfileCache([data.profile]);
 
     return {
       profile: data.profile,
+      moderation: data.moderation,
       linkedExisting: Boolean(data.linkedExisting),
       tokenRoleClaim: finalDiag.roleClaim,
       hasAuthenticatedRoleClaim: finalDiag.hasAuthenticatedRoleClaim,
@@ -1508,6 +1602,13 @@ function normalizeClientProfile(row: Profile): Profile {
     equipped_decoration_id: rawEquipped,
     equipped_profile_effect_id: rawProfileEffect,
     last_coin_claim_at: rawLastClaim,
+    display_tag_type: row.display_tag_type ?? 'none',
+    display_tag_label: row.display_tag_label ?? null,
+    display_tag_bg: row.display_tag_bg ?? null,
+    display_tag_color: row.display_tag_color ?? null,
+    display_tag_icon: row.display_tag_icon ?? null,
+    display_tag_show_icon:
+      typeof row.display_tag_show_icon === 'boolean' ? row.display_tag_show_icon : true,
   };
 }
 
@@ -1525,6 +1626,50 @@ export async function fetchMyProfile(userId: string): Promise<Profile | null> {
     }
     return normalizeClientProfile(data as Profile);
   });
+}
+
+export async function saveUserPreferencesFast(
+  userId: string,
+  patch: {
+    status?: UserStatus;
+    privacy_profile?: Profile['privacy_profile'];
+    show_online_status?: boolean;
+    notification_prefs?: Partial<Profile['notification_prefs']>;
+  }
+): Promise<Profile> {
+  const fbUser = firebaseAuth?.currentUser;
+  if (fbUser) {
+    try {
+      const idToken = await getFreshFirebaseIdToken(false) ?? (await fbUser.getIdToken());
+      const res = await apiFetchWithRetry(
+        '/api/settings/preferences',
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify(patch),
+        },
+        { retries: 1, timeoutMs: 8_000 }
+      );
+      const body = (await res.json().catch(() => ({}))) as { profile?: Profile; error?: string };
+      if (res.ok && body.profile) {
+        const normalized = normalizeClientProfile(body.profile);
+        saveCachedProfile(fbUser.uid, normalized);
+        primePublicProfileCache([normalized]);
+        return normalized;
+      }
+      if (res.status >= 400 && res.status < 500 && body.error) {
+        throw new Error(body.error);
+      }
+    } catch (err) {
+      if (err instanceof Error && !err.message.includes('Network') && !err.message.includes('fetch')) {
+        throw err;
+      }
+    }
+  }
+  return updateMyProfile(userId, patch as any);
 }
 
 export async function updateUserPreferences(
@@ -1692,8 +1837,48 @@ const PUBLIC_PROFILE_COLUMNS_LEGACY =
   'id, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, last_seen_at, created_at';
 const PUBLIC_PROFILE_COLUMNS_PRE_018 =
   'id, username, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, equipped_decoration_id, last_seen_at, created_at';
-const PUBLIC_PROFILE_COLUMNS =
+const PUBLIC_PROFILE_COLUMNS_PRE_043 =
   'id, username, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, equipped_decoration_id, equipped_profile_effect_id, last_seen_at, created_at';
+const PUBLIC_PROFILE_COLUMNS_PRE_044 =
+  'id, username, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, equipped_decoration_id, equipped_profile_effect_id, is_staff, staff_badge_label, last_seen_at, created_at';
+const PUBLIC_PROFILE_COLUMNS =
+  'id, username, display_name, avatar_url, banner_url, bio, gender, status, favorite_games, privacy_profile, show_online_status, equipped_decoration_id, equipped_profile_effect_id, is_staff, staff_badge_label, display_tag_type, display_tag_label, display_tag_bg, display_tag_color, display_tag_icon, display_tag_show_icon, last_seen_at, created_at';
+
+const PUBLIC_PROFILE_CACHE_TTL_MS = 60_000;
+const publicProfileTtlCache = new Map<string, { profile: Profile; expiresAt: number }>();
+
+export function primePublicProfileCache(profiles: Profile[]): void {
+  const now = Date.now();
+  if (publicProfileTtlCache.size > 600) {
+    for (const [k, v] of publicProfileTtlCache.entries()) {
+      if (v.expiresAt <= now) publicProfileTtlCache.delete(k);
+    }
+  }
+  const expiresAt = now + PUBLIC_PROFILE_CACHE_TTL_MS;
+  for (const p of profiles) {
+    if (p?.id) {
+      publicProfileTtlCache.set(p.id, { profile: normalizeClientProfile(p), expiresAt });
+    }
+  }
+}
+
+export function getCachedPublicProfile(userId: string): Profile | null {
+  const hit = publicProfileTtlCache.get(userId);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    publicProfileTtlCache.delete(userId);
+    return null;
+  }
+  return hit.profile;
+}
+
+export function invalidatePublicProfileCache(userId?: string): void {
+  if (userId) {
+    publicProfileTtlCache.delete(userId);
+  } else {
+    publicProfileTtlCache.clear();
+  }
+}
 
 async function fetchBackendProfilesByIdsFallback(ids: string[]): Promise<Map<string, Profile>> {
   const fbUser = firebaseAuth?.currentUser;
@@ -1714,8 +1899,9 @@ async function fetchBackendProfilesByIdsFallback(ids: string[]): Promise<Map<str
     );
     if (!res.ok) return new Map();
     const body = (await res.json().catch(() => ({}))) as { profiles?: Profile[] };
-    const profiles = Array.isArray(body.profiles) ? body.profiles : [];
-    return new Map(profiles.map((p) => [p.id, normalizeClientProfile(p)]));
+    const profiles = Array.isArray(body.profiles) ? body.profiles.map((p) => normalizeClientProfile(p)) : [];
+    primePublicProfileCache(profiles);
+    return new Map(profiles.map((p) => [p.id, p]));
   } catch {
     return new Map();
   }
@@ -1723,47 +1909,93 @@ async function fetchBackendProfilesByIdsFallback(ids: string[]): Promise<Map<str
 
 async function fetchPublicProfilesMap(
   client: NonNullable<typeof supabase>,
-  ids: string[]
+  ids: string[],
+  options?: { forceRefresh?: boolean }
 ): Promise<Map<string, Profile>> {
   const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
   if (uniqueIds.length === 0) return new Map();
 
   const map = new Map<string, Profile>();
+  const uncachedIds: string[] = [];
+  for (const id of uniqueIds) {
+    const cached = !options?.forceRefresh ? getCachedPublicProfile(id) : null;
+    if (cached) {
+      map.set(id, cached);
+    } else {
+      uncachedIds.push(id);
+    }
+  }
+  if (uncachedIds.length === 0) return map;
+
+  const fetchedProfiles: Profile[] = [];
   try {
-    const withEffects = await client
+    const withStaff = await client
       .from('profiles_public')
       .select(PUBLIC_PROFILE_COLUMNS)
-      .in('id', uniqueIds);
+      .in('id', uncachedIds);
 
-    if (!withEffects.error) {
-      for (const p of (withEffects.data ?? []) as Profile[]) {
-        map.set(p.id, normalizeClientProfile(p));
+    if (!withStaff.error) {
+      for (const p of (withStaff.data ?? []) as Profile[]) {
+        const norm = normalizeClientProfile(p);
+        map.set(norm.id, norm);
+        fetchedProfiles.push(norm);
       }
     } else {
-      const pre018 = await client
+      const pre044 = await client
         .from('profiles_public')
-        .select(PUBLIC_PROFILE_COLUMNS_PRE_018)
-        .in('id', uniqueIds);
-      if (!pre018.error) {
-        for (const p of (pre018.data ?? []) as Profile[]) {
-          map.set(p.id, normalizeClientProfile(p));
+        .select(PUBLIC_PROFILE_COLUMNS_PRE_044)
+        .in('id', uncachedIds);
+      if (!pre044.error) {
+        for (const p of (pre044.data ?? []) as Profile[]) {
+          const norm = normalizeClientProfile(p);
+          map.set(norm.id, norm);
+          fetchedProfiles.push(norm);
         }
       } else {
-        const { data, error } = await client
+        const pre043 = await client
           .from('profiles_public')
-          .select(PUBLIC_PROFILE_COLUMNS_LEGACY)
-          .in('id', uniqueIds);
-        if (error) throw error;
-        for (const p of (data ?? []) as Profile[]) {
-          map.set(p.id, normalizeClientProfile(p));
+          .select(PUBLIC_PROFILE_COLUMNS_PRE_043)
+          .in('id', uncachedIds);
+        if (!pre043.error) {
+          for (const p of (pre043.data ?? []) as Profile[]) {
+            const norm = normalizeClientProfile(p);
+            map.set(norm.id, norm);
+            fetchedProfiles.push(norm);
+          }
+        } else {
+          const pre018 = await client
+            .from('profiles_public')
+            .select(PUBLIC_PROFILE_COLUMNS_PRE_018)
+            .in('id', uncachedIds);
+          if (!pre018.error) {
+            for (const p of (pre018.data ?? []) as Profile[]) {
+              const norm = normalizeClientProfile(p);
+              map.set(norm.id, norm);
+              fetchedProfiles.push(norm);
+            }
+          } else {
+            const { data, error } = await client
+              .from('profiles_public')
+              .select(PUBLIC_PROFILE_COLUMNS_LEGACY)
+              .in('id', uncachedIds);
+            if (error) throw error;
+            for (const p of (data ?? []) as Profile[]) {
+              const norm = normalizeClientProfile(p);
+              map.set(norm.id, norm);
+              fetchedProfiles.push(norm);
+            }
+          }
         }
       }
+    }
+    if (fetchedProfiles.length > 0) {
+      primePublicProfileCache(fetchedProfiles);
     }
   } catch {
     // Fallback below will populate missing profiles via verified backend endpoint
   }
 
-  const missingIds = uniqueIds.filter((id) => !map.has(id));
+  const missingIds = uncachedIds.filter((id) => !map.has(id));
   if (missingIds.length > 0 && firebaseAuth?.currentUser) {
     const backendMap = await fetchBackendProfilesByIdsFallback(missingIds);
     for (const [id, profile] of backendMap.entries()) {
@@ -2564,7 +2796,7 @@ export async function createGroupChatWithMeta(params: {
           inviteCode: res.inviteCode ?? null,
           inviteLink:
             res.inviteLink ??
-            (res.inviteCode ? `https://flick-chat.app/invite/${res.inviteCode}` : null),
+            (res.inviteCode ? buildCanonicalInviteUrl(res.inviteCode) : null),
         };
       }
     } catch (err) {
@@ -2687,46 +2919,65 @@ export async function inviteFriendToGroup(conversationId: string, targetUserId: 
   if (error) throw error;
 }
 
-export async function fetchConversations(userId: string): Promise<{
+export async function fetchConversations(
+  userId: string,
+  opts?: { force?: boolean }
+): Promise<{
   memberConversations: Conversation[];
   discoverPublicGroups: Conversation[];
 }> {
-  const client = requireSupabaseClient();
-
-  const { data: myMemberships, error: memErr } = await client
-    .from('conversation_members')
-    .select('conversation_id, last_read_at')
-    .eq('user_id', userId);
-  if (memErr) throw memErr;
-
-  const myConvIds = Array.from(
-    new Set((myMemberships ?? []).map((m) => m.conversation_id as string).filter(Boolean))
-  );
-  const lastReadByConv = new Map(
-    (myMemberships ?? []).map((m) => [m.conversation_id as string, m.last_read_at as string])
-  );
-
-  const { data: publicGroups, error: pubErr } = await client
-    .from('conversations')
-    .select('*')
-    .eq('type', 'group')
-    .eq('is_public', true)
-    .order('updated_at', { ascending: false })
-    .limit(36);
-  if (pubErr) throw pubErr;
-
-  if (myConvIds.length === 0) {
-    return {
-      memberConversations: [],
-      discoverPublicGroups: (publicGroups ?? []) as Conversation[],
-    };
+  if (!opts?.force) {
+    const cached = conversationsTtlCache.get(userId);
+    if (cached) {
+      perfDiagnostics.recordCacheHit(`conversations:${userId}`);
+      return cached;
+    }
+  } else {
+    conversationsTtlCache.invalidate(userId);
   }
 
+  return workspaceRequestDeduper.run(`conversations:${userId}`, () =>
+    perfDiagnostics.measureAsync('fetchConversations', async () => {
+      const client = requireSupabaseClient();
+
+      const { data: myMemberships, error: memErr } = await client
+        .from('conversation_members')
+        .select('conversation_id, last_read_at')
+        .eq('user_id', userId);
+      if (memErr) throw memErr;
+
+      const myConvIds = Array.from(
+        new Set((myMemberships ?? []).map((m) => m.conversation_id as string).filter(Boolean))
+      );
+      const lastReadByConv = new Map(
+        (myMemberships ?? []).map((m) => [m.conversation_id as string, m.last_read_at as string])
+      );
+
+      const { data: publicGroups, error: pubErr } = await client
+        .from('conversations')
+        .select('*')
+        .eq('type', 'group')
+        .eq('is_public', true)
+        .order('updated_at', { ascending: false })
+        .limit(36);
+      if (pubErr) throw pubErr;
+
+      if (myConvIds.length === 0) {
+        const emptyResult = {
+          memberConversations: [],
+          discoverPublicGroups: (publicGroups ?? []) as Conversation[],
+        };
+        conversationsTtlCache.set(userId, emptyResult);
+        return emptyResult;
+      }
+
+  const groupConvIds = myConvIds;
   const [
     { data: convs, error: convErr },
     { data: allMembers, error: allMemErr },
     channelsRes,
     categoriesRes,
+    boostsRes,
   ] = await Promise.all([
     client
       .from('conversations')
@@ -2744,10 +2995,29 @@ export async function fetchConversations(userId: string): Promise<{
       .select('*')
       .in('conversation_id', myConvIds)
       .order('position', { ascending: true }),
+    groupConvIds.length > 0
+      ? client
+          .from('community_boosts')
+          .select('id, conversation_id, quantity, status')
+          .in('conversation_id', groupConvIds)
+          .limit(5000)
+      : Promise.resolve({ data: [], error: null }),
   ]);
 
   if (convErr) throw convErr;
   if (allMemErr) throw allMemErr;
+
+  const realBoostCountsByConv =
+    boostsRes && !boostsRes.error
+      ? computeActiveBoostCountByServer(
+          (boostsRes.data ?? []) as Array<{
+            id?: unknown;
+            conversation_id?: unknown;
+            quantity?: unknown;
+            status?: unknown;
+          }>
+        )
+      : null;
 
   const allChannels =
     channelsRes.error && isMissingSchemaObjectError(channelsRes.error)
@@ -2812,8 +3082,24 @@ export async function fetchConversations(userId: string): Promise<{
     const categories = dedupeById(allCategories.filter((cat) => cat.conversation_id === conv.id));
     const peer =
       conv.type === 'dm' ? members.find((m) => m.user_id !== userId)?.profile : undefined;
+    const syncedBoostProgress =
+      conv.type === 'group'
+        ? computeServerBoostProgress(
+            realBoostCountsByConv
+              ? (realBoostCountsByConv.get(conv.id) ?? 0)
+              : Math.max(0, Number(conv.boost_count ?? 0)),
+            conv.activated_boost_level
+          )
+        : null;
     return {
       ...conv,
+      ...(syncedBoostProgress
+        ? {
+            boost_count: syncedBoostProgress.activeBoosts,
+            boost_level: syncedBoostProgress.eligibleLevel,
+            activated_boost_level: syncedBoostProgress.activatedLevel,
+          }
+        : {}),
       members,
       categories,
       channels,
@@ -2824,12 +3110,16 @@ export async function fetchConversations(userId: string): Promise<{
   });
 
   const mySet = new Set(myConvIds);
-  return {
+  const result = {
     memberConversations: enriched,
     discoverPublicGroups: dedupeById(
       ((publicGroups ?? []) as Conversation[]).filter((g) => !mySet.has(g.id))
     ),
   };
+  conversationsTtlCache.set(userId, result);
+  return result;
+    })
+  );
 }
 
 export async function fetchMessages(
@@ -2838,20 +3128,23 @@ export async function fetchMessages(
   beforeIso?: string,
   channelId?: string | null
 ): Promise<Message[]> {
-  const client = requireSupabaseClient();
-  const buildQuery = (withChannel: boolean) => {
-    let q = client
-      .from('messages')
-      .select('*')
-      .eq('conversation_id', conversationId)
-      .order('created_at', { ascending: false })
-      .limit(limit);
-    if (withChannel && channelId) {
-      q = q.eq('channel_id', channelId);
-    }
-    if (beforeIso) q = q.lt('created_at', beforeIso);
-    return q;
-  };
+  const dedupeKey = `messages:${conversationId}:${channelId ?? 'all'}:${limit}:${beforeIso ?? 'latest'}`;
+  return workspaceRequestDeduper.run(dedupeKey, () =>
+    perfDiagnostics.measureAsync('fetchMessages', async () => {
+      const client = requireSupabaseClient();
+      const buildQuery = (withChannel: boolean) => {
+        let q = client
+          .from('messages')
+          .select('*')
+          .eq('conversation_id', conversationId)
+          .order('created_at', { ascending: false })
+          .limit(limit);
+        if (withChannel && channelId) {
+          q = q.eq('channel_id', channelId);
+        }
+        if (beforeIso) q = q.lt('created_at', beforeIso);
+        return q;
+      };
 
   let { data: msgs, error } = await buildQuery(Boolean(channelId));
   if (error && channelId && isMissingSchemaObjectError(error)) {
@@ -2922,10 +3215,100 @@ export async function fetchMessages(
       ...m,
       attachment_url: attachmentUrl,
       attachment_storage_ref: parsedRef ? parsedRef.rawRef : m.attachment_storage_ref ?? null,
+      clientNonce: m.client_nonce ?? m.clientNonce ?? null,
+      deliveryStatus: (readsList.some((rd) => rd.message_id === m.id && rd.user_id !== m.sender_id)
+        ? 'read'
+        : 'delivered') as Message['deliveryStatus'],
       sender: senderMap.get(m.sender_id),
       reply_to: m.reply_to_id ? msgById.get(m.reply_to_id) ?? null : null,
       reactions: reactionsList.filter((r) => r.message_id === m.id),
       reads: readsList.filter((rd) => rd.message_id === m.id),
+    };
+  });
+    })
+  );
+}
+
+/**
+ * Hydrates a single Realtime `payload.new` message using cached sender profiles & signed URL batching
+ * so incoming messages appear immediately without refetching all 40 messages.
+ */
+export async function hydrateRealtimeMessage(rawRow: Record<string, any>): Promise<Message> {
+  const client = requireSupabaseClient();
+  const base = { ...(rawRow as Message) };
+  base.clientNonce = base.client_nonce ?? base.clientNonce ?? null;
+  base.deliveryStatus = 'delivered';
+
+  const senderId = typeof base.sender_id === 'string' ? base.sender_id : '';
+  const cachedSender = senderId ? getCachedPublicProfile(senderId) : null;
+  const senderPromise = cachedSender
+    ? Promise.resolve(cachedSender)
+    : senderId
+    ? fetchPublicProfilesMap(client, [senderId]).then((m) => m.get(senderId) ?? undefined).catch(() => undefined)
+    : Promise.resolve(undefined);
+
+  const parsedRef = parseStorageRef(base.attachment_url);
+  const urlPromise = parsedRef
+    ? resolveStorageRefsBatch(client, [parsedRef.rawRef], { ttlSeconds: DEFAULT_SIGNED_URL_TTL_SECONDS })
+        .then((res) => res.get(parsedRef.rawRef) ?? base.attachment_url)
+        .catch(() => base.attachment_url)
+    : Promise.resolve(base.attachment_url);
+
+  const [sender, resolvedUrl] = await Promise.all([senderPromise, urlPromise]);
+  if (sender) base.sender = sender;
+  if (parsedRef) {
+    base.attachment_storage_ref = parsedRef.rawRef;
+    base.attachment_url = resolvedUrl ?? base.attachment_url;
+  }
+  return base;
+}
+
+/**
+ * Fetches only messages created strictly after `sinceIso` for fast reconnect gap recovery.
+ */
+export async function fetchMessagesSince(
+  conversationId: string,
+  sinceIso: string,
+  channelId?: string | null
+): Promise<Message[]> {
+  const client = requireSupabaseClient();
+  let query = client
+    .from('messages')
+    .select('*')
+    .eq('conversation_id', conversationId)
+    .gt('created_at', sinceIso)
+    .order('created_at', { ascending: true })
+    .limit(60);
+  if (channelId) {
+    query = query.eq('channel_id', channelId);
+  }
+  const { data, error } = await query;
+  if (error || !data || data.length === 0) return [];
+
+  const list = data as Message[];
+  const senderIds = Array.from(new Set(list.map((m) => m.sender_id)));
+  const rawStorageRefs = list
+    .map((m) => m.attachment_url)
+    .filter((u): u is string => Boolean(u && parseStorageRef(u)));
+
+  const [senderMap, signedMap] = await Promise.all([
+    fetchPublicProfilesMap(client, senderIds),
+    rawStorageRefs.length > 0
+      ? resolveStorageRefsBatch(client, rawStorageRefs, { ttlSeconds: DEFAULT_SIGNED_URL_TTL_SECONDS })
+      : Promise.resolve(new Map<string, string>()),
+  ]);
+
+  return list.map((m) => {
+    const parsedRef = parseStorageRef(m.attachment_url);
+    return {
+      ...m,
+      attachment_url: parsedRef ? signedMap.get(parsedRef.rawRef) ?? m.attachment_url : m.attachment_url,
+      attachment_storage_ref: parsedRef ? parsedRef.rawRef : m.attachment_storage_ref ?? null,
+      clientNonce: m.client_nonce ?? m.clientNonce ?? null,
+      deliveryStatus: 'delivered' as const,
+      sender: senderMap.get(m.sender_id),
+      reactions: [],
+      reads: [],
     };
   });
 }
@@ -2983,6 +3366,7 @@ export async function sendMessage(params: {
   uploadTierLabel?: string;
   onUploadProgress?: (percent: number) => void;
   voiceBlob?: { file: File; durationSeconds: number; waveformPeaks?: number[] } | null;
+  clientNonce?: string | null;
 }): Promise<Message> {
   const client = requireSupabaseClient();
   let messageType: Message['message_type'] = params.messageType ?? 'text';
@@ -3034,45 +3418,64 @@ export async function sendMessage(params: {
     });
     if (!check.ok) throw new Error(check.error);
 
-    // Server-side authoritative upload-limit validation
-    if (firebaseAuth?.currentUser) {
-      const serverCheck = await validateMediaUpload({
-        fileName: params.attachmentFile.name,
-        mimeType: params.attachmentFile.type || 'application/octet-stream',
-        fileSize: params.attachmentFile.size,
-      });
-      if (!serverCheck.allowed) {
-        throw new Error(serverCheck.error || 'File exceeds your plan upload limit.');
-      }
+    params.onUploadProgress?.(10);
+
+    // Run authoritative upload validation and video metadata probe in parallel for faster uploads
+    const [serverCheck, videoMeta] = await Promise.all([
+      firebaseAuth?.currentUser
+        ? validateMediaUpload({
+            fileName: params.attachmentFile.name,
+            mimeType: params.attachmentFile.type || 'application/octet-stream',
+            fileSize: params.attachmentFile.size,
+            conversationId: params.conversationId,
+          })
+        : Promise.resolve({ allowed: true as const, error: undefined }),
+      check.mediaType === 'video'
+        ? probeVideoFileMetadata(params.attachmentFile)
+        : Promise.resolve(null),
+    ]);
+
+    if (!serverCheck.allowed) {
+      throw new Error(serverCheck.error || 'File exceeds your plan upload limit.');
+    }
+    if (videoMeta?.durationSeconds && videoMeta.durationSeconds > 0) {
+      durationSeconds = videoMeta.durationSeconds;
     }
 
-    if (check.mediaType === 'video') {
-      const meta = await probeVideoFileMetadata(params.attachmentFile);
-      if (meta.durationSeconds && meta.durationSeconds > 0) {
-        durationSeconds = meta.durationSeconds;
-      }
-    }
-
-    params.onUploadProgress?.(12);
+    params.onUploadProgress?.(28);
     const ext = params.attachmentFile.name.split('.').pop() || 'bin';
     const path = `${params.conversationId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-    params.onUploadProgress?.(40);
-    const { error: uploadErr } = await client.storage
-      .from('chat-media')
-      .upload(path, params.attachmentFile, {
-        // Object paths are immutable unique keys — longer cacheControl improves Range chunk reuse
-        cacheControl: check.mediaType === 'video' ? '86400' : '3600',
-        upsert: false,
-        contentType: params.attachmentFile.type || undefined,
-      });
+    const cacheControl = check.mediaType === 'video' ? '86400' : '3600';
+    const contentType = params.attachmentFile.type || undefined;
+
+    let uploadErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await client.storage
+        .from('chat-media')
+        .upload(path, params.attachmentFile, {
+          cacheControl,
+          upsert: false,
+          contentType,
+        });
+      uploadErr = result.error;
+      if (!uploadErr) break;
+      const errMsg = String((uploadErr as { message?: unknown })?.message ?? uploadErr ?? '');
+      if (/already exists|duplicate|unauthorized|forbidden|too large|payload/i.test(errMsg)) {
+        break;
+      }
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }
     if (uploadErr) throw uploadErr;
-    params.onUploadProgress?.(88);
+    params.onUploadProgress?.(82);
 
     messageType = check.mediaType;
     attachmentUrl = `storage://chat-media/${path}`;
     attachmentName = params.attachmentFile.name;
     attachmentMime = params.attachmentFile.type || 'application/octet-stream';
     attachmentSize = params.attachmentFile.size;
+    params.onUploadProgress?.(94);
   }
 
   if (params.messageType === 'gif' || params.messageType === 'sticker') {
@@ -3097,6 +3500,7 @@ export async function sendMessage(params: {
     reply_to_id: params.replyToId ?? null,
     ...(waveformPeaks ? { waveform_peaks: waveformPeaks } : {}),
     ...(params.channelId ? { channel_id: params.channelId } : {}),
+    ...(params.clientNonce ? { client_nonce: params.clientNonce } : {}),
   };
 
   // Server-authoritative authorization for group channels (never bypasses 403/401/400)
@@ -3131,6 +3535,7 @@ export async function sendMessage(params: {
     if (error && isMissingSchemaObjectError(error)) {
       if (params.channelId) delete insertPayload.channel_id;
       if (waveformPeaks) delete insertPayload.waveform_peaks;
+      if (params.clientNonce) delete insertPayload.client_nonce;
       const retry = await client.from('messages').insert(insertPayload).select('*').single();
       data = retry.data as Record<string, any> | null;
       error = retry.error;
@@ -3185,6 +3590,8 @@ export async function sendMessage(params: {
     }
   }
 
+  created.clientNonce = created.client_nonce ?? params.clientNonce ?? null;
+  created.deliveryStatus = 'sent';
   return created;
 }
 
@@ -3538,23 +3945,25 @@ export async function removeGroupMember(conversationId: string, targetUserId: st
 }
 
 export async function fetchNotifications(userId: string): Promise<AppNotification[]> {
-  return workspaceRequestDeduper.run(`notifications:${userId}`, async () => {
-    const client = requireSupabaseClient();
-    const { data, error } = await client
-      .from('notifications')
-      .select('*')
-      .eq('user_id', userId)
-      .order('created_at', { ascending: false })
-      .limit(60);
-    if (error) throw error;
+  return workspaceRequestDeduper.run(`notifications:${userId}`, () =>
+    perfDiagnostics.measureAsync('fetchNotifications', async () => {
+      const client = requireSupabaseClient();
+      const { data, error } = await client
+        .from('notifications')
+        .select('*')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(60);
+      if (error) throw error;
 
-    const rows = (data ?? []) as AppNotification[];
-    const actorIds = Array.from(new Set(rows.map((r) => r.actor_id).filter(Boolean))) as string[];
-    if (actorIds.length === 0) return rows;
+      const rows = (data ?? []) as AppNotification[];
+      const actorIds = Array.from(new Set(rows.map((r) => r.actor_id).filter(Boolean))) as string[];
+      if (actorIds.length === 0) return rows;
 
-    const map = await fetchPublicProfilesMap(client, actorIds).catch(() => new Map<string, Profile>());
-    return rows.map((r) => ({ ...r, actor: r.actor_id ? map.get(r.actor_id) : undefined }));
-  });
+      const map = await fetchPublicProfilesMap(client, actorIds).catch(() => new Map<string, Profile>());
+      return rows.map((r) => ({ ...r, actor: r.actor_id ? map.get(r.actor_id) : undefined }));
+    })
+  );
 }
 
 export async function markNotificationRead(notificationId: string) {
@@ -3732,8 +4141,39 @@ export async function fetchDiscoverCommunities(params?: {
   return res.groups ?? [];
 }
 
-export async function fetchGroupWorkspace(groupId: string): Promise<GroupWorkspacePayload> {
-  return fetchGroupApi<GroupWorkspacePayload>(`/${encodeURIComponent(groupId)}/workspace`);
+export async function fetchGroupWorkspace(
+  groupId: string,
+  opts?: { lite?: boolean; force?: boolean }
+): Promise<GroupWorkspacePayload> {
+  const mode = opts?.lite ? 'lite' : 'full';
+  const cacheKey = `${groupId}:${mode}`;
+  if (!opts?.force) {
+    const cachedFull = groupWorkspaceTtlCache.get(`${groupId}:full`);
+    if (cachedFull) {
+      perfDiagnostics.recordCacheHit(`workspace:${groupId}:full`);
+      return cachedFull;
+    }
+    if (opts?.lite) {
+      const cachedLite = groupWorkspaceTtlCache.get(cacheKey);
+      if (cachedLite) {
+        perfDiagnostics.recordCacheHit(`workspace:${cacheKey}`);
+        return cachedLite;
+      }
+    }
+  } else {
+    invalidateGroupWorkspaceCache(groupId);
+  }
+
+  return workspaceRequestDeduper.run(`workspace:${cacheKey}`, () =>
+    perfDiagnostics.measureAsync(`fetchGroupWorkspace:${mode}`, async () => {
+      const suffix = opts?.lite ? '?lite=1' : '';
+      const payload = await fetchGroupApi<GroupWorkspacePayload>(
+        `/${encodeURIComponent(groupId)}/workspace${suffix}`
+      );
+      groupWorkspaceTtlCache.set(cacheKey, payload);
+      return payload;
+    })
+  );
 }
 
 export async function patchGroupSettings(
@@ -3760,6 +4200,11 @@ export async function patchGroupSettings(
       | 'is_featured'
       | 'community_type'
       | 'server_tag'
+      | 'server_tag_icon_key'
+      | 'server_tag_icon_url'
+      | 'server_tag_bg_color'
+      | 'server_tag_text_color'
+      | 'server_tag_size_config'
       | 'member_visibility'
       | 'server_template'
       | 'theme_preset'
@@ -3790,6 +4235,11 @@ export async function patchGroupSettings(
       | 'inactive_auto_archive'
       | 'automod_config'
       | 'speech_alerts_config'
+      | 'custom_invite_slug'
+      | 'invite_banner_url'
+      | 'voice_bitrate_kbps'
+      | 'hd_streaming_enabled'
+      | 'server_tag_badge_pack'
     >
   >
 ): Promise<Conversation> {
@@ -3831,6 +4281,7 @@ export async function createCustomGroupRole(
     description?: string | null;
     color: string;
     icon_emoji?: string | null;
+    icon_url?: string | null;
     display_separately?: boolean;
     allow_mention?: boolean;
     position?: number;
@@ -3857,6 +4308,7 @@ export async function updateGroupRoleDef(
     description?: string | null;
     color?: string;
     icon_emoji?: string | null;
+    icon_url?: string | null;
     display_separately?: boolean;
     allow_mention?: boolean;
     position?: number;
@@ -3865,6 +4317,68 @@ export async function updateGroupRoleDef(
 ): Promise<GroupRoleDef> {
   const res = await fetchGroupApi<{ role: GroupRoleDef }>(
     `/${encodeURIComponent(groupId)}/roles/${encodeURIComponent(roleId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+  invalidateWorkspaceCaches();
+  invalidateChannelDetailsCache(groupId);
+  return res.role;
+}
+
+export async function uploadBoosterRoleIcon(
+  groupId: string,
+  payload: { dataUrl: string }
+): Promise<{ iconUrl: string }> {
+  return fetchGroupApi<{ iconUrl: string }>(
+    `/${encodeURIComponent(groupId)}/booster-role/icon`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function createCustomBoosterRole(
+  groupId: string,
+  payload: {
+    name: string;
+    color: string;
+    icon_emoji?: string | null;
+    icon_url?: string | null;
+    display_separately?: boolean;
+    allow_mention?: boolean;
+    permissions?: Partial<GroupPermissions>;
+  }
+): Promise<GroupRoleDef> {
+  const res = await fetchGroupApi<{ role: GroupRoleDef }>(
+    `/${encodeURIComponent(groupId)}/booster-role`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  invalidateWorkspaceCaches();
+  invalidateChannelDetailsCache(groupId);
+  return res.role;
+}
+
+export async function updateCustomBoosterRole(
+  groupId: string,
+  roleId: string,
+  payload: {
+    name?: string;
+    color?: string;
+    icon_emoji?: string | null;
+    icon_url?: string | null;
+    display_separately?: boolean;
+    allow_mention?: boolean;
+    permissions?: Partial<GroupPermissions>;
+  }
+): Promise<GroupRoleDef> {
+  const res = await fetchGroupApi<{ role: GroupRoleDef }>(
+    `/${encodeURIComponent(groupId)}/booster-role/${encodeURIComponent(roleId)}`,
     {
       method: 'PATCH',
       body: JSON.stringify(payload),
@@ -4095,8 +4609,22 @@ export async function sendGroupFriendInvite(
   groupId: string,
   friendUserId: string,
   inviteToken?: string
-): Promise<{ sent: boolean; inviteToken: string; notification?: AppNotification }> {
-  return fetchGroupApi<{ sent: boolean; inviteToken: string; notification?: AppNotification }>(
+): Promise<{
+  sent: boolean;
+  inviteToken: string;
+  inviteUrl?: string;
+  dmConversationId?: string;
+  message?: Message;
+  notification?: AppNotification;
+}> {
+  return fetchGroupApi<{
+    sent: boolean;
+    inviteToken: string;
+    inviteUrl?: string;
+    dmConversationId?: string;
+    message?: Message;
+    notification?: AppNotification;
+  }>(
     `/${encodeURIComponent(groupId)}/invites/send-friend`,
     {
       method: 'POST',
@@ -4521,7 +5049,224 @@ export async function boostCommunity(
   );
 }
 
+export async function fetchBoostWallet(): Promise<{
+  stats: import('../types/flick').UserBoostStats;
+  allocations: import('../types/flick').BoostAllocationSummary[];
+  transactions: import('../types/flick').BoostTransactionRecord[];
+}> {
+  return fetchGroupApi('/boosts/wallet', { method: 'GET' });
+}
+
+export async function acquireBoostsWithCoins(
+  quantity: number,
+  idempotencyKey?: string
+): Promise<{
+  stats: import('../types/flick').UserBoostStats;
+  coinsRemaining: number;
+  alreadyProcessed: boolean;
+}> {
+  const res = await fetchGroupApi<{
+    stats: import('../types/flick').UserBoostStats;
+    coinsRemaining: number;
+    alreadyProcessed: boolean;
+  }>('/boosts/acquire', {
+    method: 'POST',
+    body: JSON.stringify({
+      quantity,
+      idempotencyKey:
+        idempotencyKey || `boost_acq_${Date.now()}_${generateCollisionResistantSuffix()}`,
+    }),
+  });
+  invalidateServerBoostCache();
+  return res;
+}
+
+export async function fetchServerBoostOverview(
+  groupId: string,
+  opts?: { force?: boolean }
+): Promise<import('../types/flick').ServerBoostOverviewPayload> {
+  if (!opts?.force) {
+    const cached = serverBoostOverviewTtlCache.get(groupId);
+    if (cached) {
+      perfDiagnostics.recordCacheHit(`boosts:${groupId}`);
+      return cached;
+    }
+  } else {
+    serverBoostOverviewTtlCache.invalidate(groupId);
+  }
+
+  return workspaceRequestDeduper.run(`boosts:${groupId}`, () =>
+    perfDiagnostics.measureAsync('fetchServerBoostOverview', async () => {
+      const payload = await fetchGroupApi<import('../types/flick').ServerBoostOverviewPayload>(
+        `/${encodeURIComponent(groupId)}/boosts`,
+        { method: 'GET' }
+      );
+      serverBoostOverviewTtlCache.set(groupId, payload);
+      return payload;
+    })
+  );
+}
+
+export async function allocateServerBoosts(
+  groupId: string,
+  quantity: number,
+  idempotencyKey?: string
+): Promise<import('../types/flick').ServerBoostOverviewPayload & { alreadyProcessed?: boolean }> {
+  const res = await fetchGroupApi<
+    import('../types/flick').ServerBoostOverviewPayload & { alreadyProcessed?: boolean }
+  >(`/${encodeURIComponent(groupId)}/boosts/allocate`, {
+    method: 'POST',
+    body: JSON.stringify({
+      quantity,
+      idempotencyKey:
+        idempotencyKey || `boost_alloc_${Date.now()}_${generateCollisionResistantSuffix()}`,
+    }),
+  });
+  invalidateWorkspaceCaches();
+  return res;
+}
+
+export async function removeServerBoosts(
+  groupId: string,
+  quantity: number,
+  idempotencyKey?: string
+): Promise<import('../types/flick').ServerBoostOverviewPayload & { alreadyProcessed?: boolean }> {
+  const res = await fetchGroupApi<
+    import('../types/flick').ServerBoostOverviewPayload & { alreadyProcessed?: boolean }
+  >(`/${encodeURIComponent(groupId)}/boosts/remove`, {
+    method: 'POST',
+    body: JSON.stringify({
+      quantity,
+      idempotencyKey:
+        idempotencyKey || `boost_rm_${Date.now()}_${generateCollisionResistantSuffix()}`,
+    }),
+  });
+  invalidateWorkspaceCaches();
+  return res;
+}
+
+export async function reallocateServerBoosts(
+  targetGroupId: string,
+  sourceGroupId: string,
+  quantity: number
+): Promise<import('../types/flick').ServerBoostOverviewPayload> {
+  const res = await fetchGroupApi<import('../types/flick').ServerBoostOverviewPayload>(
+    `/${encodeURIComponent(targetGroupId)}/boosts/reallocate`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        sourceGroupId,
+        quantity,
+        idempotencyKey: `boost_move_${Date.now()}_${generateCollisionResistantSuffix()}`,
+      }),
+    }
+  );
+  invalidateWorkspaceCaches();
+  return res;
+}
+
+export async function activateServerBoostLevel(
+  groupId: string,
+  level: 1 | 2 | 3
+): Promise<
+  import('../types/flick').ServerBoostOverviewPayload & {
+    justActivatedLevel?: number;
+    alreadyActivated?: boolean;
+  }
+> {
+  const res = await fetchGroupApi<
+    import('../types/flick').ServerBoostOverviewPayload & {
+      justActivatedLevel?: number;
+      alreadyActivated?: boolean;
+    }
+  >(`/${encodeURIComponent(groupId)}/boosts/activate`, {
+    method: 'POST',
+    body: JSON.stringify({
+      level,
+      idempotencyKey: `boost_lvl_${level}_${Date.now()}_${generateCollisionResistantSuffix()}`,
+    }),
+  });
+  invalidateWorkspaceCaches();
+  return res;
+}
+
+export async function uploadServerBoostBanner(
+  groupId: string,
+  payload: { kind: 'banner' | 'invite_banner'; dataUrl: string }
+): Promise<{ bannerUrl: string; isAnimated: boolean }> {
+  const res = await fetchGroupApi<{ bannerUrl: string; isAnimated: boolean }>(
+    `/${encodeURIComponent(groupId)}/boosts/upload-banner`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  invalidateWorkspaceCaches();
+  return res;
+}
+
+export async function updateCustomInviteSlug(
+  groupId: string,
+  slug: string | null
+): Promise<{ customInviteSlug: string | null }> {
+  const res = await fetchGroupApi<{ customInviteSlug: string | null }>(
+    `/${encodeURIComponent(groupId)}/invites/custom-slug`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ slug }),
+    }
+  );
+  invalidateWorkspaceCaches();
+  return res;
+}
+
+// ── Community Soundboard ─────────────────────────────────────────
+export async function fetchCommunitySoundboard(groupId: string): Promise<{
+  sounds: import('../types/flick').CommunitySoundboardItem[];
+  maxSlots: number;
+  activatedLevel: number;
+}> {
+  return fetchGroupApi(`/${encodeURIComponent(groupId)}/soundboard`, { method: 'GET' });
+}
+
+export async function createCommunitySoundboardClip(
+  groupId: string,
+  payload: {
+    name: string;
+    emoji?: string;
+    audioDataUrl?: string;
+    audioUrl?: string;
+    mimeType?: string;
+    durationSeconds?: number;
+    volume?: number;
+  }
+): Promise<import('../types/flick').CommunitySoundboardItem> {
+  const res = await fetchGroupApi<{ sound: import('../types/flick').CommunitySoundboardItem }>(
+    `/${encodeURIComponent(groupId)}/soundboard`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.sound;
+}
+
+export async function deleteCommunitySoundboardClip(groupId: string, soundId: string): Promise<void> {
+  await fetchGroupApi(
+    `/${encodeURIComponent(groupId)}/soundboard/${encodeURIComponent(soundId)}`,
+    { method: 'DELETE' }
+  );
+}
+
 // ── Community Expressions (Emoji / Stickers / Icons) ─────────────
+export async function fetchGroupExpressions(groupId: string): Promise<CommunityExpression[]> {
+  const res = await fetchGroupApi<{ expressions?: CommunityExpression[] }>(
+    `/${encodeURIComponent(groupId)}/expressions`,
+    { method: 'GET' }
+  );
+  return Array.isArray(res.expressions) ? res.expressions : [];
+}
+
 export async function createCommunityExpression(
   groupId: string,
   payload: { kind: 'emoji' | 'sticker' | 'icon'; name: string; media_url: string }
@@ -4539,13 +5284,50 @@ export async function createCommunityExpression(
 
 export async function uploadCommunityExpressionFile(
   groupId: string,
-  payload: { kind: 'emoji' | 'sticker' | 'icon'; name: string; dataUrl: string }
+  payload: {
+    kind: 'emoji' | 'sticker' | 'icon';
+    name: string;
+    dataUrl: string;
+    originalDataUrl?: string;
+    thumbnailDataUrl?: string;
+  }
 ): Promise<CommunityExpression> {
   const res = await fetchGroupApi<{ expression: CommunityExpression }>(
     `/${encodeURIComponent(groupId)}/expressions/upload`,
     {
       method: 'POST',
       body: JSON.stringify(payload),
+    }
+  );
+  invalidateWorkspaceCaches();
+  return res.expression;
+}
+
+export async function uploadServerTagIcon(
+  groupId: string,
+  payload: { dataUrl: string; originalDataUrl?: string }
+): Promise<{ iconUrl: string; originalUrl?: string | null }> {
+  const res = await fetchGroupApi<{ iconUrl: string; originalUrl?: string | null }>(
+    `/${encodeURIComponent(groupId)}/server-tag/icon`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  invalidateWorkspaceCaches();
+  return res;
+}
+
+export async function renameCommunityExpression(
+  groupId: string,
+  exprId: string,
+  name: string
+): Promise<CommunityExpression> {
+  const res = await fetchGroupApi<{ expression: CommunityExpression }>(
+    `/${encodeURIComponent(groupId)}/expressions/${encodeURIComponent(exprId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
     }
   );
   invalidateWorkspaceCaches();
@@ -4885,6 +5667,7 @@ export async function validateMediaUpload(params: {
   fileName: string;
   mimeType: string;
   fileSize: number;
+  conversationId?: string | null;
 }): Promise<{
   allowed: boolean;
   tier?: import('../types/flick').ShardsTier;
@@ -4949,7 +5732,29 @@ export async function fetchGifs(params?: {
   if (params?.perPage) qs.set('per_page', String(params.perPage));
   if (params?.locale?.trim()) qs.set('locale', params.locale.trim());
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return fetchAuthedJsonApi('/api/media', `/gifs${suffix}`);
+  const cacheKey = `gifs:${suffix}`;
+  const cached = mediaGifsTtlCache.get(cacheKey);
+  if (cached) {
+    perfDiagnostics.recordCacheHit(cacheKey);
+    return cached;
+  }
+  return workspaceRequestDeduper.run(cacheKey, () =>
+    perfDiagnostics.measureAsync('fetchGifs', async () => {
+      const data = await fetchAuthedJsonApi<{
+        trending: GifSearchItem[];
+        custom: import('../types/flick').CustomMediaItem[];
+        categories?: string[];
+        klipyCategories?: KlipyCategoryItem[];
+        providerConfigured: boolean;
+        providerName: string | null;
+        providerError?: string | null;
+        customError?: string | null;
+        migration023Applied: boolean;
+      }>('/api/media', `/gifs${suffix}`);
+      mediaGifsTtlCache.set(cacheKey, data);
+      return data;
+    })
+  );
 }
 
 export async function fetchStickers(params?: {
@@ -4981,7 +5786,32 @@ export async function fetchStickers(params?: {
   if (params?.perPage) qs.set('per_page', String(params.perPage));
   if (params?.locale?.trim()) qs.set('locale', params.locale.trim());
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return fetchAuthedJsonApi('/api/media', `/stickers${suffix}`);
+  const cacheKey = `stickers:${suffix}`;
+  const cached = mediaStickersTtlCache.get(cacheKey);
+  if (cached) {
+    perfDiagnostics.recordCacheHit(cacheKey);
+    return cached;
+  }
+  return workspaceRequestDeduper.run(cacheKey, () =>
+    perfDiagnostics.measureAsync('fetchStickers', async () => {
+      const data = await fetchAuthedJsonApi<{
+        stickers: import('../types/flick').CustomMediaItem[];
+        trending?: import('../types/flick').CustomMediaItem[];
+        externalTrending?: GifSearchItem[];
+        custom?: import('../types/flick').CustomMediaItem[];
+        packs: string[];
+        categories?: string[];
+        klipyCategories?: KlipyCategoryItem[];
+        providerConfigured?: boolean;
+        providerName?: string | null;
+        providerError?: string | null;
+        customError?: string | null;
+        migration023Applied: boolean;
+      }>('/api/media', `/stickers${suffix}`);
+      mediaStickersTtlCache.set(cacheKey, data);
+      return data;
+    })
+  );
 }
 
 export async function uploadCustomChatMedia(params: {
@@ -5176,6 +6006,28 @@ export async function fetchActiveSessionsInfo(): Promise<{
 
 export async function revokeAllOtherSessions(): Promise<{ revoked: boolean; revokedAt: string }> {
   return fetchAuthedJsonApi('/api/settings', '/revoke-sessions', { method: 'POST' });
+}
+
+export async function fetchFastCoinBalance(): Promise<{
+  balance: number;
+  shards: number;
+  updatedAt: string;
+}> {
+  return fetchAuthedJsonApi('/api/coins', '/balance', { method: 'GET' });
+}
+
+export async function fetchMyCoinTransactions(params?: {
+  limit?: number;
+  txType?: string;
+}): Promise<{
+  balance: number;
+  transactions: import('../types/flick').CoinTransactionRecord[];
+}> {
+  const qs = new URLSearchParams();
+  if (params?.limit) qs.set('limit', String(params.limit));
+  if (params?.txType && params.txType !== 'all') qs.set('txType', params.txType);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return fetchAuthedJsonApi('/api/coins', `/transactions${suffix}`, { method: 'GET' });
 }
 
 export async function fetchCoinCenterState(): Promise<import('../types/flick').CoinCenterStatePayload> {
@@ -5498,7 +6350,268 @@ export async function respondDmMessageRequest(
   });
 }
 
+export async function fetchActiveAnnouncements(): Promise<import('../lib/announcementUrl').AnnouncementRecord[]> {
+  try {
+    const res = await apiFetchWithRetry('/api/announcements/active', { method: 'GET' }, { retries: 1, timeoutMs: 8_000 });
+    if (!res.ok) return [];
+    const data = (await res.json().catch(() => ({}))) as {
+      announcements?: import('../lib/announcementUrl').AnnouncementRecord[];
+    };
+    return Array.isArray(data.announcements) ? data.announcements : [];
+  } catch {
+    return [];
+  }
+}
 
+export async function fetchPublishedAnnouncementById(
+  id: string
+): Promise<import('../lib/announcementUrl').AnnouncementRecord | null> {
+  try {
+    const res = await apiFetchWithRetry(`/api/announcements/${encodeURIComponent(id)}`, { method: 'GET' }, { retries: 1, timeoutMs: 8_000 });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => ({}))) as {
+      announcement?: import('../lib/announcementUrl').AnnouncementRecord;
+    };
+    return data.announcement ?? null;
+  } catch {
+    return null;
+  }
+}
 
+export async function registerFcmToken(
+  token: string,
+  platform: 'android' | 'web' | 'ios' = 'android'
+): Promise<void> {
+  await fetchAuthedJsonApi('/api', '/notifications/tokens', {
+    method: 'POST',
+    body: JSON.stringify({ token, platform }),
+  }).catch(() => undefined);
+}
 
+export async function unregisterFcmToken(token: string): Promise<void> {
+  await fetchAuthedJsonApi('/api', '/notifications/tokens', {
+    method: 'DELETE',
+    body: JSON.stringify({ token }),
+  }).catch(() => undefined);
+}
 
+export async function notifyFriendRequestEvent(
+  recipientId: string,
+  event: 'sent' | 'accepted' | 'rejected' | 'cancelled'
+): Promise<void> {
+  await fetchAuthedJsonApi('/api', '/notifications/friend-request', {
+    method: 'POST',
+    body: JSON.stringify({ recipientId, event }),
+  }).catch(() => undefined);
+}
+
+// ── Complete Poll System API Helpers ────────────────────────────
+export interface CreatePollOptionInput {
+  label: string;
+  iconEmoji?: string | null;
+  iconUrl?: string | null;
+  iconKind?: import('../types/flick').PollIconKind | null;
+  iconServerId?: string | null;
+}
+
+export interface CreatePollPayload {
+  conversationId?: string | null;
+  channelId?: string | null;
+  title: string;
+  description?: string;
+  iconEmoji?: string;
+  iconUrl?: string | null;
+  iconKind?: import('../types/flick').PollIconKind;
+  iconServerId?: string | null;
+  options: Array<string | CreatePollOptionInput>;
+  allowMultipleChoice?: boolean;
+  isAnonymous?: boolean;
+  expiresInMinutes?: number | null;
+  scope?: 'global' | 'server' | 'dm';
+}
+
+export async function uploadPollIcon(
+  dataUrl: string
+): Promise<{ iconUrl: string; mimeType: string }> {
+  return fetchAuthedJsonApi<{ iconUrl: string; mimeType: string }>('/api', '/polls/icon-upload', {
+    method: 'POST',
+    body: JSON.stringify({ dataUrl }),
+  });
+}
+
+export async function fetchBoostEligibleServers(): Promise<
+  Array<{
+    id: string;
+    name: string;
+    icon_url: string | null;
+    icon_emoji: string | null;
+    boost_count: number;
+    boost_level: number;
+    activated_boost_level: number;
+    my_active_boosts: number;
+  }>
+> {
+  const res = await fetchGroupApi<{
+    servers?: Array<{
+      id: string;
+      name: string;
+      icon_url: string | null;
+      icon_emoji: string | null;
+      boost_count: number;
+      boost_level: number;
+      activated_boost_level: number;
+      my_active_boosts: number;
+    }>;
+  }>('/boosts/eligible-servers', { method: 'GET' });
+  return Array.isArray(res.servers) ? res.servers : [];
+}
+
+export async function quickBoostServer(
+  groupId: string,
+  payload: {
+    quantity?: number;
+    paymentSource: 'credit' | 'coins';
+    idempotencyKey?: string;
+  }
+): Promise<import('../types/flick').ServerBoostOverviewPayload & { alreadyProcessed?: boolean; paymentSource?: string; coinsCharged?: number }> {
+  const res = await fetchGroupApi<
+    import('../types/flick').ServerBoostOverviewPayload & { alreadyProcessed?: boolean; paymentSource?: string; coinsCharged?: number }
+  >(`/${encodeURIComponent(groupId)}/boosts/quick`, {
+    method: 'POST',
+    body: JSON.stringify({
+      quantity: payload.quantity ?? 1,
+      paymentSource: payload.paymentSource,
+      idempotencyKey:
+        payload.idempotencyKey || `boost_qk_${Date.now()}_${generateCollisionResistantSuffix()}`,
+    }),
+  });
+  invalidateWorkspaceCaches();
+  return res;
+}
+
+export async function fetchActivePolls(): Promise<import('../types/flick').PollRecord[]> {
+  const res = await fetchAuthedJsonApi<{ polls?: import('../types/flick').PollRecord[] }>(
+    '/api',
+    '/polls/feed',
+    { method: 'GET' }
+  );
+  return Array.isArray(res.polls) ? res.polls : [];
+}
+
+export async function fetchOwnerPolls(): Promise<import('../types/flick').PollRecord[]> {
+  const res = await fetchAuthedJsonApi<{ polls?: import('../types/flick').PollRecord[] }>(
+    '/api',
+    '/polls/owner',
+    { method: 'GET' }
+  );
+  return Array.isArray(res.polls) ? res.polls : [];
+}
+
+export async function fetchPollById(pollId: string): Promise<import('../types/flick').PollRecord> {
+  const res = await fetchAuthedJsonApi<{ poll: import('../types/flick').PollRecord }>(
+    '/api',
+    `/polls/${encodeURIComponent(pollId)}`,
+    { method: 'GET' }
+  );
+  return res.poll;
+}
+
+export async function createPoll(
+  payload: CreatePollPayload
+): Promise<{
+  poll: import('../types/flick').PollRecord;
+  message?: Message | null;
+  pushSent: number;
+  pushSkipped: number;
+  recipientCount: number;
+}> {
+  const res = await fetchAuthedJsonApi<{
+    poll: import('../types/flick').PollRecord;
+    message?: Message | null;
+    pushSent?: number;
+    pushSkipped?: number;
+    recipientCount?: number;
+  }>('/api', '/polls', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  invalidateWorkspaceCaches();
+  return {
+    poll: res.poll,
+    message: res.message ?? null,
+    pushSent: res.pushSent ?? 0,
+    pushSkipped: res.pushSkipped ?? 0,
+    recipientCount: res.recipientCount ?? 0,
+  };
+}
+
+export async function createOwnerPoll(
+  payload: CreatePollPayload & { scope: 'global' | 'server' }
+): Promise<{
+  poll: import('../types/flick').PollRecord;
+  notificationsCreated: number;
+  pushSent: number;
+  pushSkipped: number;
+  recipientCount: number;
+}> {
+  const res = await fetchAuthedJsonApi<{
+    poll: import('../types/flick').PollRecord;
+    notificationsCreated?: number;
+    pushSent?: number;
+    pushSkipped?: number;
+    recipientCount?: number;
+  }>('/api', '/polls/owner', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  invalidateWorkspaceCaches();
+  return {
+    poll: res.poll,
+    notificationsCreated: res.notificationsCreated ?? 0,
+    pushSent: res.pushSent ?? 0,
+    pushSkipped: res.pushSkipped ?? 0,
+    recipientCount: res.recipientCount ?? 0,
+  };
+}
+
+export async function submitPollVote(
+  pollId: string,
+  optionIds: string[]
+): Promise<{ poll: import('../types/flick').PollRecord; alreadyVoted: boolean }> {
+  const res = await fetchAuthedJsonApi<{
+    poll: import('../types/flick').PollRecord;
+    alreadyVoted?: boolean;
+  }>('/api', `/polls/${encodeURIComponent(pollId)}/vote`, {
+    method: 'POST',
+    body: JSON.stringify({ optionIds }),
+  });
+  return {
+    poll: res.poll,
+    alreadyVoted: Boolean(res.alreadyVoted),
+  };
+}
+
+export async function closePoll(pollId: string): Promise<import('../types/flick').PollRecord> {
+  const res = await fetchAuthedJsonApi<{ poll: import('../types/flick').PollRecord }>(
+    '/api',
+    `/polls/${encodeURIComponent(pollId)}/close`,
+    { method: 'PATCH' }
+  );
+  return res.poll;
+}
+
+export async function deletePoll(pollId: string): Promise<void> {
+  await fetchAuthedJsonApi('/api', `/polls/${encodeURIComponent(pollId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function registerDevicePushToken(
+  token: string,
+  platform: 'android' | 'web' = 'android'
+): Promise<void> {
+  await fetchAuthedJsonApi('/api', '/polls/device-token', {
+    method: 'POST',
+    body: JSON.stringify({ token, platform }),
+  }).catch(() => undefined);
+}

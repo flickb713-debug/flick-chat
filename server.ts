@@ -13,11 +13,22 @@ import { createCoinsRouter } from './server/coinsRouter.ts';
 import { createGroupsRouter } from './server/groupsRouter.ts';
 import { createMediaRouter } from './server/mediaRouter.ts';
 import { createOwnerRouter } from './server/ownerRouter.ts';
-import { isBlockedPair, sendPushToUser } from './server/pushService.ts';
+import {
+  formatMessagePushPreview,
+  isBlockedPair,
+  sendPushToUser,
+} from './server/pushService.ts';
 import { createSettingsRouter } from './server/settingsRouter.ts';
 import { createShardsRouter } from './server/shardsRouter.ts';
 import { createShopRouter } from './server/shopRouter.ts';
 import { findCountryByCode } from './src/data/countries.ts';
+import { resolveAndEnforceUserModerationState } from './server/banLock.ts';
+import { loadPlatformOwnerSettings } from './server/ownerExtensionRouter.ts';
+import { recordApiRequestMetric } from './server/runtimeMetrics.ts';
+import { createAppInfoRouter, createContentAndBadgesRouter } from './server/contentRouter.ts';
+import { apkIntegrityMiddleware } from './server/integrityMiddleware.ts';
+import { createGeminiRouter } from './server/geminiRouter.ts';
+import { createPollsRouter } from './server/pollsRouter.ts';
 
 export interface VerifiedFirebaseUser {
   uid: string;
@@ -783,6 +794,12 @@ function toSafePublicUser(row: Record<string, unknown>, isAcceptedFriend: boolea
     show_online_status: showOnline,
     equipped_decoration_id: normalized.equipped_decoration_id ?? null,
     equipped_profile_effect_id: normalized.equipped_profile_effect_id ?? null,
+    is_staff: Boolean(normalized.is_staff),
+    staff_badge_label: normalized.is_staff
+      ? (typeof normalized.staff_badge_label === 'string' && normalized.staff_badge_label.trim()
+          ? normalized.staff_badge_label.trim()
+          : 'STAFF TEAM')
+      : null,
     last_seen_at: showOnline ? normalized.last_seen_at : normalized.created_at,
     created_at: normalized.created_at,
   };
@@ -905,6 +922,7 @@ export function createApiRouter(
 ) {
   const router = express.Router();
 
+  router.use(apkIntegrityMiddleware);
   router.use((req, res, next) => {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
     const reqHost = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
@@ -933,9 +951,22 @@ export function createApiRouter(
     next();
   });
 
+  router.use((req, res, next) => {
+    const startMs = Date.now();
+    res.on('finish', () => {
+      recordApiRequestMetric(req.path || '/', res.statusCode, Date.now() - startMs);
+    });
+    next();
+  });
+
+  // Allow base64 image payloads (up to 4 MB sticker / 2 MB emoji or icon binary)
+  // and soundboard audio clips on group upload endpoints without widening limits globally.
+  router.post('/groups/:groupId/expressions/upload', express.json({ limit: '8mb' }));
+  router.post('/groups/:groupId/soundboard/upload', express.json({ limit: '8mb' }));
+
   router.use(
     express.json({
-      limit: '64kb',
+      limit: '1mb',
       verify: (req, _res, buf) => {
         (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
       },
@@ -1634,6 +1665,22 @@ export function createApiRouter(
         }
       }
 
+      // Check global ban lock & mute expiry before issuing Supabase session credentials
+      const moderationState = await resolveAndEnforceUserModerationState(
+        supabaseAdmin,
+        profile as Record<string, unknown>
+      );
+      if (moderationState.ban.isBanned) {
+        res.status(403).json({
+          error:
+            moderationState.ban.reason ||
+            'Your account has been suspended or banned from FLICK CHAT.',
+          code: 'ACCOUNT_BANNED',
+          ban: moderationState.ban,
+        });
+        return;
+      }
+
       const needsTokenRefresh = !tokenHasAuthenticatedRoleClaim && hasClaimInRecord;
       const rawIdToken = req.headers.authorization!.slice(7).trim();
       const minted = await mintSupabaseJwt(profile, fbUser.uid, rawIdToken);
@@ -1647,6 +1694,7 @@ export function createApiRouter(
 
       res.json({
         profile: normalizeProfileRow(profile as Record<string, unknown>),
+        moderation: moderationState,
         supabaseAccessToken: minted.token,
         expiresAt: minted.expiresAt,
         linkedExisting,
@@ -3172,15 +3220,16 @@ export function createApiRouter(
 
       const { data: conv } = await supabaseAdmin
         .from('conversations')
-        .select('id, type')
+        .select('id, type, name')
         .eq('id', conversationId)
         .maybeSingle();
 
-      if (!conv || conv.type !== 'dm') {
-        res.json({ sent: false, reason: 'not_direct_message' });
+      if (!conv || (conv.type !== 'dm' && conv.type !== 'group')) {
+        res.json({ sent: false, reason: 'unsupported_conversation' });
         return;
       }
 
+      const isGroup = conv.type === 'group';
       const { data: members } = await supabaseAdmin
         .from('conversation_members')
         .select('user_id, muted, notify_level')
@@ -3198,6 +3247,11 @@ export function createApiRouter(
         return;
       }
 
+      const previewText = formatMessagePushPreview({
+        messageType: msg.message_type,
+        content: msg.content,
+      });
+
       const results = [];
       for (const rec of recipients) {
         if (!rec.user_id || rec.user_id === sender.id) continue;
@@ -3211,54 +3265,30 @@ export function createApiRouter(
           continue;
         }
 
-        const { data: recProfile } = await supabaseAdmin
-          .from('profiles')
-          .select('id, notification_prefs')
-          .eq('id', rec.user_id)
-          .maybeSingle();
-
-        const prefs =
-          recProfile?.notification_prefs && typeof recProfile.notification_prefs === 'object'
-            ? (recProfile.notification_prefs as Record<string, unknown>)
-            : null;
-        const hidePreview = prefs?.show_preview === false;
-
-        const rawText = typeof msg.content === 'string' ? msg.content.trim() : '';
-        const attachmentLabel =
-          msg.message_type === 'image'
-            ? 'Sent a photo'
-            : msg.message_type === 'video'
-            ? 'Sent a video'
-            : msg.message_type === 'voice'
-            ? 'Sent a voice message'
-            : msg.message_type === 'gif'
-            ? 'Sent a GIF'
-            : msg.message_type === 'sticker'
-            ? 'Sent a sticker'
-            : msg.message_type === 'file'
-            ? 'Sent a file'
-            : 'Sent a message';
-        const previewBody = hidePreview
-          ? 'Sent you a new message'
-          : (rawText || attachmentLabel).slice(0, 140);
+        const pushTitle = isGroup
+          ? `${sender.display_name || 'Member'} · ${conv.name || 'Group'}`
+          : sender.display_name || 'New Message';
 
         const push = await sendPushToUser(
           supabaseAdmin,
           {
             recipientId: rec.user_id,
             actorId: sender.id,
-            category: 'dm_message',
-            title: sender.display_name || 'New Message',
-            body: previewBody,
+            category: isGroup ? 'group_message' : 'dm_message',
+            title: pushTitle,
+            body: previewText,
             channelId: 'flick_messages',
-            tag: `dm:${conversationId}`,
+            tag: `${isGroup ? 'grp' : 'dm'}:${conversationId}`,
+            idempotencyKey: `msg:${msg.id}:${rec.user_id}`,
             data: {
-              type: 'dm_message',
+              type: isGroup ? 'group_message' : 'dm_message',
               conversationId,
+              groupId: isGroup ? conversationId : '',
               messageId: String(msg.id),
               senderId: sender.id,
               senderName: sender.display_name || 'Friend',
               senderAvatarUrl: sender.avatar_url || '',
+              idempotencyKey: `msg:${msg.id}:${rec.user_id}`,
             },
           },
           { hasFirebaseAdminCredential: adminCredentialLoaded }
@@ -3269,8 +3299,207 @@ export function createApiRouter(
       res.json({ ok: true, results });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Unable to dispatch DM notification.',
+        error: err instanceof Error ? err.message : 'Unable to dispatch message notification.',
       });
+    }
+  });
+
+  // Multi-device FCM token registration & cleanup
+  router.post('/notifications/tokens', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const supabaseAdmin = resolveSupabaseAdmin();
+      if (!supabaseAdmin || !req.firebaseUser) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const fcmToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      const platform = req.body?.platform === 'web' || req.body?.platform === 'ios' ? req.body.platform : 'android';
+      const deviceLabel = typeof req.body?.deviceLabel === 'string' ? req.body.deviceLabel.trim().slice(0, 80) : null;
+      if (!fcmToken || fcmToken.length < 16 || fcmToken.length > 512) {
+        res.status(400).json({ error: 'Valid FCM token is required.' });
+        return;
+      }
+      const { data: me } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', req.firebaseUser.uid)
+        .maybeSingle();
+      if (!me) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      await supabaseAdmin.from('profiles').update({ push_token: fcmToken, updated_at: nowIso }).eq('id', me.id);
+      await supabaseAdmin
+        .from('user_fcm_tokens')
+        .upsert(
+          {
+            user_id: me.id,
+            fcm_token: fcmToken,
+            platform,
+            device_label: deviceLabel,
+            is_active: true,
+            last_seen_at: nowIso,
+            updated_at: nowIso,
+          },
+          { onConflict: 'user_id,fcm_token' }
+        )
+        .then(() => undefined, () => undefined);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to register FCM token.' });
+    }
+  });
+
+  router.delete('/notifications/tokens', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const supabaseAdmin = resolveSupabaseAdmin();
+      if (!supabaseAdmin || !req.firebaseUser) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const fcmToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      const { data: me } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', req.firebaseUser.uid)
+        .maybeSingle();
+      if (!me) {
+        res.json({ ok: true });
+        return;
+      }
+      if (fcmToken) {
+        await supabaseAdmin
+          .from('user_fcm_tokens')
+          .update({ is_active: false, updated_at: new Date().toISOString() })
+          .eq('user_id', me.id)
+          .eq('fcm_token', fcmToken)
+          .then(() => undefined, () => undefined);
+        await supabaseAdmin
+          .from('profiles')
+          .update({ push_token: null })
+          .eq('id', me.id)
+          .eq('push_token', fcmToken)
+          .then(() => undefined, () => undefined);
+      }
+      res.json({ ok: true });
+    } catch {
+      res.json({ ok: true });
+    }
+  });
+
+  // Friend request event push dispatcher (sent, accepted, rejected, cancelled)
+  router.post('/notifications/friend-request', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const supabaseAdmin = resolveSupabaseAdmin();
+      if (!supabaseAdmin || !req.firebaseUser) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const recipientId = typeof req.body?.recipientId === 'string' ? req.body.recipientId.trim() : '';
+      const event = typeof req.body?.event === 'string' ? req.body.event.trim().toLowerCase() : 'sent';
+      if (!recipientId || !['sent', 'accepted', 'rejected', 'cancelled'].includes(event)) {
+        res.status(400).json({ error: 'Valid recipientId and event are required.' });
+        return;
+      }
+      const { data: actor } = await supabaseAdmin
+        .from('profiles')
+        .select('id, display_name, username')
+        .eq('firebase_uid', req.firebaseUser.uid)
+        .maybeSingle();
+      if (!actor) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+      const actorName = actor.display_name || actor.username || 'Someone';
+      const titleMap: Record<string, string> = {
+        sent: 'New Friend Request',
+        accepted: 'Friend Request Accepted',
+        rejected: 'Friend Request Update',
+        cancelled: 'Friend Request Cancelled',
+      };
+      const bodyMap: Record<string, string> = {
+        sent: `${actorName} sent you a friend request.`,
+        accepted: `${actorName} accepted your friend request.`,
+        rejected: `${actorName} declined your friend request.`,
+        cancelled: `${actorName} cancelled their friend request.`,
+      };
+      const typeMap: Record<string, string> = {
+        sent: 'friend_request',
+        accepted: 'friend_request_accepted',
+        rejected: 'friend_request_rejected',
+        cancelled: 'friend_request_cancelled',
+      };
+      const push = await sendPushToUser(
+        supabaseAdmin,
+        {
+          recipientId,
+          actorId: actor.id,
+          category: 'friend_request',
+          title: titleMap[event],
+          body: bodyMap[event],
+          channelId: 'flick_invites',
+          tag: `friend:${event}:${actor.id}`,
+          idempotencyKey: `fr:${event}:${actor.id}:${recipientId}:${Math.floor(Date.now() / 15_000)}`,
+          data: {
+            type: typeMap[event],
+            actorId: actor.id,
+          },
+        },
+        { hasFirebaseAdminCredential: adminCredentialLoaded }
+      );
+      res.json({ ok: true, push });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to send friend request push.' });
+    }
+  });
+
+  // Public published announcements only (drafts are NEVER exposed here)
+  router.get('/announcements/active', async (_req: Request, res: Response) => {
+    try {
+      const supabaseAdmin = resolveSupabaseAdmin();
+      if (!supabaseAdmin) {
+        res.json({ announcements: [] });
+        return;
+      }
+      const { data, error } = await supabaseAdmin
+        .from('app_announcements')
+        .select('id, title, body, description, version, download_url, category, status, published_at, created_at')
+        .eq('is_active', true)
+        .order('published_at', { ascending: false, nullsFirst: false })
+        .limit(10);
+      if (error) {
+        res.json({ announcements: [] });
+        return;
+      }
+      const publishedOnly = (data ?? []).filter((a: any) => !a.status || a.status === 'published');
+      res.json({ announcements: publishedOnly });
+    } catch {
+      res.json({ announcements: [] });
+    }
+  });
+
+  router.get('/announcements/:id', async (req: Request, res: Response) => {
+    try {
+      const supabaseAdmin = resolveSupabaseAdmin();
+      if (!supabaseAdmin) {
+        res.status(404).json({ error: 'Announcement not found.' });
+        return;
+      }
+      const id = String(req.params.id || '').trim();
+      const { data, error } = await supabaseAdmin
+        .from('app_announcements')
+        .select('id, title, body, description, version, download_url, category, status, published_at, created_at')
+        .eq('id', id)
+        .eq('is_active', true)
+        .maybeSingle();
+      if (error || !data || (data.status && data.status !== 'published')) {
+        res.status(404).json({ error: 'Published announcement not found.' });
+        return;
+      }
+      res.json({ announcement: data });
+    } catch {
+      res.status(404).json({ error: 'Published announcement not found.' });
     }
   });
 
@@ -3345,6 +3574,33 @@ export function createApiRouter(
     })
   );
 
+  router.use('/app', createAppInfoRouter());
+
+  router.use(
+    '/',
+    createContentAndBadgesRouter({
+      authMiddleware,
+      resolveSupabaseAdmin,
+    })
+  );
+
+  router.use(
+    '/gemini',
+    createGeminiRouter({
+      authMiddleware,
+    })
+  );
+
+  router.use(
+    '/polls',
+    createPollsRouter({
+      authMiddleware,
+      resolveSupabaseAdmin,
+      isVerifiedPlatformAdmin: isVerifiedPrimeFlickOwner,
+      hasFirebaseAdminCredential: () => adminCredentialLoaded,
+    })
+  );
+
   router.get('/app-status', async (_req: Request, res: Response) => {
     try {
       const supabaseAdmin = resolveSupabaseAdmin();
@@ -3358,20 +3614,34 @@ export function createApiRouter(
         });
         return;
       }
-      const { data } = await supabaseAdmin
-        .from('app_config')
-        .select('maintenance_mode, maintenance_message, announcement_enabled, announcement_banner, group_creation_enabled, registration_enabled, feature_flags')
-        .eq('id', 'global')
-        .maybeSingle();
-      res.json(
-        data ?? {
-          maintenance_mode: false,
-          announcement_enabled: false,
-          announcement_banner: '',
-          group_creation_enabled: true,
-          registration_enabled: true,
-        }
-      );
+      const [{ data }, ownerSettingsLoaded] = await Promise.all([
+        supabaseAdmin
+          .from('app_config')
+          .select('maintenance_mode, maintenance_message, announcement_enabled, announcement_banner, group_creation_enabled, registration_enabled, feature_flags')
+          .eq('id', 'global')
+          .maybeSingle(),
+        loadPlatformOwnerSettings(supabaseAdmin),
+      ]);
+      const baseConfig = data ?? {
+        maintenance_mode: false,
+        announcement_enabled: false,
+        announcement_banner: '',
+        group_creation_enabled: true,
+        registration_enabled: true,
+      };
+      res.json({
+        ...baseConfig,
+        ownerSettings: {
+          uploadLimits: ownerSettingsLoaded.settings.uploadLimits,
+          staffBadgeEnabled: ownerSettingsLoaded.settings.staff.staffBadgeEnabled,
+          staffBadgeLabel: ownerSettingsLoaded.settings.staff.staffBadgeLabel,
+          chat: ownerSettingsLoaded.settings.chat,
+          media: ownerSettingsLoaded.settings.media,
+          friendRequests: ownerSettingsLoaded.settings.friendRequests,
+          performance: ownerSettingsLoaded.settings.performance,
+          maintenance: ownerSettingsLoaded.settings.maintenance,
+        },
+      });
     } catch {
       res.json({
         maintenance_mode: false,
@@ -3385,6 +3655,30 @@ export function createApiRouter(
 
   router.use((_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  router.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const e = err as { type?: string; status?: number; statusCode?: number };
+    const status = e?.status ?? e?.statusCode;
+    if (e?.type === 'entity.too.large' || status === 413) {
+      res.status(413).json({
+        error: 'Request payload is too large. Please upload a smaller file or image.',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+      return;
+    }
+    if (err instanceof SyntaxError && status === 400) {
+      res.status(400).json({
+        error: 'Invalid JSON payload.',
+        code: 'INVALID_JSON',
+      });
+      return;
+    }
+    next(err);
   });
 
   return router;
@@ -3649,6 +3943,37 @@ async function startServer() {
 
   app.use('/api', createApiRouter());
 
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const e = err as { type?: string; status?: number; statusCode?: number };
+    const status = e?.status ?? e?.statusCode;
+    if (e?.type === 'entity.too.large' || status === 413) {
+      res.status(413).json({
+        error: 'Request payload is too large. Please upload a smaller file or image.',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+      return;
+    }
+    next(err);
+  });
+
+  const publicAssetsDir = path.join(ROOT_DIR, 'public', 'assets');
+  if (fs.existsSync(publicAssetsDir)) {
+    app.use(
+      '/assets',
+      express.static(publicAssetsDir, {
+        maxAge: '30d',
+        immutable: true,
+        setHeaders: (res) => {
+          res.setHeader('Cache-Control', 'public, max-age=2592000, stale-while-revalidate=86400');
+        },
+      })
+    );
+  }
+
   const port = Number(process.env.PORT || 3000);
   const isProd = process.env.NODE_ENV === 'production';
 
@@ -3671,7 +3996,10 @@ async function startServer() {
         setHeaders: (res, filePath) => {
           if (filePath.endsWith('.html')) {
             setNoCacheHtmlHeaders(res);
-          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          } else if (
+            filePath.includes(`${path.sep}assets${path.sep}`) ||
+            filePath.includes(`${path.sep}decorations${path.sep}`)
+          ) {
             res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           }
         },

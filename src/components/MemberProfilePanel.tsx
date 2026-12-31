@@ -23,7 +23,8 @@ import {
 import { Avatar } from './Avatar';
 import { EditMemberModal } from './EditMemberModal';
 import { ReportModal } from './ReportModal';
-import { RoleBadge, VerifiedMemberBadge } from './RoleBadge';
+import { ProfileTagBadge } from './ProfileTagBadge';
+import { RoleBadge, StaffTeamBadge, VerifiedMemberBadge } from './RoleBadge';
 import { callManager } from '../lib/callManager';
 import { useI18n } from '../lib/i18n';
 import * as api from '../services/flickApi';
@@ -347,6 +348,11 @@ export const MemberProfilePanel: React.FC<MemberProfilePanelProps> = ({
                         {member.is_verified && (
                           <VerifiedMemberBadge title={t('mod.verifiedMember')} />
                         )}
+                        <StaffTeamBadge
+                          isStaff={profile.is_staff}
+                          label={profile.staff_badge_label}
+                        />
+                        <ProfileTagBadge profile={profile} />
                       </div>
                       <div className="flex items-center gap-2 flex-wrap text-xs text-zinc-400 light:text-zinc-600">
                         {profile.username && <span>@{profile.username}</span>}

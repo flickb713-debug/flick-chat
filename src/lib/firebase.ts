@@ -94,10 +94,17 @@ export function hasDurableAuthStorage(): { indexedDB: boolean; localStorage: boo
   return { indexedDB: indexedDBAvailable, localStorage: localStorageAvailable };
 }
 
-export async function waitForFirebaseAuthReady(): Promise<void> {
+export async function waitForFirebaseAuthReady(timeoutMs = 4_000): Promise<void> {
   if (!firebaseAuth || typeof firebaseAuth.authStateReady !== 'function') return;
   try {
-    await firebaseAuth.authStateReady();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      firebaseAuth.authStateReady(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
   } catch (err) {
     console.warn('[FLICK GoogleAuth] authStateReady warning:', err);
   }

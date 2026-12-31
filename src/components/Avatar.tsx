@@ -129,6 +129,7 @@ const BaseAvatar: React.FC<AvatarProps> = ({
             ref={imgRef}
             src={safeSrc}
             alt={name}
+            loading="lazy"
             decoding="async"
             referrerPolicy="no-referrer"
             onLoad={() => {

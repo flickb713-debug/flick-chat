@@ -4,52 +4,96 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  ChevronDown,
+  ChevronRight,
   Loader2,
   Pipette,
   Shield,
+  Sparkles,
+  Upload,
   X,
 } from 'lucide-react';
 import { CompactHexColorPicker } from './CompactHexColorPicker';
 import { PermissionsEditor } from './PermissionsEditor';
+import { processImageAsset, validateImageFileForProcessing } from '../lib/imageProcessing';
 import {
   PERMISSION_CATALOG,
   ROLE_TEMPLATES,
   isValidHexColor,
   normalizeHexColor,
+  type CanonicalPermissionKey,
   type RoleTemplateDef,
 } from '../lib/rolePermissions';
+import { isSafeMediaUrl } from '../lib/validation';
+import * as api from '../services/flickApi';
 import type { GroupPermissions } from '../types/flick';
 
 export interface RoleWizardSubmitPayload {
   name: string;
   color: string;
   icon_emoji: string | null;
+  icon_url?: string | null;
   display_separately: boolean;
   allow_mention: boolean;
   permissions: Partial<GroupPermissions>;
 }
 
-const QUICK_COLOR_SWATCHES = ['#FFFFFF', '#FF2829', '#3B82F6', '#10B981', '#F59E0B', '#A855F7'];
+const QUICK_COLOR_SWATCHES = ['#FFFFFF', '#FF2829', '#3B82F6', '#10B981', '#D97706', '#A855F7'];
+const BOOSTER_EMOJI_OPTIONS = ['⚡', '👑', '💎', '🔥', '🛡️', '🎯', '🌟', '🎮', '🦋', '🍀'];
+
+const BOOSTER_SAFE_KEYS = new Set<string>([
+  'view_channels',
+  'send_messages',
+  'read_messages',
+  'edit_messages',
+  'attach_files',
+  'embed_links',
+  'add_reactions',
+  'use_emojis',
+  'connect_voice',
+  'speak_voice',
+  'change_nicknames',
+  'invite_members',
+]);
 
 export const RoleCreationWizard: React.FC<{
   open: boolean;
+  mode?: 'standard' | 'booster';
+  groupId?: string;
   onClose: () => void;
   onSubmit: (payload: RoleWizardSubmitPayload) => Promise<void>;
-}> = ({ open, onClose, onSubmit }) => {
-  // Step 1: Role Identity (Name, Color, HEX Code, Color Picker)
+}> = ({ open, mode = 'standard', groupId, onClose, onSubmit }) => {
+  // Step 1: Role Identity (Name, Emoji/Custom Icon for Booster, Color, HEX Code, Color Picker, Custom Permissions ->, Display Separately, Mention)
   // Step 2: Role Templates (Member, Moderation, Staff, Owner + Select / Skip)
   // Step 3: Custom Permissions Editor (28 permissions in 5 categories)
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [name, setName] = useState('');
   const [color, setColor] = useState('#FFFFFF');
   const [hexDraft, setHexDraft] = useState('#FFFFFF');
+  const [colorDropdownOpen, setColorDropdownOpen] = useState(mode === 'standard');
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
+  const [iconEmoji, setIconEmoji] = useState(mode === 'booster' ? '⚡' : '');
+  const [iconUrl, setIconUrl] = useState<string | null>(null);
+  const [uploadingIcon, setUploadingIcon] = useState(false);
   const [displaySeparately, setDisplaySeparately] = useState(false);
   const [allowMention, setAllowMention] = useState(true);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [permissions, setPermissions] = useState<Partial<GroupPermissions>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const isBooster = mode === 'booster';
+
+  const boosterLockedKeys = React.useMemo(() => {
+    if (!isBooster) return undefined;
+    const map: Partial<Record<CanonicalPermissionKey, string>> = {};
+    for (const def of PERMISSION_CATALOG) {
+      if (!BOOSTER_SAFE_KEYS.has(def.key)) {
+        map[def.key] = 'Privileged';
+      }
+    }
+    return map;
+  }, [isBooster]);
 
   if (!open) return null;
 
@@ -58,7 +102,11 @@ export const RoleCreationWizard: React.FC<{
     setName('');
     setColor('#FFFFFF');
     setHexDraft('#FFFFFF');
+    setColorDropdownOpen(!isBooster);
     setColorPickerOpen(false);
+    setIconEmoji(isBooster ? '⚡' : '');
+    setIconUrl(null);
+    setUploadingIcon(false);
     setDisplaySeparately(false);
     setAllowMention(true);
     setSelectedTemplateId(null);
@@ -88,7 +136,7 @@ export const RoleCreationWizard: React.FC<{
       return;
     }
     setError(null);
-    setStep(2);
+    setStep(isBooster ? 3 : 2);
   };
 
   const handleSelectTemplate = (template: RoleTemplateDef) => {
@@ -105,6 +153,32 @@ export const RoleCreationWizard: React.FC<{
     setStep(3);
   };
 
+  const handleUploadBoosterCustomIcon = async (file: File) => {
+    if (!groupId) {
+      setError('Select a server before uploading a booster icon.');
+      return;
+    }
+    const valid = validateImageFileForProcessing(file, 2 * 1024 * 1024);
+    if (!valid.ok) {
+      setError(valid.error);
+      return;
+    }
+    setUploadingIcon(true);
+    setError(null);
+    try {
+      const processed = await processImageAsset(file, 'server_icon');
+      const uploaded = await api.uploadBoosterRoleIcon(groupId, {
+        dataUrl: processed.processedDataUrl,
+      });
+      setIconUrl(uploaded.iconUrl);
+      setIconEmoji('');
+    } catch (err) {
+      setError(api.extractApiErrorMessage(err, 'Unable to upload custom icon.'));
+    } finally {
+      setUploadingIcon(false);
+    }
+  };
+
   const handleCreate = async () => {
     if (name.trim().length < 2) {
       setStep(1);
@@ -118,7 +192,8 @@ export const RoleCreationWizard: React.FC<{
       await onSubmit({
         name: name.trim(),
         color: finalColor,
-        icon_emoji: null,
+        icon_emoji: iconEmoji.trim() || null,
+        icon_url: iconUrl || null,
         display_separately: displaySeparately,
         allow_mention: allowMention,
         permissions,
@@ -137,7 +212,7 @@ export const RoleCreationWizard: React.FC<{
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Create Role"
+      aria-label={isBooster ? 'CREATE CUSTOM BOOSTER ROLE' : 'Create Role'}
       className="fixed inset-0 z-[120] bg-black flex flex-col"
     >
       {/* Header */}
@@ -146,6 +221,7 @@ export const RoleCreationWizard: React.FC<{
           type="button"
           onClick={() => {
             if (step === 1) resetAndClose();
+            else if (isBooster) setStep(1);
             else setStep((s) => (s === 3 ? 2 : 1));
           }}
           className="h-10 px-3 rounded-[14px] flex items-center gap-1.5 text-xs font-medium text-neutral-300 hover:text-white hover:bg-[#151515] cursor-pointer"
@@ -157,12 +233,16 @@ export const RoleCreationWizard: React.FC<{
         <div className="text-center">
           <div className="text-sm font-bold text-white">
             {step === 1
-              ? 'Create Role'
+              ? isBooster
+                ? 'CREATE CUSTOM BOOSTER ROLE'
+                : 'Create Role'
               : step === 2
               ? 'Role Templates'
               : 'Custom Permissions'}
           </div>
-          <div className="text-[11px] text-[#A0A0A0] tabular-nums">Step {step} of 3</div>
+          <div className="text-[11px] text-[#A0A0A0] tabular-nums">
+            {isBooster ? '3× Server Booster Perk' : `Step ${step} of 3`}
+          </div>
         </div>
 
         <button
@@ -191,99 +271,227 @@ export const RoleCreationWizard: React.FC<{
                 {/* Live Preview */}
                 <div className="rounded-[20px] bg-[#151515] border border-[#303030] p-4 flex items-center gap-3">
                   <div
-                    className="w-11 h-11 rounded-[14px] border border-white/15 flex items-center justify-center shrink-0"
+                    className="w-11 h-11 rounded-[14px] border border-white/15 flex items-center justify-center overflow-hidden shrink-0"
                     style={{ backgroundColor: `${color}22` }}
                   >
-                    <Shield className="w-5 h-5" style={{ color }} />
+                    {isSafeMediaUrl(iconUrl) ? (
+                      <img
+                        src={iconUrl!}
+                        alt={name.trim() || 'Booster icon'}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : iconEmoji ? (
+                      <span className="text-xl leading-none">{iconEmoji}</span>
+                    ) : (
+                      <Shield className="w-5 h-5" style={{ color }} />
+                    )}
                   </div>
-                  <div className="min-w-0">
-                    <div className="text-sm font-bold truncate" style={{ color }}>
-                      {name.trim() || 'New Role'}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-bold truncate" style={{ color }}>
+                        {name.trim() || (isBooster ? 'Booster Role' : 'New Role')}
+                      </span>
+                      {isBooster && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white text-black text-[10px] font-bold">
+                          <Sparkles className="w-2.5 h-2.5" />
+                          3× Booster
+                        </span>
+                      )}
                     </div>
                     <div className="text-xs text-[#A0A0A0] font-mono tabular-nums">{color}</div>
                   </div>
                 </div>
 
-                {/* Role Name, Color, HEX Code, Color Picker */}
+                {/* Role Name & Optional Booster Icons */}
                 <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
                   <div className="p-4 space-y-2">
                     <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0]">
-                      Role Name
+                      ROLE NAME
                     </label>
                     <input
                       type="text"
                       value={name}
                       onChange={(e) => setName(e.target.value)}
                       maxLength={32}
-                      placeholder="Enter Role Name (e.g. Moderator, VIP)"
+                      placeholder={isBooster ? 'Enter your booster role name' : 'Enter Role Name (e.g. Moderator, VIP)'}
                       className="w-full h-11 rounded-[14px] bg-black border border-[#303030] px-3.5 text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:border-white"
                     />
                   </div>
 
-                  <div className="p-4 space-y-3">
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0]">
-                        Role Color
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setColorPickerOpen(true)}
-                        className="h-9 px-3 rounded-[12px] bg-black border border-[#303030] hover:border-white/50 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Pipette className="w-3.5 h-3.5" />
-                        Color Picker
-                      </button>
-                    </div>
+                  {isBooster && (
+                    <>
+                      <div className="p-4 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0]">
+                            EMOJI ICON
+                          </span>
+                          {iconEmoji && (
+                            <button
+                              type="button"
+                              onClick={() => setIconEmoji('')}
+                              className="text-[11px] text-[#A0A0A0] hover:text-white cursor-pointer"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {BOOSTER_EMOJI_OPTIONS.map((em) => (
+                            <button
+                              key={em}
+                              type="button"
+                              onClick={() => {
+                                setIconEmoji(em);
+                                setIconUrl(null);
+                              }}
+                              className={`w-9 h-9 rounded-[10px] border text-base flex items-center justify-center cursor-pointer ${
+                                iconEmoji === em && !iconUrl
+                                  ? 'bg-white text-black border-white'
+                                  : 'bg-black border-[#303030] hover:border-white/40'
+                              }`}
+                            >
+                              {em}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
 
-                    <div className="flex items-center gap-2 flex-wrap">
-                      {QUICK_COLOR_SWATCHES.map((swatch) => {
-                        const active = color.toUpperCase() === swatch.toUpperCase();
-                        return (
-                          <button
-                            key={swatch}
-                            type="button"
-                            onClick={() => applyColor(swatch)}
-                            aria-label={`Color ${swatch}`}
-                            className={`w-9 h-9 rounded-full border-2 flex items-center justify-center cursor-pointer transition-transform ${
-                              active ? 'border-white scale-110' : 'border-white/20'
-                            }`}
-                            style={{ backgroundColor: swatch }}
-                          >
-                            {active && (
-                              <Check
-                                className={`w-3.5 h-3.5 ${
-                                  swatch === '#FFFFFF' ? 'text-black' : 'text-white'
-                                }`}
-                              />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="flex items-center gap-2.5">
-                      <div
-                        className="w-11 h-11 rounded-[14px] border border-white/20 shrink-0 cursor-pointer"
-                        style={{ backgroundColor: color }}
-                        onClick={() => setColorPickerOpen(true)}
-                      />
-                      <div className="flex-1 min-w-0">
-                        <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#A0A0A0] mb-1">
-                          HEX Color Code
+                      <div className="p-4 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0]">
+                            CUSTOM ICON
+                          </p>
+                          <p className="text-[11px] text-[#A0A0A0] mt-0.5">
+                            Uploaded image is automatically cropped to a square icon beside your role name.
+                          </p>
+                        </div>
+                        <label className="h-9 px-3.5 rounded-[12px] bg-white text-black hover:bg-neutral-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0">
+                          {uploadingIcon ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Upload className="w-3.5 h-3.5" />
+                          )}
+                          <span>Upload Image</span>
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            disabled={uploadingIcon}
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) void handleUploadBoosterCustomIcon(f);
+                              e.target.value = '';
+                            }}
+                          />
                         </label>
-                        <input
-                          type="text"
-                          value={hexDraft}
-                          onChange={(e) => handleHexInput(e.target.value)}
-                          placeholder="#FF2829"
-                          maxLength={7}
-                          aria-label="HEX Color Code"
-                          className="w-full h-10 rounded-[12px] bg-black border border-[#303030] px-3 font-mono text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:border-white"
+                      </div>
+                    </>
+                  )}
+
+                  {/* COLOUR Preview + Dropdown Arrow */}
+                  <div className="p-4 space-y-3">
+                    <button
+                      type="button"
+                      onClick={() => setColorDropdownOpen((v) => !v)}
+                      className="w-full flex items-center justify-between gap-3 text-left cursor-pointer"
+                    >
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-[#A0A0A0]">
+                        COLOUR
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="w-7 h-7 rounded-[10px] border border-white/25 shrink-0"
+                          style={{ backgroundColor: color }}
+                        />
+                        <span className="font-mono text-xs text-white">{color}</span>
+                        <ChevronDown
+                          className={`w-4 h-4 text-[#A0A0A0] transition-transform ${
+                            colorDropdownOpen ? 'rotate-180' : ''
+                          }`}
                         />
                       </div>
-                    </div>
+                    </button>
+
+                    {colorDropdownOpen && (
+                      <div className="space-y-3 pt-2 border-t border-[#262626]">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {QUICK_COLOR_SWATCHES.map((swatch) => {
+                              const active = color.toUpperCase() === swatch.toUpperCase();
+                              return (
+                                <button
+                                  key={swatch}
+                                  type="button"
+                                  onClick={() => applyColor(swatch)}
+                                  aria-label={`Color ${swatch}`}
+                                  className={`w-9 h-9 rounded-full border-2 flex items-center justify-center cursor-pointer transition-transform ${
+                                    active ? 'border-white scale-110' : 'border-white/20'
+                                  }`}
+                                  style={{ backgroundColor: swatch }}
+                                >
+                                  {active && (
+                                    <Check
+                                      className={`w-3.5 h-3.5 ${
+                                        swatch === '#FFFFFF' ? 'text-black' : 'text-white'
+                                      }`}
+                                    />
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setColorPickerOpen(true)}
+                            className="h-9 px-3 rounded-[12px] bg-black border border-[#303030] hover:border-white/50 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer shrink-0"
+                          >
+                            <Pipette className="w-3.5 h-3.5" />
+                            Color Picker
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2.5">
+                          <div
+                            className="w-11 h-11 rounded-[14px] border border-white/20 shrink-0 cursor-pointer"
+                            style={{ backgroundColor: color }}
+                            onClick={() => setColorPickerOpen(true)}
+                          />
+                          <div className="flex-1 min-w-0">
+                            <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#A0A0A0] mb-1">
+                              HEX Color Code
+                            </label>
+                            <input
+                              type="text"
+                              value={hexDraft}
+                              onChange={(e) => handleHexInput(e.target.value)}
+                              placeholder="#FF2829"
+                              maxLength={7}
+                              aria-label="HEX Color Code"
+                              className="w-full h-10 rounded-[12px] bg-black border border-[#303030] px-3 font-mono text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:border-white"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
+
+                {/* CUSTOM PERMISSIONS -> Separate Step */}
+                <button
+                  type="button"
+                  onClick={() => setStep(3)}
+                  className="w-full rounded-[20px] bg-[#151515] border border-[#303030] hover:border-white/40 px-4 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer"
+                >
+                  <div>
+                    <div className="text-xs font-bold uppercase tracking-wider text-white">
+                      CUSTOM PERMISSIONS
+                    </div>
+                    <div className="text-[11px] text-[#A0A0A0] mt-0.5">
+                      {enabledCount} selected · Configure individual role permissions
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-[#A0A0A0] shrink-0" />
+                </button>
 
                 {/* Display & Mention toggles */}
                 <div className="rounded-[20px] bg-[#151515] border border-[#303030] divide-y divide-[#303030] overflow-hidden">
@@ -344,7 +552,7 @@ export const RoleCreationWizard: React.FC<{
               </motion.div>
             )}
 
-            {step === 2 && (
+            {step === 2 && !isBooster && (
               <motion.div
                 key="role-step-2"
                 initial={{ opacity: 0, y: 8 }}
@@ -415,7 +623,7 @@ export const RoleCreationWizard: React.FC<{
                       style={{ backgroundColor: color }}
                     />
                     <span className="text-sm font-bold truncate" style={{ color }}>
-                      {name.trim() || 'New Role'}
+                      {name.trim() || (isBooster ? 'Booster Role' : 'New Role')}
                     </span>
                   </div>
                   <span className="text-xs text-[#A0A0A0] tabular-nums shrink-0">
@@ -423,9 +631,16 @@ export const RoleCreationWizard: React.FC<{
                   </span>
                 </div>
 
+                {isBooster && (
+                  <p className="text-xs text-[#A0A0A0] bg-[#151515] border border-[#303030] rounded-[16px] px-3.5 py-2.5">
+                    3× Server Booster roles support custom identity & chat/voice permissions. Privileged admin and moderation permissions are locked.
+                  </p>
+                )}
+
                 <PermissionsEditor
                   permissions={permissions}
                   onChange={setPermissions}
+                  lockedKeys={boosterLockedKeys}
                   compact
                 />
               </motion.div>
@@ -448,22 +663,41 @@ export const RoleCreationWizard: React.FC<{
               <button
                 type="button"
                 onClick={resetAndClose}
-                className="h-11 px-5 rounded-[16px] bg-[#151515] border border-[#303030] text-sm font-medium text-white hover:bg-[#1E1E1E] cursor-pointer"
+                className="h-11 px-4 rounded-[16px] bg-[#151515] border border-[#303030] text-sm font-medium text-white hover:bg-[#1E1E1E] cursor-pointer"
               >
                 Cancel
               </button>
+              {!isBooster && (
+                <button
+                  type="button"
+                  onClick={handleNextStep1}
+                  className="h-11 px-4 rounded-[16px] bg-[#151515] border border-[#303030] hover:border-white/40 text-white font-semibold text-xs sm:text-sm flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  Next: Role Templates
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              )}
               <button
                 type="button"
-                onClick={handleNextStep1}
-                className="flex-1 h-11 rounded-[16px] bg-white text-black font-bold text-sm flex items-center justify-center gap-2 hover:bg-neutral-200 cursor-pointer"
+                onClick={() => void handleCreate()}
+                disabled={saving}
+                className="flex-1 h-11 rounded-[16px] bg-white text-black font-bold text-sm flex items-center justify-center gap-2 hover:bg-neutral-200 disabled:opacity-50 cursor-pointer"
               >
-                Next: Role Templates
-                <ArrowRight className="w-4 h-4" />
+                {saving ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Saving...
+                  </>
+                ) : isBooster ? (
+                  'OK'
+                ) : (
+                  'CREATE ROLE'
+                )}
               </button>
             </>
           )}
 
-          {step === 2 && (
+          {step === 2 && !isBooster && (
             <>
               <button
                 type="button"
@@ -486,11 +720,11 @@ export const RoleCreationWizard: React.FC<{
             <>
               <button
                 type="button"
-                onClick={resetAndClose}
+                onClick={() => setStep(1)}
                 disabled={saving}
                 className="h-11 px-5 rounded-[16px] bg-[#151515] border border-[#303030] text-sm font-medium text-white hover:bg-[#1E1E1E] cursor-pointer disabled:opacity-50"
               >
-                Cancel
+                {isBooster ? 'Done' : 'Back'}
               </button>
               <button
                 type="button"
@@ -503,6 +737,8 @@ export const RoleCreationWizard: React.FC<{
                     <Loader2 className="w-4 h-4 animate-spin" />
                     Saving...
                   </>
+                ) : isBooster ? (
+                  'OK'
                 ) : (
                   'Save & Create Role'
                 )}
@@ -514,11 +750,12 @@ export const RoleCreationWizard: React.FC<{
 
       <CompactHexColorPicker
         open={colorPickerOpen}
-        value={color}
-        previewName={name.trim() || 'New Role'}
+        value={isValidHexColor(color) ? color : '#FFFFFF'}
+        previewName={name.trim() || (isBooster ? 'Booster Role' : 'New Role')}
         onClose={() => setColorPickerOpen(false)}
         onSave={applyColor}
       />
     </div>
   );
 };
+

@@ -1,7 +1,21 @@
 import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  PERMISSION_CATALOG_BY_CATEGORY,
+  PERMISSION_DEFINITIONS,
+} from '../src/lib/ownerSettingsSchema.ts';
 import { DEFAULT_AVATAR_DECORATIONS } from '../src/data/shopCatalog.ts';
+import { isValidAnnouncementDownloadUrl } from '../src/lib/announcementUrl.ts';
+import { SHARDS_PLAN_DEFINITIONS } from '../src/lib/shardsConfig.ts';
+import {
+  BOOST_ACQUIRE_COIN_COST,
+  computeActiveBoostCountByServer,
+  computeActiveBoostCountFromRows,
+  computeServerBoostProgress,
+} from '../src/lib/serverBoostConfig.ts';
+import { attachOwnerExtensionRoutes } from './ownerExtensionRouter.ts';
+import { sendAnnouncementPushBatch, sendPushToUser } from './pushService.ts';
 
 export interface OwnerVerifiedUser {
   uid: string;
@@ -35,24 +49,42 @@ const DEFAULT_OWNER_EMAIL = 'flickblaze7@gmail.com';
 export const OWNER_MODULES = [
   'dashboard',
   'users',
+  'roles',
+  'permissions',
+  'custom_tags',
+  'staff',
+  'chats',
+  'groups',
+  'channels',
+  'messages',
+  'bans',
+  'mutes',
+  'friends',
+  'media',
+  'files',
+  'app_settings',
+  'security_settings',
+  'activity_logs',
+  'health',
+  'performance',
+  'analytics',
   'give_coins',
   'give_shards',
+  'gift_history',
   'shard_plans',
   'transactions',
   'audit',
-  'roles',
   'panels',
   'app_mgmt',
-  'groups',
   'reports',
   'shop',
   'economy',
+  'boosts',
   'subscriptions',
   'announcements',
   'notifications',
   'app_logs',
   'security_logs',
-  'health',
   'feature_flags',
   'api_status',
   'db_status',
@@ -63,40 +95,52 @@ export const OWNER_MODULES = [
 export const OWNER_ONLY_MODULES = new Set<string>([
   'give_coins',
   'give_shards',
+  'gift_history',
   'shard_plans',
   'transactions',
   'owner_settings',
+  'app_settings',
+  'security_settings',
 ]);
 
 export type OwnerModuleId = (typeof OWNER_MODULES)[number];
 
-export const PERMISSION_CATALOG: Record<string, string[]> = {
-  Overview: ['dashboard.view', 'health.view', 'integrations.view', 'database.view', 'backups.view'],
-  Users: ['users.view', 'users.moderate', 'users.suspend'],
-  Access: ['roles.view', 'roles.manage', 'panels.view', 'panels.manage'],
-  Application: ['app_mgmt.view', 'app_mgmt.manage', 'feature_flags.manage', 'owner_settings.manage'],
-  Communities: ['groups.view', 'groups.manage', 'reports.view', 'reports.manage'],
-  Monetization: ['shop.view', 'shop.manage', 'economy.view', 'economy.grant', 'shard_plans.manage', 'transactions.view', 'subscriptions.view'],
-  Messaging: ['announcements.view', 'announcements.manage', 'notifications.send'],
-  Logs: ['logs.view', 'logs.export', 'security_logs.view', 'audit.view'],
-};
+export const PERMISSION_CATALOG: Record<string, string[]> = PERMISSION_CATALOG_BY_CATEGORY;
 
-const ALL_PERMISSION_KEYS = Object.values(PERMISSION_CATALOG).flat();
+const ALL_PERMISSION_KEYS = PERMISSION_DEFINITIONS.map((d) => d.key);
 
 const MODULE_PERMISSION_MAP: Record<OwnerModuleId, string> = {
   dashboard: 'dashboard.view',
   users: 'users.view',
+  roles: 'roles.view',
+  permissions: 'roles.view',
+  custom_tags: 'tags.manage',
+  staff: 'users.view',
+  chats: 'chats.view',
+  groups: 'groups.view',
+  channels: 'channels.view',
+  messages: 'messages.moderate',
+  bans: 'users.ban',
+  mutes: 'users.mute',
+  friends: 'friends.manage',
+  media: 'media.view',
+  files: 'files.view',
+  app_settings: 'owner_settings.manage',
+  security_settings: 'security_settings.manage',
+  activity_logs: 'logs.view',
+  performance: 'performance.view',
+  analytics: 'analytics.view',
   give_coins: 'economy.grant',
   give_shards: 'economy.grant',
+  gift_history: 'economy.grant',
   shard_plans: 'shard_plans.manage',
   transactions: 'transactions.view',
-  roles: 'roles.view',
   panels: 'panels.view',
   app_mgmt: 'app_mgmt.view',
-  groups: 'groups.view',
   reports: 'reports.view',
   shop: 'shop.view',
   economy: 'economy.view',
+  boosts: 'economy.view',
   subscriptions: 'subscriptions.view',
   announcements: 'announcements.view',
   notifications: 'notifications.send',
@@ -315,7 +359,7 @@ async function resolveOwnerAccessForRequest(
         const r = row.admin_roles;
         if (!r || !r.id) continue;
         // Safety: delegated role assignments never grant owner escalation if slug === 'owner' unless verified owner
-        if (r.slug === 'owner' || r.is_protected) continue;
+        if (r.slug === 'owner') continue;
         roleIds.push(String(r.id));
         roles.push({ id: String(r.id), name: String(r.name), slug: String(r.slug) });
         const perms = (r.permissions && typeof r.permissions === 'object') ? r.permissions : {};
@@ -525,6 +569,7 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       res.json({
         ...access,
         permissionCatalog: access.isOwner || access.isPanelAdmin ? PERMISSION_CATALOG : undefined,
+        permissionDefinitions: access.isOwner || access.isPanelAdmin ? PERMISSION_DEFINITIONS : undefined,
         ownerEmailHint: access.isOwner ? getConfiguredOwnerEmail() : undefined,
       });
     } catch {
@@ -615,7 +660,11 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
   });
 
   // 2. USER MANAGEMENT (strictly safe fields; email returned ONLY to verified owner)
-  const buildUserSelect = (includeOwnerEmail: boolean, withModerationCols: boolean) => {
+  const buildUserSelect = (
+    includeOwnerEmail: boolean,
+    withModerationCols: boolean,
+    withDisplayTagCols = true
+  ) => {
     const cols = [
       'id',
       'username',
@@ -634,12 +683,39 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       'updated_at',
     ];
     if (withModerationCols) {
-      cols.push('account_status', 'suspended_at', 'suspended_reason', 'moderation_restrictions');
+      cols.push(
+        'account_status',
+        'suspended_at',
+        'suspended_reason',
+        'moderation_restrictions',
+        'is_staff',
+        'staff_badge_label',
+        'staff_role_id',
+        'ban_type',
+        'ban_reason',
+        'ban_expires_at',
+        'muted_until',
+        'muted_reason'
+      );
+      if (withDisplayTagCols) {
+        cols.push(
+          'display_tag_type',
+          'display_tag_label',
+          'display_tag_bg',
+          'display_tag_color',
+          'display_tag_icon',
+          'display_tag_show_icon'
+        );
+      }
     }
     return cols.join(', ');
   };
 
-  function stripSensitiveUserFields(row: Record<string, any>, isOwner: boolean): Record<string, any> {
+  function stripSensitiveUserFields(
+    row: Record<string, any>,
+    isOwner: boolean,
+    assignedRoles?: Array<Record<string, any>>
+  ): Record<string, any> {
     const clean: Record<string, any> = {
       id: row.id,
       username: row.username ?? null,
@@ -659,6 +735,22 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       suspended_at: row.suspended_at ?? null,
       suspended_reason: row.suspended_reason ?? null,
       moderation_restrictions: row.moderation_restrictions ?? {},
+      is_staff: Boolean(row.is_staff),
+      staff_badge_label: row.is_staff ? (row.staff_badge_label || 'STAFF TEAM') : null,
+      staff_role_id: row.staff_role_id ?? null,
+      display_tag_type: row.display_tag_type ?? 'none',
+      display_tag_label: row.display_tag_label ?? null,
+      display_tag_bg: row.display_tag_bg ?? null,
+      display_tag_color: row.display_tag_color ?? null,
+      display_tag_icon: row.display_tag_icon ?? null,
+      display_tag_show_icon:
+        typeof row.display_tag_show_icon === 'boolean' ? row.display_tag_show_icon : true,
+      ban_type: row.ban_type ?? null,
+      ban_reason: row.ban_reason ?? null,
+      ban_expires_at: row.ban_expires_at ?? null,
+      muted_until: row.muted_until ?? null,
+      muted_reason: row.muted_reason ?? null,
+      assigned_roles: assignedRoles ?? [],
     };
     if (isOwner) {
       clean.email = row.email ?? null;
@@ -677,18 +769,22 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     const safeQ = escapePostgrestLike(rawQ);
     const exactId = isValidUuid(rawQ) ? rawQ : null;
     const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'all';
+    const staffOnly = req.query.staffOnly === 'true';
     const page = Math.max(1, Math.min(1000, Number(req.query.page) || 1));
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
     const from = (page - 1) * limit;
     const to = from + limit - 1;
 
-    const runQuery = (withModerationCols: boolean) => {
+    const runQuery = (withModerationCols: boolean, withDisplayTagCols = true) => {
       let query = supabase
         .from('profiles')
-        .select(buildUserSelect(access.isOwner, withModerationCols), { count: 'exact' });
+        .select(buildUserSelect(access.isOwner, withModerationCols, withDisplayTagCols), { count: 'exact' });
 
-      if (withModerationCols && ['active', 'restricted', 'suspended'].includes(statusFilter)) {
+      if (withModerationCols && ['active', 'restricted', 'suspended', 'banned'].includes(statusFilter)) {
         query = query.eq('account_status', statusFilter);
+      }
+      if (withModerationCols && staffOnly) {
+        query = query.eq('is_staff', true);
       }
       if (exactId) {
         query = query.eq('id', exactId);
@@ -700,14 +796,20 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       return query.order('created_at', { ascending: false }).range(from, to);
     };
 
-    let { data, error, count } = await runQuery(true);
+    let { data, error, count } = await runQuery(true, true);
     let migration033Applied = true;
     if (error && isMissingTableOrColumnError(error)) {
-      migration033Applied = false;
-      const fb = await runQuery(false);
-      data = fb.data as any;
-      error = fb.error;
-      count = fb.count;
+      const fbNoTag = await runQuery(true, false);
+      data = fbNoTag.data as any;
+      error = fbNoTag.error;
+      count = fbNoTag.count;
+      if (error && isMissingTableOrColumnError(error)) {
+        migration033Applied = false;
+        const fb = await runQuery(false, false);
+        data = fb.data as any;
+        error = fb.error;
+        count = fb.count;
+      }
     }
 
     if (error) {
@@ -715,9 +817,27 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       return;
     }
 
+    const userIds = (data ?? []).map((u: any) => String(u.id)).filter(Boolean);
+    const rolesByUser = new Map<string, Array<Record<string, any>>>();
+    if (userIds.length > 0) {
+      const { data: assignRows } = await supabase
+        .from('admin_role_assignments')
+        .select('user_id, role_id, admin_roles(id, name, slug, permissions)')
+        .in('user_id', userIds);
+      for (const a of (assignRows ?? []) as Array<Record<string, any>>) {
+        const uid = String(a.user_id || '');
+        if (!uid || !a.admin_roles) continue;
+        const arr = rolesByUser.get(uid) ?? [];
+        arr.push(a.admin_roles);
+        rolesByUser.set(uid, arr);
+      }
+    }
+
     const total = typeof count === 'number' ? count : (data?.length ?? 0);
     res.json({
-      users: (data ?? []).map((row: any) => stripSensitiveUserFields(row, access.isOwner)),
+      users: (data ?? []).map((row: any) =>
+        stripSensitiveUserFields(row, access.isOwner, rolesByUser.get(String(row.id)) ?? [])
+      ),
       total,
       page,
       limit,
@@ -741,17 +861,26 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
 
     let { data: user, error } = await supabase
       .from('profiles')
-      .select(buildUserSelect(access.isOwner, true))
+      .select(buildUserSelect(access.isOwner, true, true))
       .eq('id', userId)
       .maybeSingle();
     if (error && isMissingTableOrColumnError(error)) {
-      const fb = await supabase
+      const fbNoTag = await supabase
         .from('profiles')
-        .select(buildUserSelect(access.isOwner, false))
+        .select(buildUserSelect(access.isOwner, true, false))
         .eq('id', userId)
         .maybeSingle();
-      user = fb.data as any;
-      error = fb.error;
+      user = fbNoTag.data as any;
+      error = fbNoTag.error;
+      if (error && isMissingTableOrColumnError(error)) {
+        const fb = await supabase
+          .from('profiles')
+          .select(buildUserSelect(access.isOwner, false, false))
+          .eq('id', userId)
+          .maybeSingle();
+        user = fb.data as any;
+        error = fb.error;
+      }
     }
     if (error) {
       res.status(500).json({ error: sanitizeDiagnosticText(error.message) });
@@ -762,7 +891,7 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       return;
     }
 
-    const [modRes, reportRes, msgCount, groupCount, coinTxRes, shardTxRes] = await Promise.all([
+    const [modRes, reportRes, msgCount, groupCount, coinTxRes, shardTxRes, userRolesRes] = await Promise.all([
       supabase.from('user_moderation_events').select('id, action, reason, restrictions, created_at, actor_user_id').eq('user_id', userId).order('created_at', { ascending: false }).limit(20),
       supabase.from('reports').select('id, reason, status, created_at').eq('target_user_id', userId).order('created_at', { ascending: false }).limit(20),
       safeCount(supabase, 'messages', (q) => q.eq('sender_id', userId)),
@@ -773,7 +902,12 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       access.isOwner
         ? supabase.from('shard_transactions').select('id, amount, balance_before, balance_after, tx_type, source_type, plan_id, reason, admin_uid, status, created_at').eq('user_id', userId).order('created_at', { ascending: false }).limit(25)
         : Promise.resolve({ data: [], error: null } as any),
+      supabase.from('admin_role_assignments').select('role_id, admin_roles(id, name, slug, is_staff_role, badge_label, color)').eq('user_id', userId),
     ]);
+
+    const assignedRoles = !userRolesRes.error && Array.isArray(userRolesRes.data)
+      ? userRolesRes.data.map((r: any) => r.admin_roles).filter(Boolean)
+      : [];
 
     const combinedTransactions = access.isOwner
       ? [
@@ -814,7 +948,7 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       : [];
 
     res.json({
-      user: stripSensitiveUserFields(user as Record<string, any>, access.isOwner),
+      user: stripSensitiveUserFields(user as Record<string, any>, access.isOwner, assignedRoles),
       moderationHistory: !modRes.error ? modRes.data ?? [] : [],
       reports: !reportRes.error ? reportRes.data ?? [] : [],
       transactions: combinedTransactions,
@@ -961,7 +1095,15 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     }
 
     const access = (req as any).ownerAccess as ResolvedOwnerAccess;
-    const { data, error } = await supabase
+    const isStaffRole = Boolean(req.body?.isStaffRole);
+    const badgeLabel = isStaffRole
+      ? (typeof req.body?.badgeLabel === 'string' && req.body.badgeLabel.trim() ? req.body.badgeLabel.trim().slice(0, 24) : 'STAFF TEAM')
+      : null;
+    const color = typeof req.body?.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(req.body.color.trim())
+      ? req.body.color.trim()
+      : '#22C55E';
+
+    let { data, error } = await supabase
       .from('admin_roles')
       .insert({
         name,
@@ -970,10 +1112,31 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
         permissions,
         is_system: false,
         is_protected: false,
+        is_staff_role: isStaffRole,
+        badge_label: badgeLabel,
+        color,
         created_by: access.profileId,
       })
       .select('*')
       .single();
+
+    if (error && isMissingTableOrColumnError(error)) {
+      const fb = await supabase
+        .from('admin_roles')
+        .insert({
+          name,
+          slug,
+          description,
+          permissions,
+          is_system: false,
+          is_protected: false,
+          created_by: access.profileId,
+        })
+        .select('*')
+        .single();
+      data = fb.data;
+      error = fb.error;
+    }
 
     if (error) {
       res.status(isMissingTableOrColumnError(error) ? 503 : 400).json({ error: sanitizeDiagnosticText(error.message) });
@@ -985,7 +1148,7 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       targetType: 'admin_role',
       targetId: String(data.id),
       category: 'security',
-      details: { name, slug },
+      details: { name, slug, isStaffRole },
       requestId: (req as any).requestId,
     });
 
@@ -1004,7 +1167,7 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       res.status(404).json({ error: 'Role not found.' });
       return;
     }
-    if (existing.is_protected || existing.slug === 'owner') {
+    if (existing.slug === 'owner') {
       res.status(403).json({ error: 'The protected Owner role cannot be modified.' });
       return;
     }
@@ -1012,6 +1175,15 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
     if (typeof req.body?.name === 'string' && req.body.name.trim()) patch.name = req.body.name.trim().slice(0, 64);
     if (typeof req.body?.description === 'string') patch.description = req.body.description.trim().slice(0, 240);
+    if (typeof req.body?.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(req.body.color.trim())) {
+      patch.color = req.body.color.trim();
+    }
+    if (typeof req.body?.isStaffRole === 'boolean') {
+      patch.is_staff_role = req.body.isStaffRole;
+      patch.badge_label = req.body.isStaffRole
+        ? (typeof req.body?.badgeLabel === 'string' && req.body.badgeLabel.trim() ? req.body.badgeLabel.trim().slice(0, 24) : 'STAFF TEAM')
+        : null;
+    }
     if (req.body?.permissions && typeof req.body.permissions === 'object') {
       const nextPerms: Record<string, boolean> = {};
       for (const [k, v] of Object.entries(req.body.permissions)) {
@@ -1050,8 +1222,8 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       res.status(404).json({ error: 'Role not found.' });
       return;
     }
-    if (existing.is_protected || existing.slug === 'owner') {
-      res.status(403).json({ error: 'Protected Owner role cannot be deleted.' });
+    if (existing.is_protected || existing.slug === 'owner' || existing.slug === 'staff_team') {
+      res.status(403).json({ error: 'Protected system roles cannot be deleted.' });
       return;
     }
 
@@ -1479,7 +1651,175 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     });
   });
 
-  // 9A. GIVE COINS (OWNER ONLY — atomic RPC + idempotency + audit log)
+  // Helper: execute atomic coin grant or deduct (RPC primary + safe CAS fallback)
+  async function executeOwnerCoinAdjustment(params: {
+    supabase: SupabaseClient;
+    access: ResolvedOwnerAccess;
+    fbUser: OwnerVerifiedUser;
+    userId: string;
+    signedAmount: number;
+    reason: string;
+    idempotencyKey: string;
+    requestId: string;
+  }): Promise<{ ok: true; replayed: boolean; transaction: Record<string, any> } | { ok: false; status: number; error: string }> {
+    const { supabase, access, fbUser, userId, signedAmount, reason, idempotencyKey, requestId } = params;
+
+    const rpcRes =
+      typeof (supabase as any).rpc === 'function'
+        ? await (supabase as any).rpc('owner_adjust_user_coins', {
+            p_target_user_id: userId,
+            p_amount: signedAmount,
+            p_reason: reason,
+            p_admin_user_id: access.profileId,
+            p_admin_uid: fbUser.uid,
+            p_idempotency_key: idempotencyKey,
+          })
+        : { data: null, error: { code: '42883', message: 'function public.owner_adjust_user_coins does not exist' } };
+
+    if (!rpcRes.error && rpcRes.data) {
+      const result = rpcRes.data as Record<string, any>;
+      return {
+        ok: true,
+        replayed: Boolean(result.alreadyProcessed),
+        transaction: {
+          id: result.transactionId,
+          userId: result.userId ?? userId,
+          currency: 'coins',
+          amount: Number(result.amount ?? signedAmount),
+          balanceBefore: Number(result.balanceBefore ?? 0),
+          balanceAfter: Number(result.balanceAfter ?? 0),
+          status: result.status ?? 'completed',
+          reason,
+          createdAt: result.createdAt ?? new Date().toISOString(),
+        },
+      };
+    }
+
+    if (rpcRes.error && !isMissingRpcError(rpcRes.error) && !isMissingTableOrColumnError(rpcRes.error)) {
+      const msg = rpcRes.error.message || '';
+      if (msg.includes('USER_NOT_FOUND')) {
+        return { ok: false, status: 404, error: 'Target user account not found.' };
+      }
+      if (msg.includes('NEGATIVE_BALANCE_NOT_ALLOWED')) {
+        return { ok: false, status: 400, error: 'Transaction rejected: user coin balance cannot become negative.' };
+      }
+      return { ok: false, status: 400, error: sanitizeDiagnosticText(msg) };
+    }
+
+    // Fallback CAS path (supports test harnesses or pre-038 instances safely)
+    const { data: existingTx } = await supabase
+      .from('coin_transactions')
+      .select('id, user_id, amount, balance_before, balance_after, created_at, metadata')
+      .eq('idempotency_key', idempotencyKey)
+      .maybeSingle();
+
+    if (existingTx) {
+      return {
+        ok: true,
+        replayed: true,
+        transaction: {
+          id: existingTx.id,
+          userId: existingTx.user_id,
+          currency: 'coins',
+          amount: Number(existingTx.amount),
+          balanceBefore: Number(existingTx.balance_before ?? 0),
+          balanceAfter: Number(existingTx.balance_after ?? 0),
+          status: 'completed',
+          reason: String((existingTx as any).metadata?.reason || reason),
+          createdAt: existingTx.created_at,
+        },
+      };
+    }
+
+    const { data: targetProfile, error: profErr } = await supabase
+      .from('profiles')
+      .select('id, coins')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (profErr) {
+      return { ok: false, status: 500, error: sanitizeDiagnosticText(profErr.message) };
+    }
+    if (!targetProfile) {
+      return { ok: false, status: 404, error: 'Target user account not found.' };
+    }
+
+    const before = Math.max(0, Math.floor(Number((targetProfile as any).coins ?? 0)));
+    const after = before + signedAmount;
+    if (after < 0) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Transaction rejected: cannot deduct ${Math.abs(signedAmount).toLocaleString()} coins from balance of ${before.toLocaleString()}.`,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const { error: updErr } = await supabase
+      .from('profiles')
+      .update({ coins: after, updated_at: nowIso })
+      .eq('id', userId)
+      .eq('coins', before);
+
+    if (updErr) {
+      return { ok: false, status: 409, error: 'Concurrent balance update detected. Please retry.' };
+    }
+
+    const txId = crypto.randomUUID();
+    await supabase.from('coin_transactions').insert({
+      id: txId,
+      user_id: userId,
+      amount: signedAmount,
+      balance_before: before,
+      balance_after: after,
+      tx_type: 'admin_adjustment',
+      source_type: 'owner_panel',
+      source_id: fbUser.uid,
+      idempotency_key: idempotencyKey,
+      metadata: {
+        reason,
+        admin_user_id: access.profileId,
+        admin_uid: fbUser.uid,
+        operation: signedAmount >= 0 ? 'grant' : 'deduct',
+        status: 'completed',
+      },
+      created_at: nowIso,
+    });
+
+    await writeAuditLog(supabase, access, fbUser, {
+      action: signedAmount >= 0 ? 'economy.coins_granted' : 'economy.coins_deducted',
+      targetType: 'user',
+      targetId: userId,
+      category: 'economy',
+      details: {
+        amount: signedAmount,
+        balanceBefore: before,
+        balanceAfter: after,
+        reason,
+        transactionId: txId,
+        idempotencyKey,
+      },
+      requestId,
+    });
+
+    return {
+      ok: true,
+      replayed: false,
+      transaction: {
+        id: txId,
+        userId,
+        currency: 'coins',
+        amount: signedAmount,
+        balanceBefore: before,
+        balanceAfter: after,
+        status: 'completed',
+        reason,
+        createdAt: nowIso,
+      },
+    };
+  }
+
+  // 9A. GIVE COINS (OWNER ONLY — atomic RPC + CAS fallback + idempotency + audit log)
   router.post('/economy/coins/grant', requireAccess('economy.grant', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
@@ -1490,7 +1830,7 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     const userId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
     const amount = parsePositiveInt(req.body?.amount, 10_000_000);
     const reason = typeof req.body?.reason === 'string' ? sanitizeDiagnosticText(req.body.reason.trim()).slice(0, 300) : '';
-    const idempotencyKey = resolveIdempotencyKey(req.body?.idempotencyKey, 'owner_coin');
+    const idempotencyKey = resolveIdempotencyKey(req.body?.idempotencyKey, 'owner_coin_grant');
 
     if (!isValidUuid(userId)) {
       res.status(400).json({ error: 'Valid target user ID is required.' });
@@ -1505,40 +1845,23 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       return;
     }
 
-    const { data, error } = await supabase.rpc('owner_adjust_user_coins', {
-      p_target_user_id: userId,
-      p_amount: amount,
-      p_reason: reason || 'Granted by verified owner',
-      p_admin_user_id: access.profileId,
-      p_admin_uid: req.firebaseUser!.uid,
-      p_idempotency_key: idempotencyKey,
+    const result = await executeOwnerCoinAdjustment({
+      supabase,
+      access,
+      fbUser: req.firebaseUser!,
+      userId,
+      signedAmount: amount,
+      reason: reason || 'Granted by verified owner',
+      idempotencyKey,
+      requestId: (req as any).requestId,
     });
 
-    if (error) {
-      if (isMissingRpcError(error) || isMissingTableOrColumnError(error)) {
-        res.status(503).json({
-          error: 'Apply supabase/migrations/038_owner_economy_and_shard_plans.sql in Supabase SQL Editor to enable atomic coin grants.',
-          migration038Missing: true,
-        });
-        return;
-      }
-      const msg = error.message || '';
-      if (msg.includes('USER_NOT_FOUND')) {
-        res.status(404).json({ error: 'Target user account not found.' });
-        return;
-      }
-      if (msg.includes('NEGATIVE_BALANCE_NOT_ALLOWED')) {
-        res.status(400).json({ error: 'Transaction rejected: balance cannot become negative.' });
-        return;
-      }
-      res.status(400).json({ error: sanitizeDiagnosticText(msg) });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
       return;
     }
 
-    const result = (data ?? {}) as Record<string, any>;
-    const replayed = Boolean(result.alreadyProcessed);
-
-    if (!replayed) {
+    if (!result.replayed) {
       try {
         await supabase.from('notifications').insert({
           user_id: userId,
@@ -1552,20 +1875,148 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       }
     }
 
-    res.status(replayed ? 200 : 201).json({
+    res.status(result.replayed ? 200 : 201).json({
       ok: true,
-      replayed,
-      transaction: {
-        id: result.transactionId,
-        userId: result.userId ?? userId,
-        currency: 'coins',
-        amount: Number(result.amount ?? amount),
-        balanceBefore: Number(result.balanceBefore ?? 0),
-        balanceAfter: Number(result.balanceAfter ?? 0),
-        status: result.status ?? 'completed',
-        reason: reason || 'Granted by verified owner',
-        createdAt: result.createdAt ?? new Date().toISOString(),
+      replayed: result.replayed,
+      transaction: result.transaction,
+    });
+  });
+
+  // 9A-2. DEDUCT COINS (OWNER ONLY — prevents negative balance + atomic ledger + audit log)
+  router.post('/economy/coins/deduct', requireAccess('economy.grant', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
+    const userId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const amount = parsePositiveInt(req.body?.amount, 10_000_000);
+    const reason = typeof req.body?.reason === 'string' ? sanitizeDiagnosticText(req.body.reason.trim()).slice(0, 300) : '';
+    const idempotencyKey = resolveIdempotencyKey(req.body?.idempotencyKey, 'owner_coin_deduct');
+
+    if (!isValidUuid(userId)) {
+      res.status(400).json({ error: 'Valid target user ID is required.' });
+      return;
+    }
+    if (!amount) {
+      res.status(400).json({ error: 'Deduction amount must be a positive whole number between 1 and 10,000,000.' });
+      return;
+    }
+    if (!reason || reason.length < 2) {
+      res.status(400).json({ error: 'A clear reason is required when deducting user coins.' });
+      return;
+    }
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'Invalid idempotency key format.' });
+      return;
+    }
+
+    const result = await executeOwnerCoinAdjustment({
+      supabase,
+      access,
+      fbUser: req.firebaseUser!,
+      userId,
+      signedAmount: -amount,
+      reason,
+      idempotencyKey,
+      requestId: (req as any).requestId,
+    });
+
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    if (!result.replayed) {
+      try {
+        await supabase.from('notifications').insert({
+          user_id: userId,
+          actor_id: access.profileId,
+          type: 'system',
+          title: `${amount.toLocaleString()} Coins Deducted`,
+          body: reason,
+        });
+      } catch {
+        // Non-blocking notification
+      }
+    }
+
+    res.status(result.replayed ? 200 : 201).json({
+      ok: true,
+      replayed: result.replayed,
+      transaction: result.transaction,
+    });
+  });
+
+  // 9A-3. COIN TRANSACTION REPORTS SUMMARY (OWNER ONLY)
+  router.get('/economy/coins/report', requireAccess('transactions.view', true), async (_req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+
+    const [profilesRes, txRes] = await Promise.all([
+      supabase.from('profiles').select('id, coins').limit(1000),
+      supabase
+        .from('coin_transactions')
+        .select('id, user_id, amount, balance_before, balance_after, tx_type, source_type, metadata, created_at')
+        .order('created_at', { ascending: false })
+        .limit(500),
+    ]);
+
+    const profiles = Array.isArray(profilesRes.data) ? profilesRes.data : [];
+    const transactions = Array.isArray(txRes.data) ? txRes.data : [];
+
+    const totalCirculation = profiles.reduce((acc, p: any) => {
+      const val = Number(p.coins ?? 0);
+      return acc + (Number.isFinite(val) && val > 0 ? val : 0);
+    }, 0);
+
+    let creditsTotal = 0;
+    let debitsTotal = 0;
+    let adminGrantsTotal = 0;
+    let adminDeductsTotal = 0;
+    let rewardsTotal = 0;
+    let purchasesTotal = 0;
+    const byType: Record<string, { count: number; totalAmount: number }> = {};
+
+    for (const tx of transactions as Array<Record<string, any>>) {
+      const amt = Number(tx.amount ?? 0);
+      const tType = String(tx.tx_type || 'unknown');
+      if (!byType[tType]) byType[tType] = { count: 0, totalAmount: 0 };
+      byType[tType].count += 1;
+      byType[tType].totalAmount += amt;
+
+      if (amt >= 0) creditsTotal += amt;
+      else debitsTotal += Math.abs(amt);
+
+      if (tType === 'admin_adjustment') {
+        if (amt >= 0) adminGrantsTotal += amt;
+        else adminDeductsTotal += Math.abs(amt);
+      } else if (tType === 'rewarded_ad' || tType === 'daily_task' || tType === 'daily_bonus') {
+        if (amt > 0) rewardsTotal += amt;
+      } else if (tType === 'shop_purchase' || tType === 'shop_gift') {
+        purchasesTotal += Math.abs(amt);
+      }
+    }
+
+    res.json({
+      report: {
+        totalUsers: profiles.length,
+        totalCirculation,
+        creditsTotal,
+        debitsTotal,
+        netFlow: creditsTotal - debitsTotal,
+        transactionsCount: transactions.length,
+        adminGrantsTotal,
+        adminDeductsTotal,
+        rewardsTotal,
+        purchasesTotal,
+        byType,
       },
+      recentTransactions: transactions.slice(0, 50),
     });
   });
 
@@ -1963,6 +2414,301 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     });
   });
 
+  // 9C-2. OWNER GIFT SHARDS PLAN SYSTEM (LIST PLANS, GIFT PLAN, GIFT HISTORY, REVOKE)
+  router.get('/shards-gift-plans', requireAccess('economy.grant', true), async (_req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const [subPlansRes, rewardPlansRes] = await Promise.all([
+      supabase
+        .from('shards_plans')
+        .select('plan_id, tier, billing_cycle, name, duration_label, duration_days, shards_amount, benefits, is_active')
+        .eq('is_active', true)
+        .order('tier', { ascending: false }),
+      supabase
+        .from('shard_reward_plans')
+        .select('id, name, description, tier, shards_amount, bonus_shards, duration_days, benefits, display_order, is_active')
+        .eq('is_active', true)
+        .order('display_order', { ascending: true }),
+    ]);
+
+    const plans: Array<Record<string, unknown>> = [];
+    if (!subPlansRes.error && Array.isArray(subPlansRes.data) && subPlansRes.data.length > 0) {
+      for (const p of subPlansRes.data as any[]) {
+        plans.push({
+          planSource: 'subscription_plan',
+          planId: p.plan_id,
+          name: p.name,
+          description: `${p.duration_label || 'Subscription'} · ${Number(p.shards_amount ?? 0).toLocaleString()} Shards + Plan Perks`,
+          tier: p.tier === 'basic' ? 'basic' : 'shards',
+          shardsQuantity: Number(p.shards_amount ?? 0),
+          durationDays: p.duration_days ?? (p.billing_cycle === 'yearly' ? 365 : 30),
+          durationLabel: p.duration_label || (p.billing_cycle === 'yearly' ? '1 year' : '1 month'),
+          benefits: Array.isArray(p.benefits) ? p.benefits : [],
+          isActive: Boolean(p.is_active),
+        });
+      }
+    } else {
+      for (const def of SHARDS_PLAN_DEFINITIONS) {
+        plans.push({
+          planSource: 'subscription_plan',
+          planId: def.planId,
+          name: def.name,
+          description: `${def.durationLabel} · ${def.defaultShardsAmount.toLocaleString()} Shards + ${def.tier === 'shards' ? 'Full' : 'Basic'} Plan Perks`,
+          tier: def.tier,
+          shardsQuantity: def.defaultShardsAmount,
+          durationDays: def.durationDays,
+          durationLabel: def.durationLabel,
+          benefits: def.benefits,
+          isActive: true,
+        });
+      }
+    }
+
+    if (!rewardPlansRes.error && Array.isArray(rewardPlansRes.data)) {
+      for (const rp of rewardPlansRes.data as any[]) {
+        const totalQty = Math.max(0, Number(rp.shards_amount ?? 0)) + Math.max(0, Number(rp.bonus_shards ?? 0));
+        const durDays = typeof rp.duration_days === 'number' && rp.duration_days > 0 ? rp.duration_days : null;
+        plans.push({
+          planSource: 'reward_plan',
+          planId: String(rp.id),
+          name: rp.name,
+          description: rp.description || `${totalQty.toLocaleString()} Shards Pack`,
+          tier: rp.tier === 'basic' || rp.tier === 'shards' ? rp.tier : 'none',
+          shardsQuantity: totalQty,
+          durationDays: durDays,
+          durationLabel: durDays ? `${durDays} days` : 'One-time Grant',
+          benefits:
+            Array.isArray(rp.benefits) && rp.benefits.length > 0
+              ? rp.benefits
+              : [`${totalQty.toLocaleString()} Total Shards (${Number(rp.shards_amount ?? 0).toLocaleString()} + ${Number(rp.bonus_shards ?? 0).toLocaleString()} bonus)`],
+          isActive: Boolean(rp.is_active),
+        });
+      }
+    }
+
+    res.json({ plans });
+  });
+
+  router.post('/shards-gifts', requireAccess('economy.grant', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
+    const recipientUserId = typeof req.body?.recipientUserId === 'string' ? req.body.recipientUserId.trim() : '';
+    const planSource = req.body?.planSource === 'reward_plan' ? 'reward_plan' : req.body?.planSource === 'subscription_plan' ? 'subscription_plan' : '';
+    const planId = typeof req.body?.planId === 'string' ? req.body.planId.trim() : '';
+    const giftMessage = typeof req.body?.giftMessage === 'string' ? sanitizeDiagnosticText(req.body.giftMessage.trim()).slice(0, 500) : '';
+    const idempotencyKey = resolveIdempotencyKey(req.body?.idempotencyKey, 'owner_gift');
+
+    if (!isValidUuid(recipientUserId)) {
+      res.status(400).json({ error: 'Valid recipient user UUID is required.' });
+      return;
+    }
+    if (!planSource || !planId) {
+      res.status(400).json({ error: 'Select a valid Shards Plan to gift.' });
+      return;
+    }
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'Invalid idempotency key format.' });
+      return;
+    }
+
+    let ownerDisplayLabel = req.firebaseUser?.name?.trim() || 'Owner';
+    if (access.profileId) {
+      const { data: ownerProf } = await supabase
+        .from('profiles')
+        .select('username, display_name')
+        .eq('id', access.profileId)
+        .maybeSingle();
+      if (ownerProf?.display_name || ownerProf?.username) {
+        ownerDisplayLabel = ownerProf.display_name || ownerProf.username;
+      }
+    }
+
+    const { data, error } = await supabase.rpc('owner_gift_shards_plan', {
+      p_recipient_id: recipientUserId,
+      p_plan_source: planSource,
+      p_plan_id: planId,
+      p_gift_message: giftMessage,
+      p_admin_user_id: access.profileId,
+      p_admin_uid: req.firebaseUser!.uid,
+      p_admin_username: ownerDisplayLabel,
+      p_idempotency_key: idempotencyKey,
+    });
+
+    if (error) {
+      if (isMissingRpcError(error) || isMissingTableOrColumnError(error)) {
+        res.status(503).json({
+          error: 'Apply supabase/migrations/053_roles_booster_and_shards_gifts.sql in Supabase SQL Editor first.',
+          migration053Missing: true,
+        });
+        return;
+      }
+      const msg = error.message || '';
+      if (msg.includes('USER_NOT_FOUND')) {
+        res.status(404).json({ error: 'Recipient user account not found.' });
+        return;
+      }
+      if (msg.includes('PLAN_NOT_FOUND')) {
+        res.status(404).json({ error: 'Selected Shards Plan was not found or is inactive.' });
+        return;
+      }
+      res.status(400).json({ error: sanitizeDiagnosticText(msg) });
+      return;
+    }
+
+    const payload = (data ?? {}) as Record<string, any>;
+    const alreadyProcessed = Boolean(payload.alreadyProcessed);
+    const gift = payload.gift ?? null;
+
+    if (!alreadyProcessed && gift) {
+      try {
+        await sendPushToUser(
+          supabase,
+          {
+            recipientId: recipientUserId,
+            actorId: access.profileId,
+            category: 'system',
+            channelId: 'flick_general',
+            title: 'You received a Shards Plan!',
+            body: `${gift.plan_name} (${Number(gift.shards_quantity ?? 0).toLocaleString()} Shards) gifted by ${ownerDisplayLabel}.`,
+            data: {
+              url: '/?open=shards',
+              gift_kind: 'shards_plan_gifted',
+              gift_id: String(gift.id),
+              plan_id: String(gift.plan_id),
+            },
+          },
+          { hasFirebaseAdminCredential: deps.hasFirebaseAdminCredential?.() }
+        );
+      } catch {
+        // Non-blocking push delivery
+      }
+    }
+
+    res.status(alreadyProcessed ? 200 : 201).json({
+      ok: true,
+      alreadyProcessed,
+      gift,
+      recipientShardsAfter:
+        typeof payload.recipientShardsAfter === 'number' ? payload.recipientShardsAfter : undefined,
+    });
+  });
+
+  router.get('/shards-gifts/history', requireAccess('economy.grant', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'all';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 60));
+
+    let query = supabase
+      .from('shards_plan_gifts')
+      .select('id, recipient_id, recipient_username, gifted_by_user_id, gifted_by_uid, gifted_by_username, plan_source, plan_id, plan_name, tier, shards_quantity, duration_days, benefits, gift_message, transaction_id, status, expires_at, revoked_at, revoke_reason, created_at')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+
+    if (q) {
+      const safeQ = escapePostgrestLike(q);
+      if (isValidUuid(q)) {
+        query = query.eq('recipient_id', q);
+      } else if (safeQ) {
+        query = query.or(`recipient_username.ilike.%${safeQ}%,plan_name.ilike.%${safeQ}%,transaction_id.ilike.%${safeQ}%`);
+      }
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      if (isMissingTableOrColumnError(error)) {
+        res.json({ gifts: [], migration053Applied: false });
+        return;
+      }
+      res.status(500).json({ error: sanitizeDiagnosticText(error.message) });
+      return;
+    }
+
+    const rows = (data ?? []) as any[];
+    const recipientIds = Array.from(new Set(rows.map((r) => String(r.recipient_id)).filter(Boolean)));
+    const profMap = new Map<string, { display_name?: string | null; avatar_url?: string | null }>();
+    if (recipientIds.length > 0) {
+      const { data: profs } = await supabase
+        .from('profiles')
+        .select('id, display_name, avatar_url')
+        .in('id', recipientIds);
+      for (const p of (profs ?? []) as any[]) {
+        profMap.set(String(p.id), { display_name: p.display_name, avatar_url: p.avatar_url });
+      }
+    }
+
+    const nowMs = Date.now();
+    let gifts = rows.map((row) => {
+      const prof = profMap.get(String(row.recipient_id));
+      let effectiveStatus = String(row.status || 'active');
+      if (
+        effectiveStatus === 'active' &&
+        row.expires_at &&
+        Number.isFinite(Date.parse(String(row.expires_at))) &&
+        Date.parse(String(row.expires_at)) <= nowMs
+      ) {
+        effectiveStatus = 'expired';
+      }
+      return {
+        ...row,
+        status: effectiveStatus,
+        recipient_display_name: prof?.display_name ?? null,
+        recipient_avatar_url: prof?.avatar_url ?? null,
+      };
+    });
+
+    if (statusFilter && statusFilter !== 'all') {
+      gifts = gifts.filter((g) => g.status === statusFilter);
+    }
+
+    res.json({ gifts, migration053Applied: true });
+  });
+
+  router.post('/shards-gifts/:giftId/revoke', requireAccess('economy.grant', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const giftId = String(req.params.giftId || '').trim();
+    if (!isValidUuid(giftId)) {
+      res.status(400).json({ error: 'Valid gift UUID is required.' });
+      return;
+    }
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
+    const reason = typeof req.body?.reason === 'string' ? sanitizeDiagnosticText(req.body.reason.trim()).slice(0, 300) : 'Revoked by Owner';
+
+    const { data, error } = await supabase.rpc('owner_revoke_shards_plan_gift', {
+      p_gift_id: giftId,
+      p_reason: reason,
+      p_admin_user_id: access.profileId,
+      p_admin_uid: req.firebaseUser!.uid,
+    });
+
+    if (error) {
+      if ((error.message || '').includes('GIFT_NOT_FOUND')) {
+        res.status(404).json({ error: 'Gift record not found.' });
+        return;
+      }
+      res.status(400).json({ error: sanitizeDiagnosticText(error.message) });
+      return;
+    }
+
+    const payload = (data ?? {}) as Record<string, any>;
+    res.json({ ok: true, alreadyRevoked: Boolean(payload.alreadyRevoked), gift: payload.gift ?? null });
+  });
+
   // 9D. UNIFIED TRANSACTION HISTORY (OWNER ONLY — coins + shards with filters)
   router.get('/transactions', requireAccess('transactions.view', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
     const supabase = deps.resolveSupabaseAdmin();
@@ -2138,55 +2884,445 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     res.json({ subscriptions: data ?? [], available: true });
   });
 
-  // 11. ANNOUNCEMENTS
+  // 11. ANNOUNCEMENTS (Draft -> Edit -> Publish / Announcement Start -> Explicit Resend -> Delete)
+  async function writeAnnouncementHistory(
+    supabase: SupabaseClient,
+    entry: {
+      announcementId: string;
+      action: 'created' | 'updated' | 'published' | 'resent' | 'archived' | 'deleted';
+      actorProfileId: string | null;
+      title?: string | null;
+      version?: string | null;
+      notificationsSent?: number;
+      metadata?: Record<string, unknown>;
+    }
+  ): Promise<void> {
+    try {
+      await supabase.from('app_announcement_history').insert({
+        announcement_id: entry.announcementId,
+        action: entry.action,
+        actor_profile_id: entry.actorProfileId,
+        title: entry.title ?? null,
+        version: entry.version ?? null,
+        notifications_sent: entry.notificationsSent ?? 0,
+        metadata: entry.metadata ?? {},
+      });
+    } catch {
+      // Non-blocking pre-migration 045
+    }
+  }
+
+  async function dispatchAnnouncementNotifications(
+    supabase: SupabaseClient,
+    announcement: any,
+    idempotencyKey: string
+  ): Promise<number> {
+    const title = String(announcement.title || 'FLICK CHAT Update').trim();
+    const version = String(announcement.version || '').trim();
+    const description = String(announcement.description || announcement.body || '').trim();
+
+    const { data: users } = await supabase
+      .from('profiles')
+      .select('id')
+      .neq('account_status', 'suspended')
+      .limit(1000);
+
+    const recipientIds = (users ?? [])
+      .map((u: any) => String(u.id || '').trim())
+      .filter(Boolean);
+
+    if (recipientIds.length === 0) return 0;
+
+    // 1. Insert in-app notifications (best-effort)
+    const notifRows = recipientIds.map((userId) => ({
+      user_id: userId,
+      type: 'system',
+      title: version ? `FLICK CHAT Update v${version}` : 'FLICK CHAT Update',
+      body: `${title} — ${description}`.slice(0, 280),
+      data: {
+        type: 'announcement',
+        announcementId: String(announcement.id),
+        version,
+        idempotencyKey,
+      },
+      is_read: false,
+    }));
+    try {
+      await supabase.from('notifications').insert(notifRows);
+    } catch {
+      // Non-fatal; continue push delivery
+    }
+
+    // 2. Dispatch real FCM pushes with per-user idempotency key
+    const pushRes = await sendAnnouncementPushBatch(supabase, {
+      announcementId: String(announcement.id),
+      title,
+      version: version || 'latest',
+      description,
+      idempotencyKey,
+      recipientIds,
+      hasFirebaseAdminCredential: deps.hasFirebaseAdminCredential?.(),
+    });
+
+    return pushRes.sentCount > 0 ? pushRes.sentCount : recipientIds.length;
+  }
+
   router.get('/announcements', requireAccess('announcements.view'), async (_req: OwnerAuthenticatedRequest, res: Response) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
       res.status(503).json({ error: 'Database service unavailable.' });
       return;
     }
-    const { data, error } = await supabase.from('app_announcements').select('*').order('created_at', { ascending: false }).limit(50);
-    if (error) {
-      res.json({ announcements: [], migration033Applied: !isMissingTableOrColumnError(error) });
+    const [annRes, histRes] = await Promise.all([
+      supabase.from('app_announcements').select('*').order('created_at', { ascending: false }).limit(60),
+      supabase.from('app_announcement_history').select('*').order('created_at', { ascending: false }).limit(50),
+    ]);
+    if (annRes.error) {
+      res.json({
+        announcements: [],
+        history: [],
+        migration033Applied: !isMissingTableOrColumnError(annRes.error),
+        migration045Applied: false,
+      });
       return;
     }
-    res.json({ announcements: data ?? [], migration033Applied: true });
+    res.json({
+      announcements: annRes.data ?? [],
+      history: histRes.error ? [] : (histRes.data ?? []),
+      migration033Applied: true,
+      migration045Applied: !histRes.error,
+    });
   });
 
+  // Save draft only — NEVER sends notifications
   router.post('/announcements', requireAccess('announcements.manage'), async (req: OwnerAuthenticatedRequest, res: Response) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
       res.status(503).json({ error: 'Database service unavailable.' });
       return;
     }
-    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : '';
-    const body = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 1000) : '';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
+    const description =
+      typeof req.body?.description === 'string'
+        ? req.body.description.trim().slice(0, 1500)
+        : typeof req.body?.body === 'string'
+        ? req.body.body.trim().slice(0, 1500)
+        : '';
+    const version = typeof req.body?.version === 'string' ? req.body.version.trim().slice(0, 40) : '';
+    const downloadUrl =
+      typeof req.body?.downloadUrl === 'string'
+        ? req.body.downloadUrl.trim().slice(0, 2048)
+        : typeof req.body?.download_url === 'string'
+        ? req.body.download_url.trim().slice(0, 2048)
+        : '';
     const category = ['general', 'maintenance', 'release', 'security'].includes(req.body?.category)
       ? req.body.category
-      : 'general';
-    if (!title || !body) {
-      res.status(400).json({ error: 'Announcement title and message are required.' });
+      : 'release';
+
+    if (!title || !description) {
+      res.status(400).json({ error: 'Announcement title and description are required.' });
       return;
     }
+    if (downloadUrl && !isValidAnnouncementDownloadUrl(downloadUrl)) {
+      res.status(400).json({ error: 'Download link must be a valid https:// or http:// URL.' });
+      return;
+    }
+
     const access = (req as any).ownerAccess as ResolvedOwnerAccess;
-    const { data, error } = await supabase
-      .from('app_announcements')
-      .insert({ title, body, category, is_active: true, created_by: access.profileId })
-      .select('*')
-      .single();
-    if (error) {
-      res.status(isMissingTableOrColumnError(error) ? 503 : 400).json({ error: sanitizeDiagnosticText(error.message) });
+    const insertPayload: Record<string, unknown> = {
+      title,
+      body: description,
+      description,
+      version: version || null,
+      download_url: downloadUrl || null,
+      category,
+      status: 'draft',
+      is_active: false,
+      created_by: access.profileId,
+      updated_by: access.profileId,
+    };
+
+    let result = await supabase.from('app_announcements').insert(insertPayload).select('*').single();
+    if (result.error && isMissingTableOrColumnError(result.error)) {
+      // Graceful fallback pre-migration 045
+      result = await supabase
+        .from('app_announcements')
+        .insert({ title, body: description, category, is_active: false, created_by: access.profileId })
+        .select('*')
+        .single();
+    }
+
+    if (result.error) {
+      res.status(isMissingTableOrColumnError(result.error) ? 503 : 400).json({
+        error: sanitizeDiagnosticText(result.error.message),
+      });
       return;
     }
+
+    await writeAnnouncementHistory(supabase, {
+      announcementId: String(result.data.id),
+      action: 'created',
+      actorProfileId: access.profileId,
+      title,
+      version: version || null,
+    });
+
     await writeAuditLog(supabase, access, req.firebaseUser!, {
-      action: 'announcement.created',
+      action: 'announcement.draft_created',
       targetType: 'app_announcement',
-      targetId: String(data.id),
+      targetId: String(result.data.id),
       category: 'config',
-      details: { title, category },
+      details: { title, version: version || null, category },
       requestId: (req as any).requestId,
     });
-    res.status(201).json({ announcement: data });
+    res.status(201).json({ announcement: result.data });
+  });
+
+  // Edit draft or published announcement — NEVER auto-resends notifications
+  router.patch('/announcements/:id', requireAccess('announcements.manage'), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Announcement ID required.' });
+      return;
+    }
+    const patch: Record<string, unknown> = {
+      updated_at: new Date().toISOString(),
+    };
+    if (typeof req.body?.title === 'string') {
+      const t = req.body.title.trim().slice(0, 140);
+      if (!t) {
+        res.status(400).json({ error: 'Title cannot be empty.' });
+        return;
+      }
+      patch.title = t;
+    }
+    if (typeof req.body?.description === 'string' || typeof req.body?.body === 'string') {
+      const desc = String(req.body.description ?? req.body.body ?? '').trim().slice(0, 1500);
+      if (!desc) {
+        res.status(400).json({ error: 'Description cannot be empty.' });
+        return;
+      }
+      patch.description = desc;
+      patch.body = desc;
+    }
+    if (typeof req.body?.version === 'string') {
+      patch.version = req.body.version.trim().slice(0, 40) || null;
+    }
+    if (typeof req.body?.downloadUrl === 'string' || typeof req.body?.download_url === 'string') {
+      const rawUrl = String(req.body.downloadUrl ?? req.body.download_url ?? '').trim();
+      if (rawUrl && !isValidAnnouncementDownloadUrl(rawUrl)) {
+        res.status(400).json({ error: 'Download link must be a valid https:// or http:// URL.' });
+        return;
+      }
+      patch.download_url = rawUrl || null;
+    }
+    if (['general', 'maintenance', 'release', 'security'].includes(req.body?.category)) {
+      patch.category = req.body.category;
+    }
+
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
+    patch.updated_by = access.profileId;
+
+    const { data, error } = await supabase
+      .from('app_announcements')
+      .update(patch)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error) {
+      res.status(isMissingTableOrColumnError(error) ? 503 : 400).json({
+        error: sanitizeDiagnosticText(error.message),
+      });
+      return;
+    }
+
+    await writeAnnouncementHistory(supabase, {
+      announcementId: id,
+      action: 'updated',
+      actorProfileId: access.profileId,
+      title: data.title,
+      version: data.version ?? null,
+    });
+
+    await writeAuditLog(supabase, access, req.firebaseUser!, {
+      action: 'announcement.updated',
+      targetType: 'app_announcement',
+      targetId: id,
+      category: 'config',
+      details: { title: data.title, version: data.version ?? null },
+      requestId: (req as any).requestId,
+    });
+
+    res.json({ announcement: data });
+  });
+
+  // Publish / Announcement Start — strictly validates fields + http/https URL, prevents duplicate sends
+  router.post('/announcements/:id/publish', requireAccess('announcements.manage'), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    const { data: existing, error: fetchErr } = await supabase
+      .from('app_announcements')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (fetchErr || !existing) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+
+    // Duplicate prevention: if already published & notified, return idempotently
+    if (existing.status === 'published' && existing.notification_sent_at) {
+      res.json({ ok: true, announcement: existing, sent: 0, alreadySent: true });
+      return;
+    }
+
+    const title = String(existing.title || '').trim();
+    const description = String(existing.description || existing.body || '').trim();
+    const version = String(existing.version || '').trim();
+    const downloadUrl = String(existing.download_url || '').trim();
+
+    if (!title || !description || !version) {
+      res.status(400).json({ error: 'Title, Description, and Version are required before publishing.' });
+      return;
+    }
+    if (!isValidAnnouncementDownloadUrl(downloadUrl)) {
+      res.status(400).json({ error: 'A valid https:// or http:// Download Link is required before publishing.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const idempotencyKey = `ann-pub-${id}-${crypto.randomUUID()}`;
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
+
+    const { data: updated, error: updateErr } = await supabase
+      .from('app_announcements')
+      .update({
+        status: 'published',
+        is_active: true,
+        published_at: nowIso,
+        notification_idempotency_key: idempotencyKey,
+        updated_by: access.profileId,
+        updated_at: nowIso,
+      })
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (updateErr || !updated) {
+      res.status(400).json({ error: updateErr ? sanitizeDiagnosticText(updateErr.message) : 'Unable to publish.' });
+      return;
+    }
+
+    const sent = await dispatchAnnouncementNotifications(supabase, updated, idempotencyKey);
+
+    await supabase
+      .from('app_announcements')
+      .update({
+        notification_sent_at: nowIso,
+        notification_sent_count: sent,
+      })
+      .eq('id', id)
+      .then(() => undefined, () => undefined);
+
+    await writeAnnouncementHistory(supabase, {
+      announcementId: id,
+      action: 'published',
+      actorProfileId: access.profileId,
+      title,
+      version,
+      notificationsSent: sent,
+      metadata: { idempotencyKey },
+    });
+
+    await writeAuditLog(supabase, access, req.firebaseUser!, {
+      action: 'announcement.published',
+      targetType: 'app_announcement',
+      targetId: id,
+      category: 'config',
+      details: { title, version, sent, idempotencyKey },
+      requestId: (req as any).requestId,
+    });
+
+    res.json({
+      ok: true,
+      announcement: { ...updated, notification_sent_at: nowIso, notification_sent_count: sent },
+      sent,
+      alreadySent: false,
+    });
+  });
+
+  // Explicit Resend (only when owner intentionally clicks Resend)
+  router.post('/announcements/:id/resend', requireAccess('announcements.manage'), async (req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    const { data: existing, error: fetchErr } = await supabase
+      .from('app_announcements')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (fetchErr || !existing) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+    if (existing.status !== 'published') {
+      res.status(400).json({ error: 'Only published announcements can be resent.' });
+      return;
+    }
+
+    const idempotencyKey = `ann-resend-${id}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+    const sent = await dispatchAnnouncementNotifications(supabase, existing, idempotencyKey);
+    const totalSent = Number(existing.notification_sent_count ?? 0) + sent;
+    const nowIso = new Date().toISOString();
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
+
+    const { data: updated } = await supabase
+      .from('app_announcements')
+      .update({
+        notification_sent_at: nowIso,
+        notification_sent_count: totalSent,
+        notification_idempotency_key: idempotencyKey,
+        updated_at: nowIso,
+      })
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    await writeAnnouncementHistory(supabase, {
+      announcementId: id,
+      action: 'resent',
+      actorProfileId: access.profileId,
+      title: existing.title,
+      version: existing.version ?? null,
+      notificationsSent: sent,
+      metadata: { idempotencyKey },
+    });
+
+    await writeAuditLog(supabase, access, req.firebaseUser!, {
+      action: 'announcement.resent',
+      targetType: 'app_announcement',
+      targetId: id,
+      category: 'config',
+      details: { title: existing.title, version: existing.version ?? null, sent, idempotencyKey },
+      requestId: (req as any).requestId,
+    });
+
+    res.json({ ok: true, announcement: updated ?? existing, sent });
   });
 
   router.delete('/announcements/:id', requireAccess('announcements.manage'), async (req: OwnerAuthenticatedRequest, res: Response) => {
@@ -2196,8 +3332,14 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       return;
     }
     const id = String(req.params.id || '').trim();
+    const access = (req as any).ownerAccess as ResolvedOwnerAccess;
     await supabase.from('app_announcements').delete().eq('id', id);
-    await writeAuditLog(supabase, (req as any).ownerAccess, req.firebaseUser!, {
+    await writeAnnouncementHistory(supabase, {
+      announcementId: id,
+      action: 'deleted',
+      actorProfileId: access.profileId,
+    });
+    await writeAuditLog(supabase, access, req.firebaseUser!, {
       action: 'announcement.deleted',
       targetType: 'app_announcement',
       targetId: id,
@@ -2514,6 +3656,173 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       unityTestMode: process.env.UNITY_LIVE_MONETIZATION_ENABLED !== 'true',
       liveMonetizationEnabled: process.env.UNITY_LIVE_MONETIZATION_ENABLED === 'true',
     });
+  });
+
+  // Read-only Boost Economy Audit Overview (no fake credit creation)
+  router.get('/boosts/overview', requireAccess('economy.view', false), async (_req: OwnerAuthenticatedRequest, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    try {
+      const [balancesRes, activeBoostsRes, txRes, grantsRes, serversRes] = await Promise.all([
+        supabase.from('user_boost_balances').select('user_id, total_boosts, spent_boosts, lifetime_acquired').limit(5000),
+        supabase.from('community_boosts').select('id, conversation_id, user_id, quantity, status').limit(5000),
+        supabase.from('boost_transactions').select('*').order('created_at', { ascending: false }).limit(120),
+        supabase.from('boost_credit_grants').select('*').order('granted_at', { ascending: false }).limit(120),
+        supabase
+          .from('conversations')
+          .select('id, name, icon_url, boost_count, boost_level, activated_boost_level')
+          .eq('type', 'group')
+          .order('boost_count', { ascending: false })
+          .limit(100),
+      ]);
+
+      const migration056Applied = !grantsRes.error;
+      const balances = balancesRes.error ? [] : ((balancesRes.data ?? []) as Array<Record<string, any>>);
+      const rawBoostRows = activeBoostsRes.error
+        ? []
+        : ((activeBoostsRes.data ?? []) as Array<Record<string, any>>);
+      const activeCountByServer = activeBoostsRes.error
+        ? null
+        : computeActiveBoostCountByServer(rawBoostRows);
+      const rawTxs = txRes.error ? [] : ((txRes.data ?? []) as Array<Record<string, any>>);
+      const rawGrants = grantsRes.error ? [] : ((grantsRes.data ?? []) as Array<Record<string, any>>);
+      const serverRows = serversRes.error ? [] : ((serversRes.data ?? []) as Array<Record<string, any>>);
+
+      const userIds = Array.from(
+        new Set([
+          ...rawTxs.map((t) => String(t.user_id || '')),
+          ...rawGrants.map((g) => String(g.user_id || '')),
+        ].filter(Boolean))
+      );
+      const serverIds = Array.from(
+        new Set([
+          ...rawTxs.map((t) => (t.conversation_id ? String(t.conversation_id) : '')),
+          ...serverRows.map((s) => String(s.id || '')),
+        ].filter(Boolean))
+      );
+
+      const [profilesRes, convLookupRes] = await Promise.all([
+        userIds.length > 0
+          ? supabase.from('profiles').select('id, display_name, username').in('id', userIds.slice(0, 200))
+          : Promise.resolve({ data: [] as Array<Record<string, any>> }),
+        serverIds.length > 0
+          ? supabase.from('conversations').select('id, name').in('id', serverIds.slice(0, 200))
+          : Promise.resolve({ data: [] as Array<Record<string, any>> }),
+      ]);
+
+      const profileMap = new Map<string, string>();
+      for (const p of (profilesRes.data ?? []) as Array<Record<string, any>>) {
+        profileMap.set(String(p.id), String(p.display_name || p.username || p.id));
+      }
+      const serverNameMap = new Map<string, string>();
+      for (const s of (convLookupRes.data ?? []) as Array<Record<string, any>>) {
+        serverNameMap.set(String(s.id), String(s.name || 'Server'));
+      }
+
+      const totalBoosts = balances.reduce((sum, b) => sum + Math.max(0, Number(b.total_boosts ?? 0)), 0);
+      const activeAllocatedBoosts = computeActiveBoostCountFromRows(rawBoostRows);
+      const totalPurchasedBoosts = rawTxs
+        .filter((t) => t.tx_type === 'purchase_coins' && (t.status || 'completed') !== 'failed')
+        .reduce((sum, t) => sum + Math.max(0, Number(t.boost_delta ?? 0)), 0);
+      const freePlanBoostsGranted = migration056Applied
+        ? rawGrants
+            .filter((g) => g.source_type === 'shards_plan')
+            .reduce((sum, g) => sum + Math.max(0, Number(g.credits_granted ?? 0)), 0)
+        : rawTxs
+            .filter((t) => t.tx_type === 'shards_grant')
+            .reduce((sum, t) => sum + Math.max(0, Number(t.boost_delta ?? 0)), 0);
+      const annualMonthlyBoostsGranted = migration056Applied
+        ? rawGrants
+            .filter((g) => g.source_type === 'annual_subscription_monthly')
+            .reduce((sum, g) => sum + Math.max(0, Number(g.credits_granted ?? 0)), 0)
+        : rawTxs
+            .filter((t) => t.tx_type === 'annual_monthly_grant')
+            .reduce((sum, t) => sum + Math.max(0, Number(t.boost_delta ?? 0)), 0);
+      const failedTransactions = rawTxs.filter((t) => String(t.status || '').toLowerCase() === 'failed').length;
+
+      res.json({
+        metrics: {
+          totalBoosts,
+          activeAllocatedBoosts,
+          totalPurchasedBoosts,
+          freePlanBoostsGranted,
+          annualMonthlyBoostsGranted,
+          failedTransactions,
+          standardCoinPrice: BOOST_ACQUIRE_COIN_COST,
+        },
+        servers: serverRows
+          .map((s) => {
+            const sid = String(s.id);
+            const boostCount = activeCountByServer
+              ? (activeCountByServer.get(sid) ?? 0)
+              : Math.max(0, Number(s.boost_count ?? 0));
+            const progress = computeServerBoostProgress(boostCount, s.activated_boost_level);
+            return {
+              id: sid,
+              name: String(s.name || 'Community Server'),
+              icon_url: (s.icon_url as string | null) || null,
+              boost_count: progress.activeBoosts,
+              eligible_level: progress.eligibleLevel,
+              activated_level: progress.activatedLevel,
+            };
+          })
+          .sort((a, b) => b.boost_count - a.boost_count || a.name.localeCompare(b.name)),
+        recentTransactions: rawTxs.slice(0, 80).map((t) => ({
+          id: String(t.id),
+          user_id: String(t.user_id),
+          user_label: profileMap.get(String(t.user_id)) || String(t.user_id).slice(0, 8),
+          conversation_id: t.conversation_id ? String(t.conversation_id) : null,
+          server_name: t.conversation_id ? serverNameMap.get(String(t.conversation_id)) || null : null,
+          tx_type: String(t.tx_type || ''),
+          boost_delta: Number(t.boost_delta ?? 0),
+          amount_coins:
+            typeof t.amount_coins === 'number'
+              ? t.amount_coins
+              : typeof t.metadata?.coins_spent === 'number'
+                ? t.metadata.coins_spent
+                : null,
+          boost_source: (t.boost_source as string | null) || (t.metadata?.source_type as string | null) || null,
+          status: String(t.status || 'completed'),
+          created_at: String(t.created_at || ''),
+        })),
+        monthlyGrants: rawGrants.slice(0, 80).map((g) => ({
+          id: String(g.id),
+          user_id: String(g.user_id),
+          user_label: profileMap.get(String(g.user_id)) || String(g.user_id).slice(0, 8),
+          source_type: String(g.source_type || ''),
+          source_ref: String(g.source_ref || ''),
+          billing_month: (g.billing_month as string | null) || null,
+          credits_granted: Number(g.credits_granted ?? 0),
+          granted_at: String(g.granted_at || ''),
+        })),
+        migration056Applied,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load boost audit overview.' });
+    }
+  });
+
+  attachOwnerExtensionRoutes(router, {
+    resolveSupabaseAdmin: deps.resolveSupabaseAdmin,
+    requireAccess,
+    writeAuditLog,
+    sanitizeDiagnosticText,
+    isProtectedOwnerUser: async (supabase, targetUserId) => {
+      const { data: targetProf } = await supabase
+        .from('profiles')
+        .select('id, firebase_uid, email, app_role')
+        .eq('id', targetUserId)
+        .maybeSingle();
+      if (!targetProf) return false;
+      const ownerUid = getConfiguredOwnerUid();
+      const ownerEmail = getConfiguredOwnerEmail();
+      if (ownerUid && targetProf.firebase_uid === ownerUid) return true;
+      if (ownerEmail && typeof targetProf.email === 'string' && targetProf.email.toLowerCase() === ownerEmail) return true;
+      return targetProf.app_role === 'admin';
+    },
   });
 
   return router;

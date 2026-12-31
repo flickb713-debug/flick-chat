@@ -44,6 +44,7 @@ export function isScreenShareSupported(): boolean {
  * - On desktop browsers: calls navigator.mediaDevices.getDisplayMedia.
  */
 export async function startScreenShareCapture(options: {
+  hd?: boolean;
   onSystemStop?: (reason?: string) => void;
 } = {}): Promise<ScreenShareCaptureSession> {
   if (isNativeAndroidScreenSharePlatform()) {
@@ -63,9 +64,17 @@ export async function startScreenShareCapture(options: {
   }
 
   const displayStream = await navigator.mediaDevices.getDisplayMedia({
-    video: {
-      frameRate: { ideal: 24, max: 30 },
-    },
+    video: options.hd
+      ? {
+          width: { ideal: 1920, max: 1920 },
+          height: { ideal: 1080, max: 1080 },
+          frameRate: { ideal: 30, max: 60 },
+        }
+      : {
+          width: { ideal: 1280, max: 1280 },
+          height: { ideal: 720, max: 720 },
+          frameRate: { ideal: 24, max: 30 },
+        },
     audio: false,
   });
 
@@ -98,11 +107,12 @@ export async function stopNativeScreenShareIfActive(): Promise<void> {
 }
 
 async function startNativeAndroidScreenShare(options: {
+  hd?: boolean;
   onSystemStop?: (reason?: string) => void;
 }): Promise<ScreenShareCaptureSession> {
   const canvas = document.createElement('canvas');
-  canvas.width = 720;
-  canvas.height = 1280;
+  canvas.width = options.hd ? 1080 : 720;
+  canvas.height = options.hd ? 1920 : 1280;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     throw new Error('Unable to initialize canvas surface for Android screen sharing.');
@@ -117,7 +127,7 @@ async function startNativeAndroidScreenShare(options: {
     throw unsupportedErr;
   }
 
-  const stream = canvas.captureStream(15);
+  const stream = canvas.captureStream(options.hd ? 30 : 15);
   let closed = false;
   let rendering = false;
   let frameListener: PluginListenerHandle | null = null;

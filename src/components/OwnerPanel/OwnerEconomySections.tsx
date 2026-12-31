@@ -216,6 +216,7 @@ export const OwnerUserPicker: React.FC<UserPickerProps> = ({
 
 interface CurrencyGrantSectionProps {
   currency: 'coins' | 'shards';
+  initialMode?: 'grant' | 'deduct';
   initialUser?: SelectedOwnerUser | null;
   onConsumeInitialUser?: () => void;
   onConfirmDialog: (payload: ConfirmDialogPayload) => void;
@@ -228,6 +229,7 @@ const PRESETS = [100, 500, 1000, 5000, 10000];
 
 export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
   currency,
+  initialMode = 'grant',
   initialUser,
   onConsumeInitialUser,
   onConfirmDialog,
@@ -238,6 +240,12 @@ export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
   const isCoins = currency === 'coins';
   const label = isCoins ? 'Coins' : 'Shards';
   const Icon = isCoins ? Coins : Gem;
+
+  const [mode, setMode] = useState<'grant' | 'deduct'>(isCoins ? initialMode : 'grant');
+  useEffect(() => {
+    if (isCoins) setMode(initialMode);
+  }, [isCoins, initialMode]);
+  const isDeduct = isCoins && mode === 'deduct';
 
   const [selectedUser, setSelectedUser] = useState<SelectedOwnerUser | null>(null);
   const [amountInput, setAmountInput] = useState('');
@@ -257,6 +265,13 @@ export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
 
   const parsedAmount = Number(amountInput);
   const validAmount = Number.isInteger(parsedAmount) && parsedAmount >= 1 && parsedAmount <= 10_000_000;
+  const currentSelectedCoins = Number(selectedUser?.coins ?? 0);
+  const projectedBalance = selectedUser
+    ? isDeduct
+      ? currentSelectedCoins - (validAmount ? parsedAmount : 0)
+      : currentSelectedCoins + (validAmount ? parsedAmount : 0)
+    : 0;
+  const wouldGoNegative = isDeduct && Boolean(selectedUser) && validAmount && projectedBalance < 0;
 
   const handleRequestConfirm = (e: React.FormEvent) => {
     e.preventDefault();
@@ -269,17 +284,36 @@ export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
       setErrorMsg(`Enter a whole ${label.toLowerCase()} amount between 1 and 10,000,000.`);
       return;
     }
+    if (isDeduct && wouldGoNegative) {
+      setErrorMsg(
+        `Cannot deduct ${parsedAmount.toLocaleString()} coins from balance of ${currentSelectedCoins.toLocaleString()} (negative balances are blocked).`
+      );
+      return;
+    }
+    if (isDeduct && reason.trim().length < 2) {
+      setErrorMsg('A reason is required when deducting coins.');
+      return;
+    }
     const currentKey = idempotencyKey;
     onConfirmDialog({
-      title: `Confirm Give ${label}`,
-      message: `Send ${parsedAmount.toLocaleString()} ${label.toLowerCase()} to @${selectedUser.username || selectedUser.display_name || 'user'} (${selectedUser.id})? This atomic transaction is logged in the audit ledger.`,
-      confirmLabel: `Give ${parsedAmount.toLocaleString()} ${label}`,
+      title: isDeduct ? `Confirm Deduct Coins` : `Confirm Give ${label}`,
+      message: isDeduct
+        ? `Deduct ${parsedAmount.toLocaleString()} coins from @${selectedUser.username || selectedUser.display_name || 'user'} (${selectedUser.id})? New balance: ${projectedBalance.toLocaleString()} Coins. Reason: ${reason.trim()}`
+        : `Send ${parsedAmount.toLocaleString()} ${label.toLowerCase()} to @${selectedUser.username || selectedUser.display_name || 'user'} (${selectedUser.id})? This atomic transaction is logged in the audit ledger.`,
+      confirmLabel: isDeduct ? `Deduct ${parsedAmount.toLocaleString()} Coins` : `Give ${parsedAmount.toLocaleString()} ${label}`,
       onConfirm: async () => {
         if (submitting) return;
         setSubmitting(true);
         setErrorMsg(null);
         try {
-          const res = isCoins
+          const res = isDeduct
+            ? await ownerApi.deductOwnerCoins({
+                userId: selectedUser.id,
+                amount: parsedAmount,
+                reason: reason.trim(),
+                idempotencyKey: currentKey,
+              })
+            : isCoins
             ? await ownerApi.grantOwnerCoins({
                 userId: selectedUser.id,
                 amount: parsedAmount,
@@ -294,7 +328,7 @@ export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
               });
 
           const tx = res.transaction;
-          setLastTx({ ...tx, replayed: res.replayed, username: selectedUser.username });
+          setLastTx({ ...tx, replayed: res.replayed, username: selectedUser.username, isDeduct });
           setSelectedUser((prev) =>
             prev
               ? {
@@ -306,15 +340,17 @@ export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
           );
           setAmountInput('');
           setReason('');
-          setIdempotencyKey(makeIdempotencyKey(isCoins ? 'coin' : 'shard'));
+          setIdempotencyKey(makeIdempotencyKey(isDeduct ? 'coin_deduct' : isCoins ? 'coin' : 'shard'));
           onToast(
             res.replayed
               ? `Duplicate request blocked — transaction already processed.`
+              : isDeduct
+              ? `Deducted ${parsedAmount.toLocaleString()} coins successfully.`
               : `Granted ${parsedAmount.toLocaleString()} ${label.toLowerCase()} successfully.`
           );
           onGranted?.(tx);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : `Failed to grant ${label.toLowerCase()}.`;
+          const msg = err instanceof Error ? err.message : `Failed to process ${label.toLowerCase()} transaction.`;
           if (msg.includes('038_owner_economy_and_shard_plans')) {
             onMigration038Missing();
           }
@@ -328,16 +364,48 @@ export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center gap-2.5">
-        <div className="w-10 h-10 rounded-[16px] bg-white text-black flex items-center justify-center shrink-0">
-          <Icon className="w-5 h-5" />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <div className="w-10 h-10 rounded-[14px] bg-white text-black flex items-center justify-center shrink-0">
+            <Icon className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="font-display text-lg font-bold uppercase">
+              {isDeduct ? 'Deduct Coins' : `Give ${label}`}
+            </h2>
+            <p className="text-xs text-[#DADADA]">
+              Server-authorized atomic balance ledger with duplicate prevention, negative-balance guard, and audit logging.
+            </p>
+          </div>
         </div>
-        <div>
-          <h2 className="font-display text-lg font-bold uppercase">Give {label}</h2>
-          <p className="text-xs text-[#DADADA]">
-            Server-authorized atomic balance credit with duplicate prevention and permanent audit logging.
-          </p>
-        </div>
+        {isCoins && (
+          <div className="flex gap-1.5 p-1 rounded-[12px] bg-[#111111] border border-white/25">
+            <button
+              type="button"
+              onClick={() => {
+                setMode('grant');
+                setErrorMsg(null);
+              }}
+              className={`px-3.5 py-1.5 rounded-[8px] text-xs font-bold uppercase cursor-pointer transition ${
+                mode === 'grant' ? 'bg-white text-black' : 'text-[#BDBDBD] hover:text-white'
+              }`}
+            >
+              Give Coins
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('deduct');
+                setErrorMsg(null);
+              }}
+              className={`px-3.5 py-1.5 rounded-[8px] text-xs font-bold uppercase cursor-pointer transition ${
+                mode === 'deduct' ? 'bg-white text-black' : 'text-[#BDBDBD] hover:text-white'
+              }`}
+            >
+              Deduct Coins
+            </button>
+          </div>
+        )}
       </div>
 
       <form onSubmit={handleRequestConfirm} className={`${OWNER_CARD} space-y-5`}>
@@ -379,21 +447,32 @@ export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
                 }}
                 className="px-3 py-1.5 rounded-[14px] bg-[#111111] border border-white/30 hover:border-white text-[11px] font-mono text-white cursor-pointer"
               >
-                +{preset.toLocaleString()}
+                {isDeduct ? '-' : '+'}{preset.toLocaleString()}
               </button>
             ))}
           </div>
+          {selectedUser && validAmount && (
+            <p className={`text-xs font-mono tabular-nums ${wouldGoNegative ? 'text-[#F87171]' : 'text-[#DADADA]'}`}>
+              Balance preview: {currentSelectedCoins.toLocaleString()} → {projectedBalance.toLocaleString()} {label}
+              {wouldGoNegative ? ' (blocked: cannot go negative)' : ''}
+            </p>
+          )}
         </div>
 
         <div className="space-y-2">
           <label className="text-[11px] font-bold uppercase tracking-wider text-[#DADADA]">
-            Reason (Optional)
+            Reason {isDeduct ? '(Required)' : '(Optional)'}
           </label>
           <input
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             maxLength={300}
-            placeholder={`e.g. Tournament prize, bug compensation, welcome bonus...`}
+            required={isDeduct}
+            placeholder={
+              isDeduct
+                ? 'e.g. Refund reversal, exploit correction, duplicate grant...'
+                : 'e.g. Tournament prize, bug compensation, welcome bonus...'
+            }
             className={OWNER_INPUT}
           />
         </div>
@@ -417,7 +496,7 @@ export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
               setAmountInput('');
               setReason('');
               setErrorMsg(null);
-              setIdempotencyKey(makeIdempotencyKey(isCoins ? 'coin' : 'shard'));
+              setIdempotencyKey(makeIdempotencyKey(isDeduct ? 'coin_deduct' : isCoins ? 'coin' : 'shard'));
             }}
             className={OWNER_BTN_OUTLINE}
           >
@@ -425,11 +504,15 @@ export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
           </button>
           <button
             type="submit"
-            disabled={!selectedUser || !validAmount || submitting}
+            disabled={!selectedUser || !validAmount || wouldGoNegative || submitting}
             className={OWNER_BTN_PRIMARY}
           >
             <Gift className="w-4 h-4" />
-            {submitting ? 'Processing...' : `Confirm Give ${label}`}
+            {submitting
+              ? 'Processing...'
+              : isDeduct
+              ? 'Confirm Deduct Coins'
+              : `Confirm Give ${label}`}
           </button>
         </div>
       </form>
@@ -450,8 +533,13 @@ export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
               <p className="font-bold text-white truncate">@{lastTx.username || 'user'}</p>
             </div>
             <div className={OWNER_INNER}>
-              <p className="text-[10px] uppercase text-[#BDBDBD]">Granted</p>
-              <p className="font-mono font-bold text-white">+{Number(lastTx.amount).toLocaleString()} {label}</p>
+              <p className="text-[10px] uppercase text-[#BDBDBD]">
+                {lastTx.isDeduct ? 'Deducted' : 'Granted'}
+              </p>
+              <p className="font-mono font-bold text-white">
+                {lastTx.isDeduct ? '-' : '+'}
+                {Math.abs(Number(lastTx.amount)).toLocaleString()} {label}
+              </p>
             </div>
             <div className={OWNER_INNER}>
               <p className="text-[10px] uppercase text-[#BDBDBD]">Before</p>
@@ -470,6 +558,80 @@ export const OwnerCurrencyGrantSection: React.FC<CurrencyGrantSectionProps> = ({
     </div>
   );
 };
+
+export const OwnerCoinReportsCard: React.FC<{
+  report: import('../../types/flick').CoinReportSummary | null;
+  recentTransactions?: Array<Record<string, any>>;
+  loading?: boolean;
+  onRefresh?: () => void;
+}> = ({ report, recentTransactions = [], loading = false, onRefresh }) => (
+  <div className={`${OWNER_CARD} space-y-4`}>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h3 className="font-display text-sm font-bold uppercase text-white">Coin Transaction Reports</h3>
+        <p className="text-[11px] text-[#BDBDBD]">
+          Live ledger totals across circulation, rewards, shop purchases, admin grants, and admin deductions.
+        </p>
+      </div>
+      {onRefresh && (
+        <button type="button" onClick={onRefresh} disabled={loading} className={OWNER_BTN_OUTLINE}>
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh Report
+        </button>
+      )}
+    </div>
+    {!report ? (
+      <p className="text-xs text-[#DADADA]">Coin report loading or unavailable.</p>
+    ) : (
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+        {[
+          { label: 'Circulation', value: report.totalCirculation },
+          { label: 'Total Credits', value: report.creditsTotal },
+          { label: 'Total Debits', value: report.debitsTotal },
+          { label: 'Transactions', value: report.transactionsCount },
+          { label: 'Admin Grants', value: report.adminGrantsTotal },
+          { label: 'Admin Deducts', value: report.adminDeductsTotal },
+          { label: 'Rewards Earned', value: report.rewardsTotal },
+          { label: 'Purchases Spent', value: report.purchasesTotal },
+        ].map((kpi) => (
+          <div key={kpi.label} className={OWNER_INNER}>
+            <p className="text-[10px] uppercase text-[#BDBDBD]">{kpi.label}</p>
+            <p className="font-mono-tabular text-base font-bold text-white mt-0.5">
+              {Number(kpi.value ?? 0).toLocaleString()}
+            </p>
+          </div>
+        ))}
+      </div>
+    )}
+    {recentTransactions.length > 0 && (
+      <div className="space-y-1.5 pt-2 border-t border-white/15">
+        <p className="text-[10px] font-bold uppercase text-[#BDBDBD]">Recent Coin Ledger Events</p>
+        <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+          {recentTransactions.slice(0, 15).map((tx, idx) => {
+            const amt = Number(tx.amount ?? 0);
+            return (
+              <div
+                key={String(tx.id ?? idx)}
+                className={`${OWNER_INNER} flex items-center justify-between gap-2 text-xs`}
+              >
+                <div className="min-w-0">
+                  <p className="font-semibold text-white truncate">
+                    {tx.reason || tx.tx_type || 'transaction'}
+                  </p>
+                  <p className="font-mono text-[10px] text-[#BDBDBD] truncate">
+                    {tx.tx_type} · {formatDate(tx.created_at)}
+                  </p>
+                </div>
+                <span className={`font-mono-tabular font-bold shrink-0 ${amt >= 0 ? 'text-[#22C55E]' : 'text-[#F87171]'}`}>
+                  {amt >= 0 ? `+${amt.toLocaleString()}` : amt.toLocaleString()} C
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    )}
+  </div>
+);
 
 interface ShardPlansSectionProps {
   onConfirmDialog: (payload: ConfirmDialogPayload) => void;

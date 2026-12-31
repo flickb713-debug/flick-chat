@@ -23,6 +23,8 @@ import {
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { ProfileEffectOverlay } from './ProfileEffectOverlay';
+import { ProfileTagBadge } from './ProfileTagBadge';
+import { StaffTeamBadge } from './RoleBadge';
 import { BrandLogo } from './BrandLogo';
 import { CreateCommunityWizard } from './CreateCommunityWizard';
 import {
@@ -489,7 +491,15 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({
                           />
                         </div>
                         <div className="min-w-0 pt-3">
-                          <p className="text-sm font-semibold text-white truncate">{player.display_name}</p>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <p className="text-sm font-semibold text-white truncate">{player.display_name}</p>
+                            <StaffTeamBadge
+                              isStaff={player.is_staff}
+                              label={player.staff_badge_label}
+                              compact
+                            />
+                            <ProfileTagBadge profile={player} compact />
+                          </div>
                           <p className="text-xs font-mono-tabular text-[#9E9EA8] truncate">
                             {player.username ? `@${player.username} · ` : ''}
                             <span className={effectiveStatus === 'online' ? 'text-[#10B981]' : 'text-[#71717A]'}>
@@ -692,7 +702,15 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({
                           />
                         </div>
                         <div className="min-w-0 pt-2">
-                          <p className="text-sm font-semibold text-white truncate">{player.display_name}</p>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <p className="text-sm font-semibold text-white truncate">{player.display_name}</p>
+                            <StaffTeamBadge
+                              isStaff={player.is_staff}
+                              label={player.staff_badge_label}
+                              compact
+                            />
+                            <ProfileTagBadge profile={player} compact />
+                          </div>
                           <p className="text-xs font-mono-tabular text-[#9E9EA8] truncate">
                             {player.username ? `@${player.username} · ` : ''}
                             <span className={effectiveStatus === 'online' ? 'text-[#10B981]' : 'text-[#71717A]'}>
@@ -820,9 +838,16 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
                   decorationId={profile.equipped_decoration_id}
                 />
                 <div className="min-w-0">
-                  <h4 className="font-display text-xl font-bold text-white truncate">
-                    {profile.display_name}
-                  </h4>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h4 className="font-display text-xl font-bold text-white truncate">
+                      {profile.display_name}
+                    </h4>
+                    <StaffTeamBadge
+                      isStaff={profile.is_staff}
+                      label={profile.staff_badge_label}
+                    />
+                    <ProfileTagBadge profile={profile} />
+                  </div>
                   {profile.username && (
                     <button
                       type="button"
@@ -1245,12 +1270,6 @@ export const JoinGroupModal: React.FC<JoinGroupModalProps> = ({
     </ModalShell>
   );
 };
-
-export {
-  GroupSettingsModal,
-  type GroupSettingsModalProps,
-  type GroupSettingsSectionId,
-} from './GroupSettingsModal';
 
 interface DiscoverCreateModalProps {
   open: boolean;
