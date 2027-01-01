@@ -275,18 +275,52 @@ jobs:
           fi
 
           KEYSTORE_PATH="$RUNNER_TEMP/flick-release.jks"
-          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"; then
-            echo "::error::ANDROID_KEYSTORE_BASE64 secret is not valid base64 data."
-            exit 1
-          fi
+          KEYSTORE_PATH="$KEYSTORE_PATH" node -e '
+            const fs = require("fs");
+            let raw = process.env.ANDROID_KEYSTORE_BASE64 || "";
+            raw = raw.replace(/[\uFEFF\u200B-\u200D\u2060\u0000]/g, "").trim();
+            if ((raw.startsWith("\"") && raw.endsWith("\"")) || (raw.startsWith("\x27") && raw.endsWith("\x27"))) {
+              raw = raw.slice(1, -1).trim();
+            }
+            raw = raw.replace(/-----BEGIN[^-]*-----/g, "").replace(/-----END[^-]*-----/g, "");
+            raw = raw.replace(/^data:[^;]+;base64,/i, "");
+            raw = raw.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+            const mod = raw.length % 4;
+            if (mod === 2) raw += "==";
+            else if (mod === 3) raw += "=";
+            else if (mod === 1) {
+              console.error("::error::ANDROID_KEYSTORE_BASE64 is truncated (invalid base64 length). Re-encode your .jks file with: base64 -w 0 flick-release.jks");
+              process.exit(1);
+            }
+            if (!raw || !/^[A-Za-z0-9+/]+=*$/.test(raw)) {
+              const bad = Array.from(new Set(raw.replace(/[A-Za-z0-9+/=]/g, "").split(""))).slice(0, 8).join(" ");
+              console.error("::error::ANDROID_KEYSTORE_BASE64 contains invalid non-base64 characters (" + (bad || "unknown") + "). Re-encode your .jks file with: base64 -w 0 flick-release.jks");
+              process.exit(1);
+            }
+            const buf = Buffer.from(raw, "base64");
+            if (buf.length < 64) {
+              console.error("::error::ANDROID_KEYSTORE_BASE64 decoded to only " + buf.length + " bytes (expected a valid .jks or .p12 keystore).");
+              process.exit(1);
+            }
+            const magic = buf.subarray(0, 4).toString("hex");
+            const isJks = magic === "feedfeed" || magic === "cececece";
+            const isPkcs12 = buf[0] === 0x30;
+            if (!isJks && !isPkcs12) {
+              console.error("::error::ANDROID_KEYSTORE_BASE64 decoded (" + buf.length + " bytes) but is not a valid JKS or PKCS12 keystore file (header=0x" + magic + "). Re-encode your .jks file directly with: base64 -w 0 flick-release.jks");
+              process.exit(1);
+            }
+            fs.writeFileSync(process.env.KEYSTORE_PATH, buf, { mode: 0o600 });
+            console.log("Decoded release keystore cleanly (" + buf.length + " bytes, format=" + (isJks ? "JKS" : "PKCS12") + ").");
+          '
           chmod 600 "$KEYSTORE_PATH"
           if [ ! -s "$KEYSTORE_PATH" ]; then
             echo "::error::Decoded release keystore file is empty."
             exit 1
           fi
           # Verify keystore integrity, store password, and alias before Gradle runs
-          if ! keytool -list -keystore "$KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
-            echo "::error::Release keystore verification failed: check ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS secrets match your .jks keystore."
+          if ! KEYTOOL_ERR="$(keytool -list -keystore "$KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" 2>&1 >/dev/null)"; then
+            ERR_LINE="$(printf '%s' "$KEYTOOL_ERR" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')"
+            echo "::error::Release keystore verification failed (${ERR_LINE:-wrong password or alias}). Check ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS secrets."
             exit 1
           fi
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
