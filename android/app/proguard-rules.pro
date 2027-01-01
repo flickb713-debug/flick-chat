@@ -1,10 +1,11 @@
 # Add project specific ProGuard rules here.
 # Keep reflection metadata required by Capacitor plugins, Credential Manager, and R8 release builds.
 
--keepattributes Signature,InnerClasses,EnclosingMethod
+-keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
 
+-keep @interface com.getcapacitor.** { *; }
 -keep class com.flickchat.app.**Plugin { *; }
 -keepclassmembers class com.flickchat.app.**Plugin {
     @com.getcapacitor.PluginMethod <methods>;
