@@ -124,14 +124,11 @@ jobs:
 
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
-          if [ -d "$SDK_ROOT/platforms/android-37.2" ] && [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
-            ln -s "$SDK_ROOT/platforms/android-37.2" "$SDK_ROOT/platforms/android-37"
-          fi
 
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "$SDK_ROOT/build-tools/37.0.0" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/build-tools/36.0.0" >> "$GITHUB_PATH"
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
       - name: Clean Stale APK Outputs
@@ -162,7 +159,7 @@ jobs:
           rm -rf android/app/build/outputs/apk/
           unzip -tq debug-apk/Flick-chat.apk
 
-          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/37.0.0"
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/36.0.0"
           echo "=== zipalign verification ==="
           "$BUILD_TOOLS/zipalign" -c 4 debug-apk/Flick-chat.apk
 
