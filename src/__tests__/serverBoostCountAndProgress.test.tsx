@@ -450,8 +450,8 @@ describe('Server Boost Backend Routes & State Synchronization', () => {
           tier: 'shards',
           billing_cycle: 'yearly',
           status: 'active',
-          started_at: '2026-01-01T00:00:00Z',
-          expires_at: '2027-01-01T00:00:00Z',
+          started_at: new Date(Date.now() - 10 * 86_400_000).toISOString(),
+          expires_at: new Date(Date.now() + 180 * 86_400_000).toISOString(),
         },
       ],
     });

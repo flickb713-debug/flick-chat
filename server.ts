@@ -29,6 +29,8 @@ import { createAppInfoRouter, createContentAndBadgesRouter } from './server/cont
 import { apkIntegrityMiddleware } from './server/integrityMiddleware.ts';
 import { createGeminiRouter } from './server/geminiRouter.ts';
 import { createPollsRouter } from './server/pollsRouter.ts';
+import { createFestivalRouter } from './server/festivalRouter.ts';
+import { createOfficialBoardPublicRouter } from './server/officialBoardRouter.ts';
 
 export interface VerifiedFirebaseUser {
   uid: string;
@@ -57,7 +59,9 @@ function loadDefaultFirebaseProjectId(): string {
 }
 
 const FIREBASE_PROJECT_ID =
-  process.env.FIREBASE_PROJECT_ID?.trim() || loadDefaultFirebaseProjectId();
+  process.env.FIREBASE_PROJECT_ID?.trim() ||
+  process.env.VITE_FIREBASE_PROJECT_ID?.trim() ||
+  loadDefaultFirebaseProjectId();
 
 const DEFAULT_PRIME_FLICK_OWNER_EMAIL = 'flickblaze7@gmail.com';
 
@@ -136,7 +140,7 @@ function parseServiceAccountFromEnv(): Record<string, string> | null {
           return {
             ...(parsed as Record<string, string>),
             client_email: clientEmail,
-            private_key: rawPrivateKey.replace(/\\n/g, '\n'),
+            private_key: rawPrivateKey.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\r\n/g, '\n').trim(),
           };
         }
         adminCredentialLoadError =
@@ -154,7 +158,12 @@ function parseServiceAccountFromEnv(): Record<string, string> | null {
     return {
       project_id: FIREBASE_PROJECT_ID,
       client_email: clientEmail,
-      private_key: rawPrivateKey.replace(/^["']|["']$/g, '').replace(/\\n/g, '\n'),
+      private_key: rawPrivateKey
+        .replace(/^["']|["']$/g, '')
+        .replace(/\\r\\n/g, '\n')
+        .replace(/\\n/g, '\n')
+        .replace(/\r\n/g, '\n')
+        .trim(),
     };
   }
 
@@ -166,6 +175,14 @@ export function ensureFirebaseAdmin(): {
   hasCredential: boolean;
   error: string | null;
 } {
+  if (getAdminApps().length > 0 && adminCredentialLoaded) {
+    return {
+      ready: true,
+      hasCredential: true,
+      error: null,
+    };
+  }
+
   if (getAdminApps().length > 0) {
     return {
       ready: true,
@@ -177,14 +194,23 @@ export function ensureFirebaseAdmin(): {
   adminCredentialLoadError = null;
   const parsedAccount = parseServiceAccountFromEnv();
   if (parsedAccount) {
+    const resolvedProjectId = parsedAccount.project_id?.trim() || FIREBASE_PROJECT_ID;
     try {
       initializeAdminApp({
         credential: cert(parsedAccount),
-        projectId: parsedAccount.project_id || FIREBASE_PROJECT_ID,
+        projectId: resolvedProjectId,
       });
       adminCredentialLoaded = true;
       return { ready: true, hasCredential: true, error: null };
     } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code ?? '')
+          : '';
+      if (code === 'app/duplicate-app') {
+        adminCredentialLoaded = true;
+        return { ready: true, hasCredential: true, error: null };
+      }
       adminCredentialLoadError =
         err instanceof Error
           ? `Failed to initialize Firebase Admin credential: ${err.message}`
@@ -195,9 +221,19 @@ export function ensureFirebaseAdmin(): {
       'FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY) is not set.';
   }
 
-  initializeAdminApp({
-    projectId: FIREBASE_PROJECT_ID,
-  });
+  try {
+    initializeAdminApp({
+      projectId: FIREBASE_PROJECT_ID,
+    });
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    if (code !== 'app/duplicate-app') {
+      throw err;
+    }
+  }
   adminCredentialLoaded = false;
   return { ready: true, hasCredential: false, error: adminCredentialLoadError };
 }
@@ -282,13 +318,65 @@ export async function backfillFirebaseAuthenticatedRoleClaims(
   return summary;
 }
 
+const REVOCATION_CHECK_INFRA_ERROR_CODES = new Set([
+  'auth/insufficient-permission',
+  'auth/internal-error',
+  'auth/network-request-failed',
+  'auth/invalid-credential',
+  'app/invalid-credential',
+]);
+
 export async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseUser> {
-  if (!idToken || idToken.length > 8192) {
+  const cleanToken = typeof idToken === 'string' ? idToken.trim() : '';
+  if (!cleanToken || cleanToken.length > 8192) {
     throw new Error('Missing or malformed Firebase ID token.');
   }
 
+  const parts = cleanToken.split('.');
+  if (parts.length !== 3 || parts.some((segment) => segment.length === 0)) {
+    throw new Error('Malformed Firebase ID token.');
+  }
+
   const { hasCredential } = ensureFirebaseAdmin();
-  const decoded = await getAdminAuth().verifyIdToken(idToken, hasCredential);
+  const adminAuth = getAdminAuth();
+  let decoded: Awaited<ReturnType<typeof adminAuth.verifyIdToken>>;
+  try {
+    decoded = await adminAuth.verifyIdToken(cleanToken, hasCredential);
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    const message = err instanceof Error ? err.message : '';
+
+    // Never bypass real token rejection (revoked, expired, disabled, wrong signature/aud/iss)
+    const isRevocationInfraFailure =
+      hasCredential &&
+      (REVOCATION_CHECK_INFRA_ERROR_CODES.has(code) ||
+        /insufficient permission|unable to detect a project id|failed to determine project id|error fetching access token|service account|iam/i.test(
+          message
+        ));
+
+    if (!isRevocationInfraFailure) {
+      if (code === 'auth/id-token-expired') {
+        throw new Error('Firebase ID token has expired. Please refresh your session.');
+      }
+      if (code === 'auth/id-token-revoked') {
+        throw new Error('Firebase ID token has been revoked. Please sign in again.');
+      }
+      if (code === 'auth/user-disabled') {
+        throw new Error('This Firebase account has been disabled.');
+      }
+      throw err;
+    }
+
+    console.warn(
+      `[FLICK Auth] Revocation lookup unavailable (${code || 'infra_error'}); falling back to strict cryptographic JWT verification.`
+    );
+    // Still strictly verifies RS256 signature against Google public keys, aud, iss, sub, iat, and exp.
+    decoded = await adminAuth.verifyIdToken(cleanToken, false);
+  }
+
   const uid = typeof decoded.uid === 'string' ? decoded.uid.trim() : '';
   if (!uid || uid.length > 128) {
     throw new Error('Firebase token subject (uid) is invalid.');
@@ -3388,6 +3476,165 @@ export function createApiRouter(
     }
   });
 
+  // Verified, user-scoped notifications CRUD (keeps public.notifications revoked from anon)
+  router.get('/notifications', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const supabaseAdmin = resolveSupabaseAdmin();
+      if (!supabaseAdmin || !req.firebaseUser) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const { data: profile, error: profErr } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', req.firebaseUser.uid)
+        .maybeSingle();
+      if (profErr || !profile) {
+        res.status(404).json({ error: 'Authenticated profile not found.' });
+        return;
+      }
+
+      const { data, error } = await supabaseAdmin
+        .from('notifications')
+        .select('*')
+        .eq('user_id', profile.id)
+        .order('created_at', { ascending: false })
+        .limit(60);
+      if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+      }
+
+      const rows = (data ?? []) as Array<Record<string, any>>;
+      const actorIds = Array.from(
+        new Set(rows.map((r) => (typeof r.actor_id === 'string' ? r.actor_id : '')).filter(Boolean))
+      );
+      const actorMap = new Map<string, Record<string, any>>();
+      if (actorIds.length > 0) {
+        const { data: actors } = await supabaseAdmin
+          .from('profiles')
+          .select('id, flick_id, username, display_name, avatar_url, banner_url, bio, status, show_online_status, last_seen_at, created_at')
+          .in('id', actorIds);
+        for (const a of actors ?? []) {
+          actorMap.set(String((a as Record<string, any>).id), a as Record<string, any>);
+        }
+      }
+
+      res.json({
+        notifications: rows.map((r) => ({
+          ...r,
+          actor: r.actor_id ? actorMap.get(String(r.actor_id)) : undefined,
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load notifications.',
+      });
+    }
+  });
+
+  router.patch('/notifications/:id/read', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const supabaseAdmin = resolveSupabaseAdmin();
+      if (!supabaseAdmin || !req.firebaseUser) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const notificationId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+      if (!notificationId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(notificationId)) {
+        res.status(400).json({ error: 'Valid notification ID is required.' });
+        return;
+      }
+      const { data: profile } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', req.firebaseUser.uid)
+        .maybeSingle();
+      if (!profile) {
+        res.status(404).json({ error: 'Authenticated profile not found.' });
+        return;
+      }
+      const { error } = await supabaseAdmin
+        .from('notifications')
+        .update({ is_read: true })
+        .eq('id', notificationId)
+        .eq('user_id', profile.id);
+      if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to update notification.',
+      });
+    }
+  });
+
+  router.post('/notifications/read-all', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const supabaseAdmin = resolveSupabaseAdmin();
+      if (!supabaseAdmin || !req.firebaseUser) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const { data: profile } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', req.firebaseUser.uid)
+        .maybeSingle();
+      if (!profile) {
+        res.status(404).json({ error: 'Authenticated profile not found.' });
+        return;
+      }
+      const { error } = await supabaseAdmin
+        .from('notifications')
+        .update({ is_read: true })
+        .eq('user_id', profile.id);
+      if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to mark notifications read.',
+      });
+    }
+  });
+
+  router.delete('/notifications', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const supabaseAdmin = resolveSupabaseAdmin();
+      if (!supabaseAdmin || !req.firebaseUser) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const { data: profile } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .eq('firebase_uid', req.firebaseUser.uid)
+        .maybeSingle();
+      if (!profile) {
+        res.status(404).json({ error: 'Authenticated profile not found.' });
+        return;
+      }
+      const { error } = await supabaseAdmin
+        .from('notifications')
+        .delete()
+        .eq('user_id', profile.id);
+      if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to clear notifications.',
+      });
+    }
+  });
+
   // Friend request event push dispatcher (sent, accepted, rejected, cancelled)
   router.post('/notifications/friend-request', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
     try {
@@ -3601,6 +3848,23 @@ export function createApiRouter(
     })
   );
 
+  router.use(
+    '/festival',
+    createFestivalRouter({
+      authMiddleware,
+      resolveSupabaseAdmin,
+      isVerifiedPlatformAdmin: isVerifiedPrimeFlickOwner,
+    })
+  );
+
+  router.use(
+    '/official-board',
+    createOfficialBoardPublicRouter({
+      resolveSupabaseAdmin,
+      authMiddleware,
+    })
+  );
+
   router.get('/app-status', async (_req: Request, res: Response) => {
     try {
       const supabaseAdmin = resolveSupabaseAdmin();
@@ -3725,7 +3989,12 @@ async function runStartupLiveAuthVerification(): Promise<void> {
     status.existingUserPreservedCustomClaims = list.users.length > 0 ? allHaveAuthenticatedRole : null;
 
     const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-    const supabaseAnonKey = (process.env.VITE_SUPABASE_ANON_KEY || '').trim();
+    const supabaseAnonKey = (
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_PUBLISHABLE_KEY ||
+      ''
+    ).trim();
 
     if (supabaseUrl && supabaseAnonKey) {
       const anonClient = createClient(supabaseUrl, supabaseAnonKey, {

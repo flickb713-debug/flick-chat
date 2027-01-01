@@ -22,7 +22,7 @@ describe('Server Boost Navigation & Performance Optimizations', () => {
 
   it('keeps lazy-loaded screens and loadWorkspaceData contract in App.tsx', () => {
     const appTsx = fs.readFileSync(path.join(ROOT, 'src/App.tsx'), 'utf8');
-    expect(appTsx).toContain('await loadWorkspaceData(sessionUserId);');
+    expect(appTsx).toMatch(/(?:await|void)\s+loadWorkspaceData\(sessionUserId\);/);
     expect(appTsx).toContain('const GroupSettingsModal = lazyWithRetry');
     expect(appTsx).toContain('const ServerBoostsScreen = lazyWithRetry');
     expect(appTsx).toContain('boostScreenGroupId');

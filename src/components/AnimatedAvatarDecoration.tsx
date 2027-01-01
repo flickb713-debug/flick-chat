@@ -1,6 +1,17 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { isSafeMediaUrl } from '../lib/validation';
 import type { UserStatus } from '../types/flick';
+import ny2027GoldenFireworksUrl from '../assets/images/ny2027_golden_fireworks_frame_1798795113073.jpg';
+import ny2027DiamondBlueUrl from '../assets/images/ny2027_diamond_blue_frame_1798795114852.jpg';
+import ny2027PurpleGalaxyUrl from '../assets/images/ny2027_purple_galaxy_frame_1798795115033.jpg';
+import ny2027RoyalCrownUrl from '../assets/images/ny2027_royal_crown_frame_1798795116692.jpg';
+
+const NEW_YEAR_2027_FRAME_URLS: Record<string, string> = {
+  ny2027_golden_fireworks: ny2027GoldenFireworksUrl,
+  ny2027_diamond_blue: ny2027DiamondBlueUrl,
+  ny2027_purple_galaxy: ny2027PurpleGalaxyUrl,
+  ny2027_royal_crown: ny2027RoyalCrownUrl,
+};
 
 export type AvatarSizeToken = 'xs' | 'sm' | 'md' | 'lg' | 'xl' | '2xl' | 'hero';
 
@@ -35,7 +46,11 @@ type DecorationIdKey =
   | 'divine_crown'
   | 'galaxy_soul'
   | 'dragon_spirit'
-  | 'cyber_phantom';
+  | 'cyber_phantom'
+  | 'ny2027_golden_fireworks'
+  | 'ny2027_diamond_blue'
+  | 'ny2027_purple_galaxy'
+  | 'ny2027_royal_crown';
 
 export interface DecorationFrameConfig {
   id: DecorationIdKey;
@@ -359,6 +374,86 @@ export const DECORATION_FRAME_MAP: Record<DecorationIdKey, DecorationFrameConfig
     glowColor: 'rgba(110,235,255,0.42)',
     animClass: 'fc-dec-anim-cyber',
     motionClass: 'fc-dec-motion-cyber',
+  },
+  ny2027_golden_fireworks: {
+    id: 'ny2027_golden_fireworks',
+    imageUrl: ny2027GoldenFireworksUrl,
+    label: 'Golden Fireworks 2027',
+    overlayScale: 1.72,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 58,
+    visualExtentRatio: 0.94,
+    effectHeadroom: 1.08,
+    rotationDeg: 0,
+    zIndex: 14,
+    opacity: 1,
+    animSpeed: '10s',
+    animIntensity: 1,
+    cropMode: 'contain',
+    glowColor: 'rgba(250,204,21,0.48)',
+    animClass: 'fc-dec-anim-ny2027-gold',
+    motionClass: 'fc-dec-motion-ny2027-gold',
+  },
+  ny2027_diamond_blue: {
+    id: 'ny2027_diamond_blue',
+    imageUrl: ny2027DiamondBlueUrl,
+    label: 'Diamond Blue 2027',
+    overlayScale: 1.72,
+    offsetXPct: 0,
+    offsetYPct: -1,
+    innerCutoutPct: 58,
+    visualExtentRatio: 0.94,
+    effectHeadroom: 1.08,
+    rotationDeg: 0,
+    zIndex: 14,
+    opacity: 1,
+    animSpeed: '9s',
+    animIntensity: 1,
+    cropMode: 'contain',
+    glowColor: 'rgba(56,189,248,0.48)',
+    animClass: 'fc-dec-anim-ny2027-diamond',
+    motionClass: 'fc-dec-motion-ny2027-diamond',
+  },
+  ny2027_purple_galaxy: {
+    id: 'ny2027_purple_galaxy',
+    imageUrl: ny2027PurpleGalaxyUrl,
+    label: 'Purple Galaxy 2027',
+    overlayScale: 1.74,
+    offsetXPct: 0,
+    offsetYPct: 0,
+    innerCutoutPct: 58,
+    visualExtentRatio: 0.95,
+    effectHeadroom: 1.08,
+    rotationDeg: 0,
+    zIndex: 14,
+    opacity: 1,
+    animSpeed: '12s',
+    animIntensity: 1,
+    cropMode: 'contain',
+    glowColor: 'rgba(168,85,247,0.52)',
+    animClass: 'fc-dec-anim-ny2027-galaxy',
+    motionClass: 'fc-dec-motion-ny2027-galaxy',
+  },
+  ny2027_royal_crown: {
+    id: 'ny2027_royal_crown',
+    imageUrl: ny2027RoyalCrownUrl,
+    label: 'Royal Golden Crown 2027',
+    overlayScale: 1.76,
+    offsetXPct: 0,
+    offsetYPct: -2.5,
+    innerCutoutPct: 56,
+    visualExtentRatio: 0.95,
+    effectHeadroom: 1.09,
+    rotationDeg: 0,
+    zIndex: 15,
+    opacity: 1,
+    animSpeed: '9.5s',
+    animIntensity: 1,
+    cropMode: 'contain',
+    glowColor: 'rgba(253,224,71,0.52)',
+    animClass: 'fc-dec-anim-ny2027-crown',
+    motionClass: 'fc-dec-motion-ny2027-crown',
   },
 };
 
@@ -877,9 +972,165 @@ const DecorationAmbientLayer: React.FC<{
         </span>
       );
 
+    case 'ny2027_golden_fireworks':
+      return (
+        <>
+          <span
+            className="fc-ny-twinkle absolute rounded-full bg-amber-200"
+            style={{ top: '8%', left: '18%', width: 6, height: 6, boxShadow: '0 0 10px #FACC15' }}
+          />
+          <span
+            className="fc-ny-twinkle absolute rounded-full bg-yellow-100"
+            style={{ top: '12%', right: '16%', width: 7, height: 7, boxShadow: '0 0 12px #F59E0B', animationDelay: '0.6s' }}
+          />
+          <span
+            className="fc-ny-ember absolute rounded-full bg-amber-300"
+            style={{ bottom: '12%', left: '14%', width: 5, height: 5, boxShadow: '0 0 8px #F59E0B', ['--nx' as string]: '-6px' }}
+          />
+          <span
+            className="fc-ny-ember absolute rounded-full bg-yellow-200"
+            style={{ bottom: '14%', right: '14%', width: 5, height: 5, boxShadow: '0 0 8px #FDE047', ['--nx' as string]: '6px', animationDelay: '0.9s' }}
+          />
+        </>
+      );
+
+    case 'ny2027_diamond_blue':
+      return (
+        <>
+          <span
+            className="fc-ny-twinkle absolute rotate-45 bg-sky-200"
+            style={{ top: '10%', left: '18%', width: 6, height: 6, boxShadow: '0 0 12px #38BDF8' }}
+          />
+          <span
+            className="fc-ny-twinkle absolute rotate-45 bg-white"
+            style={{ bottom: '12%', right: '16%', width: 7, height: 7, boxShadow: '0 0 14px #60A5FA', animationDelay: '0.7s' }}
+          />
+          <span
+            className="fc-ny-twinkle absolute rotate-45 bg-cyan-200"
+            style={{ top: '48%', right: '5%', width: 5, height: 5, boxShadow: '0 0 10px #22D3EE', animationDelay: '1.2s' }}
+          />
+        </>
+      );
+
+    case 'ny2027_purple_galaxy':
+      return (
+        <>
+          <span
+            className="fc-ny-twinkle absolute rounded-full bg-fuchsia-300"
+            style={{ top: '12%', left: '16%', width: 6, height: 6, boxShadow: '0 0 12px #E879F9' }}
+          />
+          <span
+            className="fc-ny-twinkle absolute rounded-full bg-cyan-200"
+            style={{ top: '20%', right: '12%', width: 5, height: 5, boxShadow: '0 0 10px #38BDF8', animationDelay: '0.5s' }}
+          />
+          <span
+            className="fc-ny-twinkle absolute rounded-full bg-purple-200"
+            style={{ bottom: '12%', left: '22%', width: 6, height: 6, boxShadow: '0 0 12px #A855F7', animationDelay: '1.1s' }}
+          />
+        </>
+      );
+
+    case 'ny2027_royal_crown':
+      return (
+        <>
+          <span
+            className="fc-ny-twinkle absolute rounded-full bg-yellow-100"
+            style={{ top: '6%', left: '48%', width: 6, height: 6, boxShadow: '0 0 14px #FACC15' }}
+          />
+          <span
+            className="fc-ny-twinkle absolute rounded-full bg-amber-200"
+            style={{ top: '20%', left: '14%', width: 5, height: 5, boxShadow: '0 0 10px #FACC15', animationDelay: '0.6s' }}
+          />
+          <span
+            className="fc-ny-twinkle absolute rounded-full bg-amber-200"
+            style={{ top: '20%', right: '14%', width: 5, height: 5, boxShadow: '0 0 10px #FACC15', animationDelay: '1.2s' }}
+          />
+        </>
+      );
+
     default:
       return null;
   }
+};
+
+const NEW_YEAR_SVG_IDS = new Set<string>([
+  'ny2027_golden_fireworks',
+  'ny2027_diamond_blue',
+  'ny2027_purple_galaxy',
+  'ny2027_royal_crown',
+]);
+
+const NewYear3DFrameSvg: React.FC<{ id: DecorationIdKey; shape: 'circle' | 'rounded' }> = ({
+  id,
+  shape,
+}) => {
+  const uid = useId().replace(/:/g, '');
+  const imgUrl = NEW_YEAR_2027_FRAME_URLS[id];
+  const isRounded = shape === 'rounded';
+
+  const sheenColor =
+    id === 'ny2027_diamond_blue'
+      ? '#BAE6FD'
+      : id === 'ny2027_purple_galaxy'
+      ? '#E879F9'
+      : '#FEF08A';
+
+  const ringMask = isRounded
+    ? 'radial-gradient(closest-side circle, transparent 0% 42%, black 56% 96%, transparent 100%)'
+    : 'radial-gradient(closest-side circle, transparent 0% 48%, black 58% 96%, transparent 100%)';
+
+  return (
+    <div className="relative w-full h-full pointer-events-none select-none flex items-center justify-center">
+      {imgUrl && (
+        <img
+          src={imgUrl}
+          alt=""
+          aria-hidden="true"
+          decoding="async"
+          draggable={false}
+          className="w-full h-full object-contain pointer-events-none select-none mix-blend-screen"
+          style={{
+            WebkitMaskImage: ringMask,
+            maskImage: ringMask,
+          }}
+        />
+      )}
+      {/* Subtle optical specular glint sweep around the photorealistic 3D frame */}
+      <svg
+        viewBox="0 0 200 200"
+        className="absolute inset-0 w-full h-full pointer-events-none select-none opacity-65"
+        fill="none"
+      >
+        <defs>
+          <linearGradient id={`nySheen-${uid}`} x1="0" y1="0" x2="200" y2="200" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor={sheenColor} stopOpacity="0.85" />
+            <stop offset="42%" stopColor="#FFFFFF" stopOpacity="0" />
+            <stop offset="68%" stopColor={sheenColor} stopOpacity="0.55" />
+            <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+        {isRounded ? (
+          <rect
+            x="28"
+            y="28"
+            width="144"
+            height="144"
+            rx="34"
+            stroke={`url(#nySheen-${uid})`}
+            strokeWidth="1.6"
+          />
+        ) : (
+          <circle
+            cx="100"
+            cy="100"
+            r="64"
+            stroke={`url(#nySheen-${uid})`}
+            strokeWidth="1.4"
+          />
+        )}
+      </svg>
+    </div>
+  );
 };
 
 const loadedDecoratedAvatarCache = new Set<string>();
@@ -889,7 +1140,7 @@ const preloadedDecorationIds = new Set<string>();
 const preloadedAvatarUrlCache = new Set<string>();
 
 export function getAllDecorationIds(): string[] {
-  return Object.keys(DECORATION_FRAME_MAP);
+  return Object.keys(DECORATION_FRAME_MAP).filter((id) => !id.startsWith('ny2027_'));
 }
 
 export function warmAvatarUrls(urls: Array<string | null | undefined>, maxItems = 32): void {
@@ -1103,7 +1354,7 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
         </div>
       )}
 
-      {frameConfig && frameSrc && (
+      {frameConfig && (NEW_YEAR_SVG_IDS.has(frameConfig.id) || frameSrc) && (
         <div
           aria-hidden="true"
           data-decoration-id={normalizedDecId}
@@ -1126,35 +1377,47 @@ export const AnimatedAvatarDecoration: React.FC<AnimatedAvatarDecorationProps> =
               transform: `translate(${frameConfig.offsetXPct}%, ${frameConfig.offsetYPct}%) rotate(${frameConfig.rotationDeg ?? 0}deg)`,
             }}
           >
-            <img
-              ref={frameImgRef}
-              src={frameSrc}
-              alt=""
-              loading={px >= 64 ? 'eager' : 'lazy'}
-              fetchPriority={px >= 72 ? 'high' : 'auto'}
-              decoding="async"
-              draggable={false}
-              referrerPolicy="no-referrer"
-              onLoad={() => {
-                loadedDecorationFrameCache.add(frameSrc);
-                setFrameLoaded(true);
-              }}
-              onError={() => {
-                if (frameConfig.fallbackUrl && frameSrc !== frameConfig.fallbackUrl) {
-                  setFrameSrc(frameConfig.fallbackUrl);
+            {NEW_YEAR_SVG_IDS.has(frameConfig.id) ? (
+              <div
+                className={`w-full h-full pointer-events-none select-none ${frameConfig.motionClass}`}
+                style={{
+                  transformOrigin: 'center center',
+                  animationDuration: frameConfig.animSpeed,
+                }}
+              >
+                <NewYear3DFrameSvg id={frameConfig.id} shape={shape} />
+              </div>
+            ) : (
+              <img
+                ref={frameImgRef}
+                src={frameSrc!}
+                alt=""
+                loading={px >= 64 ? 'eager' : 'lazy'}
+                fetchPriority={px >= 72 ? 'high' : 'auto'}
+                decoding="async"
+                draggable={false}
+                referrerPolicy="no-referrer"
+                onLoad={() => {
+                  if (frameSrc) loadedDecorationFrameCache.add(frameSrc);
                   setFrameLoaded(true);
-                } else {
-                  setFrameSrc('');
-                }
-              }}
-              className={`w-full h-full object-center pointer-events-none select-none transition-opacity duration-200 ${
-                frameConfig.cropMode === 'cover' ? 'object-cover' : 'object-contain'
-              } ${frameLoaded ? 'opacity-100' : 'opacity-90'} ${frameConfig.motionClass}`}
-              style={{
-                transformOrigin: 'center center',
-                animationDuration: frameConfig.animSpeed,
-              }}
-            />
+                }}
+                onError={() => {
+                  if (frameConfig.fallbackUrl && frameSrc !== frameConfig.fallbackUrl) {
+                    setFrameSrc(frameConfig.fallbackUrl);
+                    setFrameLoaded(true);
+                  } else {
+                    setFrameSrc('');
+                  }
+                }}
+                className={`w-full h-full object-center pointer-events-none select-none transition-opacity duration-200 ${
+                  frameConfig.cropMode === 'cover' ? 'object-cover' : 'object-contain'
+                } ${frameLoaded ? 'opacity-100' : 'opacity-90'} ${frameConfig.motionClass}`}
+                style={{
+                  transformOrigin: 'center center',
+                  animationDuration: frameConfig.animSpeed,
+                }}
+              />
+            )}
             {animated && <DecorationAmbientLayer config={frameConfig} />}
           </div>
         </div>

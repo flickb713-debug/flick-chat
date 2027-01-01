@@ -258,24 +258,56 @@ export function clearSupabaseBridgeToken(): void {
 }
 
 export async function getFreshFirebaseIdToken(forceRefresh = false): Promise<string | null> {
-  if (!firebaseAuth) {
+  let activeAuth = firebaseAuth;
+  let activeSlot = '[DEFAULT]';
+  let multiMod: typeof import('./multiAccountAuth') | null = null;
+  try {
+    multiMod = await import('./multiAccountAuth');
+    activeSlot = multiMod.readActiveAccountAppName();
+    activeAuth = multiMod.getActiveFirebaseAuth() ?? firebaseAuth;
+  } catch {
+    activeAuth = firebaseAuth;
+  }
+  if (!activeAuth) {
     return null;
   }
 
-  try {
-    let readyTimer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      firebaseAuth.authStateReady(),
-      new Promise<void>((resolve) => {
-        readyTimer = setTimeout(resolve, 3_000);
-      }),
-    ]);
-    if (readyTimer !== undefined) clearTimeout(readyTimer);
-  } catch {
-    // Continue and inspect currentUser safely
+  const waitReady = async (authObj: NonNullable<typeof firebaseAuth>, ms = 5_000) => {
+    try {
+      let readyTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        authObj.authStateReady(),
+        new Promise<void>((resolve) => {
+          readyTimer = setTimeout(resolve, ms);
+        }),
+      ]);
+      if (readyTimer !== undefined) clearTimeout(readyTimer);
+    } catch {
+      // Continue and inspect currentUser safely
+    }
+  };
+
+  await waitReady(activeAuth, 5_000);
+
+  let fbUser = activeAuth.currentUser;
+  // ONLY recover to [DEFAULT] when the secondary slot is genuinely orphaned (removed from saved accounts).
+  // Never overwrite a valid saved secondary account slot back to [DEFAULT]!
+  if (
+    !fbUser &&
+    firebaseAuth &&
+    activeAuth !== firebaseAuth &&
+    activeSlot !== '[DEFAULT]' &&
+    multiMod &&
+    !multiMod.hasSavedAccountForSlot(activeSlot)
+  ) {
+    await waitReady(firebaseAuth, 3_000);
+    if (firebaseAuth.currentUser) {
+      fbUser = firebaseAuth.currentUser;
+      multiMod.setActiveAccountAppName(multiMod.DEFAULT_ACCOUNT_APP_NAME);
+      multiMod.setActiveAccountUid(firebaseAuth.currentUser.uid);
+    }
   }
 
-  const fbUser = firebaseAuth.currentUser;
   if (!fbUser) {
     bridgeToken = null;
     inFlightForceRefresh = null;

@@ -44,8 +44,19 @@ import { ChangeProfileEffectSheet } from './ChangeProfileEffectSheet';
 import { GiftHistoryModal, GiftHistoryPanel } from './GiftHistoryModal';
 import { NavBoxCard } from './NavBoxCard';
 import { ProfileEffectOverlay } from './ProfileEffectOverlay';
+import {
+  loadProfileEffectDurationSec,
+  saveProfileEffectDurationSec,
+  type ProfileEffectDurationSec,
+} from '../lib/profileEffectPrefs';
 import type { SettingsPageId } from './settings/SettingsSystem';
-import { SwitchAccountModal, saveAccountToStorage, setSwitchAccountHint } from './SwitchAccountModal';
+import {
+  SwitchAccountModal,
+  saveAccountToStorage,
+  setSwitchAccountHint,
+  type SavedAccount,
+} from './SwitchAccountModal';
+import { readActiveAccountAppName } from '../lib/multiAccountAuth';
 import type { ShopSubView } from './ShopView';
 import { FullViewSkeleton } from './Skeletons';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
@@ -64,6 +75,10 @@ import {
   getDecorationMeta,
   getProfileEffectMeta,
 } from '../data/shopCatalog';
+import {
+  NEW_YEAR_2027_DECORATIONS,
+  NEW_YEAR_2027_EFFECTS,
+} from '../data/newYear2027Catalog';
 import {
   isNativeAndroid,
   pickNativeImageAsFile,
@@ -143,6 +158,7 @@ interface ProfileViewProps {
   onOpenCoinCenter?: () => void;
   onOpenShards?: () => void;
   onOpenAddAccount?: () => void;
+  onSwitchAccount?: (account: SavedAccount) => Promise<void> | void;
   onOpenShayari?: () => void;
   onOpenShorts?: () => void;
   onSelectAvatarPreset?: (avatarUrl: string) => Promise<void>;
@@ -262,6 +278,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenCoinCenter,
   onOpenShards,
   onOpenAddAccount,
+  onSwitchAccount,
   onOpenShayari,
   onOpenShorts,
   onSelectAvatarPreset,
@@ -329,6 +346,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         displayName: profile.display_name,
         username: profile.username || '',
         avatarUrl: profile.avatar_url,
+        appName: readActiveAccountAppName(),
       });
     }
   }, [profile]);
@@ -339,6 +357,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [selectAvatarOpen, setSelectAvatarOpen] = useState(false);
   const [changeDecorationSheetOpen, setChangeDecorationSheetOpen] = useState(false);
   const [changeEffectSheetOpen, setChangeEffectSheetOpen] = useState(false);
+  const [effectDurationSec, setEffectDurationSec] = useState<ProfileEffectDurationSec>(() =>
+    loadProfileEffectDurationSec(profile.id)
+  );
+  const [effectReplayKey, setEffectReplayKey] = useState<number>(1);
+  useEffect(() => {
+    setEffectDurationSec(loadProfileEffectDurationSec(profile.id));
+  }, [profile.id]);
   const [badgeSheetMode, setBadgeSheetMode] = useState<'official' | 'server' | null>(null);
   const [officialBadges, setOfficialBadges] = useState<OfficialBadge[]>([]);
   const [serverBadges, setServerBadges] = useState<ServerBadge[]>([]);
@@ -608,6 +633,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const activeProfileEffect =
     profileEffectsCatalog.find((e) => e.id === activeProfileEffectId) ??
     getProfileEffectMeta(activeProfileEffectId);
+  useEffect(() => {
+    if (view === 'overview' && !changeEffectSheetOpen) {
+      setEffectReplayKey((k) => k + 1);
+    }
+  }, [view, activeProfileEffectId, changeEffectSheetOpen]);
   const ownedCatalogItems = dedupeById(
     shopCatalog.filter((item) => ownedDecorationIds.includes(item.id))
   );
@@ -1432,7 +1462,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <ProfileEffectOverlay
                   effectId={activeProfileEffectId}
                   animated={!reduced}
-                  className="z-20"
+                  active={view === 'overview' && !changeEffectSheetOpen}
+                  playOnce={true}
+                  durationSec={effectDurationSec}
+                  replayKey={effectReplayKey}
+                  className="z-[5]"
                 />
                 <div className="relative w-full h-44 sm:h-56 lg:h-64 bg-[#0A0A0C] light:bg-[#E7E7EC] overflow-hidden">
                   {renderBannerBackground()}
@@ -1450,7 +1484,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </button>
                 </div>
 
-                <div className="px-5 sm:px-8 pb-6 flex flex-col items-center text-center">
+                <div className="relative z-10 px-5 sm:px-8 pb-6 flex flex-col items-center text-center">
                   {/* Circular Avatar Overlapping Bottom of Banner */}
                   <div className="-mt-14 sm:-mt-16 relative z-10 inline-flex">
                     <div className="rounded-full p-1.5 bg-[#111113] light:bg-white shadow-2xl">
@@ -1787,6 +1821,48 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     >
                       <ShoppingBag className="w-4 h-4" />
                       <span>Open Shop</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* New Year 2027 Profile Decoration & Effect Inventory Quick Bar */}
+                <div className="pt-4 border-t border-[#1F1F25] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="relative w-12 h-12 rounded-2xl bg-[#0A0A0C] border border-amber-400/35 flex items-center justify-center shrink-0 overflow-hidden">
+                      {activeProfileEffectId ? (
+                        <ProfileEffectOverlay
+                          effectId={activeProfileEffectId}
+                          variant="compact"
+                          animated={!reduced}
+                        />
+                      ) : null}
+                      <Sparkles className="relative z-10 w-5 h-5 text-amber-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-display text-sm font-bold text-white truncate">
+                        New Year 2027 Inventory
+                      </p>
+                      <p className="text-xs text-[#9E9EA8] truncate">
+                        {NEW_YEAR_2027_DECORATIONS.filter((d) => ownedDecorationIds.includes(d.id)).length}/{NEW_YEAR_2027_DECORATIONS.length} Decorations ·{' '}
+                        {NEW_YEAR_2027_EFFECTS.filter((e) => ownedProfileEffectIds.includes(e.id)).length}/{NEW_YEAR_2027_EFFECTS.length} Effects
+                        {activeProfileEffect ? ` · Active: ${activeProfileEffect.name}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setChangeEffectSheetOpen(true)}
+                      className="min-h-[40px] px-4 rounded-full bg-[#18181D] hover:bg-[#222229] border border-amber-300/35 text-xs font-semibold text-amber-200 cursor-pointer press-scale"
+                    >
+                      Change Effect
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenShop?.('effects')}
+                      className="min-h-[40px] px-4 rounded-full bg-amber-300 hover:bg-amber-200 text-black text-xs font-bold cursor-pointer press-scale"
+                    >
+                      2027 Collection
                     </button>
                   </div>
                 </div>
@@ -3330,12 +3406,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         ownedEffectIds={ownedProfileEffectIds}
         ownedRecords={ownedProfileEffectRecords}
         equippedEffectId={activeProfileEffectId ?? null}
+        durationSec={effectDurationSec}
         reducedMotion={reduced}
         onClose={() => setChangeEffectSheetOpen(false)}
-        onSave={async (effectId) => {
+        onSave={async (effectId, nextDurationSec) => {
+          const savedDuration = saveProfileEffectDurationSec(nextDurationSec, profile.id);
+          setEffectDurationSec(savedDuration);
           if (onEquipProfileEffect) {
             await onEquipProfileEffect(effectId);
           }
+          setEffectReplayKey((k) => k + 1);
         }}
         onOpenShop={() => onOpenShop?.('effects')}
       />
@@ -3349,9 +3429,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         reducedMotion={reduced}
         onClose={() => setShowSwitchAccount(false)}
         onSwitchAccount={(account) => {
-          setSwitchAccountHint(account.email || '');
           setShowSwitchAccount(false);
-          void onLogout();
+          if (onSwitchAccount) {
+            void onSwitchAccount(account);
+          } else {
+            setSwitchAccountHint(account.email || '');
+            void onLogout();
+          }
         }}
         onAddAccount={() => {
           setSwitchAccountHint('');

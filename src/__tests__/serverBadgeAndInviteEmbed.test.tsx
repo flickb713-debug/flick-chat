@@ -240,6 +240,6 @@ describe('FLICK CHAT — Server Badge Loading Fix + Discord-Style Invite Embed S
     expect(chatSrc).toContain('onOpenConversation={onOpenConversation}');
 
     const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
-    expect(appSrc).toContain('await loadWorkspaceData(sessionUserId);');
+    expect(appSrc).toMatch(/(?:await|void)\s+loadWorkspaceData\(sessionUserId\);/);
   });
 });

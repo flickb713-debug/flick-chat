@@ -16,11 +16,19 @@ import {
 } from '../src/lib/displayTags.ts';
 import {
   computeExpiryFromMinutes,
+  issueAccountShardRestriction,
   issuePlatformBan,
   issuePlatformMute,
+  listAccountShardRestrictions,
+  revokeAccountShardRestriction,
   revokePlatformBan,
   revokePlatformMute,
 } from './banLock.ts';
+import {
+  listBotDeliveryLogs,
+  listBotEventLogs,
+  retryFailedBotDelivery,
+} from './officialBotService.ts';
 import { getRuntimeMetricsSnapshot } from './runtimeMetrics.ts';
 
 export interface OwnerExtensionDeps {
@@ -1635,4 +1643,216 @@ export function attachOwnerExtensionRoutes(
 
     res.status(201).json({ role: created });
   });
+
+  // ── OFFICIAL FLICK CHAT BOT ACTIVITY LOGS (Owner-protected) ────────────────
+  router.get('/bot/events', deps.requireAccess('logs.view'), async (req: Request, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const eventType = typeof req.query.eventType === 'string' ? req.query.eventType.trim() : 'all';
+    const groupId = typeof req.query.groupId === 'string' ? req.query.groupId.trim() : 'all';
+    const limit = Number(req.query.limit ?? 50);
+    const offset = Number(req.query.offset ?? 0);
+
+    const result = await listBotEventLogs(supabase, {
+      eventType,
+      groupId: groupId !== 'all' && isValidUuid(groupId) ? groupId : 'all',
+      limit: Number.isFinite(limit) ? limit : 50,
+      offset: Number.isFinite(offset) ? offset : 0,
+    });
+    if (result.error) {
+      res.status(500).json({ error: deps.sanitizeDiagnosticText(result.error) });
+      return;
+    }
+    res.json({
+      events: result.logs,
+      total: result.total,
+      migration058Applied: result.migration058Applied,
+    });
+  });
+
+  router.get('/bot/deliveries', deps.requireAccess('logs.view'), async (req: Request, res: Response) => {
+    const supabase = deps.resolveSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const eventType = typeof req.query.eventType === 'string' ? req.query.eventType.trim() : 'all';
+    const groupId = typeof req.query.groupId === 'string' ? req.query.groupId.trim() : 'all';
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : 'all';
+    const limit = Number(req.query.limit ?? 50);
+    const offset = Number(req.query.offset ?? 0);
+
+    const result = await listBotDeliveryLogs(supabase, {
+      eventType,
+      groupId: groupId !== 'all' && isValidUuid(groupId) ? groupId : 'all',
+      status: ['sent', 'failed', 'retrying', 'pending'].includes(status) ? status : 'all',
+      limit: Number.isFinite(limit) ? limit : 50,
+      offset: Number.isFinite(offset) ? offset : 0,
+    });
+    if (result.error) {
+      res.status(500).json({ error: deps.sanitizeDiagnosticText(result.error) });
+      return;
+    }
+    res.json({
+      deliveries: result.logs,
+      total: result.total,
+      migration058Applied: result.migration058Applied,
+    });
+  });
+
+  router.post(
+    '/bot/deliveries/:id/retry',
+    deps.requireAccess('logs.view', true),
+    async (req: Request, res: Response) => {
+      const supabase = deps.resolveSupabaseAdmin();
+      if (!supabase) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const deliveryId = String(req.params.id || '').trim();
+      if (!isValidUuid(deliveryId)) {
+        res.status(400).json({ error: 'Valid delivery log UUID required.' });
+        return;
+      }
+      const access = (req as any).ownerAccess;
+      const result = await retryFailedBotDelivery(supabase, deliveryId, access?.profileId ?? null);
+
+      await deps.writeAuditLog(supabase, access, (req as any).firebaseUser, {
+        action: 'bot.delivery_retried',
+        targetType: 'bot_delivery_log',
+        targetId: deliveryId,
+        category: 'operations',
+        details: { ok: result.ok, error: result.error || null },
+        requestId: (req as any).requestId,
+      });
+
+      if (!result.ok) {
+        res.status(result.statusCode || 400).json({
+          error: result.error || 'Retry failed.',
+          delivery: result.delivery ?? null,
+        });
+        return;
+      }
+      res.json({ ok: true, delivery: result.delivery });
+    }
+  );
+
+  // ── ACCOUNT-SCOPED SHARD RESTRICTIONS (Never silently becomes a global ban) ─
+  router.get(
+    '/shard-restrictions',
+    deps.requireAccess('users.ban'),
+    async (req: Request, res: Response) => {
+      const supabase = deps.resolveSupabaseAdmin();
+      if (!supabase) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const activeOnly = req.query.activeOnly !== 'false';
+      const result = await listAccountShardRestrictions(supabase, activeOnly);
+      if (result.error) {
+        res.status(500).json({ error: deps.sanitizeDiagnosticText(result.error) });
+        return;
+      }
+      res.json({
+        restrictions: result.restrictions,
+        migration058Applied: result.migration058Applied,
+      });
+    }
+  );
+
+  router.post(
+    '/users/:id/shard-ban',
+    deps.requireAccess('users.ban', true),
+    async (req: Request, res: Response) => {
+      const supabase = deps.resolveSupabaseAdmin();
+      if (!supabase) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const userId = String(req.params.id || '').trim();
+      if (!isValidUuid(userId)) {
+        res.status(400).json({ error: 'Valid target user UUID required.' });
+        return;
+      }
+      const access = (req as any).ownerAccess;
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+      let expiresAt: string | null = null;
+      if (typeof req.body?.expiresAt === 'string' && req.body.expiresAt.trim()) {
+        expiresAt = req.body.expiresAt.trim();
+      } else if (req.body?.durationMinutes) {
+        const exp = computeExpiryFromMinutes(req.body.durationMinutes);
+        if (!exp.valid) {
+          res.status(400).json({ error: exp.error || 'Invalid shard restriction duration.' });
+          return;
+        }
+        expiresAt = exp.expiresAt;
+      }
+
+      const isProtected = await deps.isProtectedOwnerUser(supabase, userId);
+      const result = await issueAccountShardRestriction(supabase, {
+        targetUserId: userId,
+        actorUserId: access.profileId,
+        reason,
+        expiresAt,
+        isProtectedTarget: isProtected,
+      });
+      if (!result.ok) {
+        res.status(result.statusCode || 400).json({ error: result.error });
+        return;
+      }
+
+      await deps.writeAuditLog(supabase, access, (req as any).firebaseUser, {
+        action: 'user.shard_banned',
+        targetType: 'profile',
+        targetId: userId,
+        category: 'moderation',
+        details: { scope: 'account', targetUserId: userId, reason, expiresAt },
+        requestId: (req as any).requestId,
+      });
+
+      res.status(201).json({ ok: true, restriction: result.restriction });
+    }
+  );
+
+  router.post(
+    '/users/:id/shard-unban',
+    deps.requireAccess('users.ban', true),
+    async (req: Request, res: Response) => {
+      const supabase = deps.resolveSupabaseAdmin();
+      if (!supabase) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const userId = String(req.params.id || '').trim();
+      if (!isValidUuid(userId)) {
+        res.status(400).json({ error: 'Valid target user UUID required.' });
+        return;
+      }
+      const access = (req as any).ownerAccess;
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+      const result = await revokeAccountShardRestriction(supabase, {
+        targetUserId: userId,
+        actorUserId: access.profileId,
+        reason,
+      });
+      if (!result.ok) {
+        res.status(result.statusCode || 400).json({ error: result.error });
+        return;
+      }
+
+      await deps.writeAuditLog(supabase, access, (req as any).firebaseUser, {
+        action: 'user.shard_unbanned',
+        targetType: 'profile',
+        targetId: userId,
+        category: 'moderation',
+        details: { scope: 'account', targetUserId: userId, reason, revokedCount: result.revokedCount },
+        requestId: (req as any).requestId,
+      });
+
+      res.json({ ok: true, revokedCount: result.revokedCount });
+    }
+  );
 }

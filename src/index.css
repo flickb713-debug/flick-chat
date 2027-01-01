@@ -1597,6 +1597,124 @@ html.light #root {
   will-change: transform, opacity;
 }
 
+/* New Year 2027 Profile Decorations & Effects (GPU transform + opacity only) */
+@keyframes nyTwinkle {
+  0%, 100% {
+    transform: scale(0.72) rotate(0deg);
+    opacity: 0.35;
+  }
+  50% {
+    transform: scale(1.18) rotate(22deg);
+    opacity: 1;
+  }
+}
+
+@keyframes nyStarfallGlide {
+  0% {
+    transform: translate3d(-18%, -22%, 0) rotate(35deg) scale(0.8);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.95;
+  }
+  82% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate3d(115%, 118%, 0) rotate(35deg) scale(1.05);
+    opacity: 0;
+  }
+}
+
+@keyframes nyFireworkBloom {
+  0% {
+    transform: scale(0.35);
+    opacity: 0;
+  }
+  28% {
+    opacity: 0.95;
+  }
+  75% {
+    transform: scale(1.12);
+    opacity: 0.72;
+  }
+  100% {
+    transform: scale(1.28);
+    opacity: 0;
+  }
+}
+
+@keyframes nyAuroraFlow {
+  0%, 100% {
+    transform: translate3d(-2%, -2%, 0) scale(1) rotate(0deg);
+    opacity: 0.65;
+  }
+  50% {
+    transform: translate3d(2%, 2%, 0) scale(1.05) rotate(8deg);
+    opacity: 0.95;
+  }
+}
+
+@keyframes nyEmberRise {
+  0% {
+    transform: translate3d(0, 12px, 0) scale(0.6);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(var(--nx, 8px), -28px, 0) scale(1.15);
+    opacity: 0;
+  }
+}
+
+.fc-dec-animated .fc-ny-twinkle {
+  animation: nyTwinkle 2.4s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.fc-dec-animated .fc-ny-ember {
+  animation: nyEmberRise 2.2s ease-out infinite;
+  will-change: transform, opacity;
+}
+
+.fc-effect-animated .fc-ny-twinkle {
+  animation: nyTwinkle 2.3s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.fc-effect-animated .fc-ny-starfall {
+  animation: nyStarfallGlide 3.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.fc-effect-animated .fc-ny-bloom {
+  animation: nyFireworkBloom 2.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.fc-effect-animated .fc-ny-aurora {
+  animation: nyAuroraFlow 5.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes nyCrownFloat {
+  0%, 100% {
+    transform: translate3d(-50%, 0px, 0) scale(1);
+    opacity: 0.72;
+  }
+  50% {
+    transform: translate3d(-50%, -8px, 0) scale(1.04);
+    opacity: 0.9;
+  }
+}
+
+.fc-effect-animated .fc-ny-crown-float {
+  animation: nyCrownFloat 4.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
 /* Reduced Motion & 4GB RAM Battery Compliance */
 @media (prefers-reduced-motion: reduce) {
   .fc-red-border::before,
@@ -1631,3 +1749,61 @@ html.reduced-motion .smooth-scroll-y,
 html.reduced-motion .smooth-scroll-x {
   scroll-behavior: auto;
 }
+
+/* Adaptive Low-FPS Performance Mode (10–25 FPS / low-RAM Android / weak GPUs) */
+html.low-perf .backdrop-blur-xs,
+html.low-perf .backdrop-blur-sm,
+html.low-perf .backdrop-blur,
+html.low-perf .backdrop-blur-md,
+html.low-perf .backdrop-blur-lg,
+html.low-perf .backdrop-blur-xl,
+html.low-perf .backdrop-blur-2xl,
+html.low-perf .backdrop-blur-3xl {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html.low-perf .fc-red-border::before,
+html.low-perf .fc-skeleton::after,
+html.low-perf .fc-particle,
+html.low-perf .fc-dec-animated *,
+html.low-perf .fc-effect-animated .fc-ny-crown-float {
+  animation: none !important;
+}
+
+html.low-perf .smooth-scroll-y,
+html.low-perf .smooth-scroll-x {
+  scroll-behavior: auto;
+}
+
+html.low-perf .press-scale,
+html.low-perf .fc-card,
+html.low-perf .fc-btn-primary {
+  box-shadow: none !important;
+  transition-duration: 90ms !important;
+}
+
+html.balanced-perf .backdrop-blur-2xl,
+html.balanced-perf .backdrop-blur-3xl {
+  backdrop-filter: blur(8px) !important;
+  -webkit-backdrop-filter: blur(8px) !important;
+}
+
+/* Universal keyboard & Android TV / Smart TV D-pad focus visibility */
+:is(button, a, input, textarea, select, [role="button"], [tabindex="0"]):focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+html.light :is(button, a, input, textarea, select, [role="button"], [tabindex="0"]):focus-visible {
+  outline-color: #0a0a0b;
+}
+
+/* Responsive touch targets across mobile, tablet, desktop, and TV */
+@media (pointer: coarse) {
+  .smooth-scroll-y,
+  .smooth-scroll-x {
+    -webkit-overflow-scrolling: touch;
+  }
+}
+

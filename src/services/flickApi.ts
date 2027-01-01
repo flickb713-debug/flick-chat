@@ -45,6 +45,7 @@ import {
   resolveStorageRefsBatch,
 } from '../lib/videoMediaCache';
 import { firebaseAuth, googleAuthProvider } from '../lib/firebase';
+import { getActiveFirebaseAuth } from '../lib/multiAccountAuth';
 import {
   computeActiveBoostCountByServer,
   computeServerBoostProgress,
@@ -215,10 +216,11 @@ function requireSupabaseClient() {
 }
 
 function requireFirebaseAuth() {
-  if (!firebaseAuth) {
+  const active = getActiveFirebaseAuth() ?? firebaseAuth;
+  if (!active) {
     throw new Error('Firebase Authentication is not configured.');
   }
-  return firebaseAuth;
+  return active;
 }
 
 export type AuthConflictKind =
@@ -3954,7 +3956,16 @@ export async function fetchNotifications(userId: string): Promise<AppNotificatio
         .eq('user_id', userId)
         .order('created_at', { ascending: false })
         .limit(60);
-      if (error) throw error;
+      if (error) {
+        if (isRlsPolicyError(error)) {
+          const res = await fetchAuthedJsonApi<{ notifications?: AppNotification[] }>(
+            '/api',
+            '/notifications'
+          );
+          return Array.isArray(res.notifications) ? res.notifications : [];
+        }
+        throw error;
+      }
 
       const rows = (data ?? []) as AppNotification[];
       const actorIds = Array.from(new Set(rows.map((r) => r.actor_id).filter(Boolean))) as string[];
@@ -3968,17 +3979,28 @@ export async function fetchNotifications(userId: string): Promise<AppNotificatio
 
 export async function markNotificationRead(notificationId: string) {
   const client = requireSupabaseClient();
-  await client.from('notifications').update({ is_read: true }).eq('id', notificationId);
+  const { error } = await client.from('notifications').update({ is_read: true }).eq('id', notificationId);
+  if (error && isRlsPolicyError(error)) {
+    await fetchAuthedJsonApi('/api', `/notifications/${encodeURIComponent(notificationId)}/read`, {
+      method: 'PATCH',
+    });
+  }
 }
 
 export async function markAllNotificationsRead(userId: string) {
   const client = requireSupabaseClient();
-  await client.from('notifications').update({ is_read: true }).eq('user_id', userId);
+  const { error } = await client.from('notifications').update({ is_read: true }).eq('user_id', userId);
+  if (error && isRlsPolicyError(error)) {
+    await fetchAuthedJsonApi('/api', '/notifications/read-all', { method: 'POST' });
+  }
 }
 
 export async function clearAllNotifications(userId: string) {
   const client = requireSupabaseClient();
-  await client.from('notifications').delete().eq('user_id', userId);
+  const { error } = await client.from('notifications').delete().eq('user_id', userId);
+  if (error && isRlsPolicyError(error)) {
+    await fetchAuthedJsonApi('/api', '/notifications', { method: 'DELETE' });
+  }
 }
 
 export async function fetchVoiceParticipants(conversationId: string): Promise<VoiceParticipant[]> {
@@ -4240,6 +4262,7 @@ export async function patchGroupSettings(
       | 'voice_bitrate_kbps'
       | 'hd_streaming_enabled'
       | 'server_tag_badge_pack'
+      | 'message_settings'
     >
   >
 ): Promise<Conversation> {
@@ -5580,8 +5603,8 @@ export async function receiveShopGift(giftId: string): Promise<{
   });
 }
 
-async function fetchAuthedJsonApi<T>(
-  basePath: '/api' | '/api/calls' | '/api/shards' | '/api/media' | '/api/settings' | '/api/coins',
+export async function fetchAuthedJsonApi<T>(
+  basePath: '/api' | '/api/calls' | '/api/shards' | '/api/media' | '/api/settings' | '/api/coins' | '/api/groups' | '/api/festival',
   path: string,
   init: RequestInit = {},
   requireAuth = true
@@ -6615,3 +6638,46 @@ export async function registerDevicePushToken(
     body: JSON.stringify({ token, platform }),
   }).catch(() => undefined);
 }
+
+// ── New Year 2027 Festival Client APIs ────────────────────────────────────────
+
+export async function fetchFestivalState(): Promise<import('../types/flick').NewYearFestivalState> {
+  return fetchAuthedJsonApi('/api/festival', '/state');
+}
+
+export async function dismissNewYearPopup(): Promise<{ ok: boolean; popupDismissedAt: string }> {
+  return fetchAuthedJsonApi('/api/festival', '/popup/dismiss', { method: 'POST' });
+}
+
+export async function startFestivalMission(day: 1 | 2 | 3): Promise<{
+  ok: boolean;
+  state: import('../types/flick').NewYearFestivalState;
+}> {
+  return fetchAuthedJsonApi('/api/festival', `/missions/${day}/start`, { method: 'POST' });
+}
+
+export async function completeFestivalMission(day: 1 | 2 | 3): Promise<{
+  ok: boolean;
+  state: import('../types/flick').NewYearFestivalState;
+}> {
+  return fetchAuthedJsonApi('/api/festival', `/missions/${day}/complete`, { method: 'POST' });
+}
+
+export async function claimFestivalMission(day: 1 | 2 | 3): Promise<{
+  ok: boolean;
+  rewardCoins: number;
+  unlockedItemId: string;
+  unlockedItemName: string;
+  state: import('../types/flick').NewYearFestivalState;
+}> {
+  return fetchAuthedJsonApi('/api/festival', `/missions/${day}/claim`, { method: 'POST' });
+}
+
+export async function claimFestivalDailyBonus(): Promise<{
+  ok: boolean;
+  bonusCoins: number;
+  state: import('../types/flick').NewYearFestivalState;
+}> {
+  return fetchAuthedJsonApi('/api/festival', '/daily-bonus/claim', { method: 'POST' });
+}
+

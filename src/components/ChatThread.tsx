@@ -11,7 +11,6 @@ import {
   BarChart2,
   Bell,
   BellOff,
-  CalendarDays,
   Camera,
   Check,
   CheckCheck,
@@ -41,7 +40,6 @@ import {
   PhoneOff,
   Pin,
   Plus,
-  Radio,
   RefreshCw,
   Reply,
   RotateCcw,
@@ -70,6 +68,7 @@ import { ChatStreakModal, StreakFlameBadge } from './ChatStreakModal';
 import { LoadingSpinner } from './LoadingSpinner';
 import { MediaAssetRenderer } from './MediaAssetRenderer';
 import { MemberProfilePanel } from './MemberProfilePanel';
+import { OfficialBotMessageCard } from './OfficialBotMessageCard';
 import { ProfileTagBadge } from './ProfileTagBadge';
 import { ServerIcon } from './ServerIcon';
 import { ServerInviteCard } from './ServerInviteCard';
@@ -95,6 +94,19 @@ const PollCard = lazyWithRetry(() =>
 const CreatePollModal = lazyWithRetry(() =>
   import('./polls/CreatePollModal').then((m) => ({ default: m.CreatePollModal }))
 );
+const CommandActionModals = lazyWithRetry(() =>
+  import('./commands/CommandActionModals').then((m) => ({ default: m.CommandActionModals }))
+);
+import { CommandAutocompletePopover } from './commands/CommandAutocompletePopover';
+import {
+  filterEconomyCommands,
+  filterSlashCommands,
+  parsePollSlashSyntax,
+  type EconomyCommandDef,
+  type SlashCommandDef,
+} from '../lib/commandRegistry';
+import { executeGroupEconomyCommand } from '../services/commandEconomyApi';
+import type { ActiveCommandModalType } from './commands/CommandActionModals';
 import { authApiFetch } from '../lib/authFetch';
 import { isNativeAndroid, pickNativeImageAsFile } from '../lib/capacitorBridge';
 import {
@@ -155,17 +167,6 @@ import type {
 
 const QUICK_REACTIONS = ['🔥', '❤️', '⚡', '🎮', '👑', '😂'];
 const COMPOSER_EMOJIS = ['🔥', '🎮', '⚡', '🏆', '❤️', '😂', '💀', '👀', 'GG', '💯'];
-const SLASH_COMMANDS = [
-  { cmd: '/help', desc: 'Show all available community commands' },
-  { cmd: '/invite', desc: 'Get this community invite code' },
-  { cmd: '/profile', desc: 'Show community summary and your role' },
-  { cmd: '/rules', desc: 'Display community member rules' },
-  { cmd: '/poll Question | Option 1 | Option 2', desc: 'Post a community poll' },
-  { cmd: '/announce ', desc: 'Post an official announcement (staff)' },
-  { cmd: '/clear 10', desc: 'Clear recent messages (mod)' },
-  { cmd: '/slowmode 15', desc: 'Set slowmode in seconds (admin)' },
-  { cmd: '/memberinfo ', desc: 'Inspect a community member' },
-];
 
 interface ChatThreadProps {
   conversation: Conversation;
@@ -253,6 +254,7 @@ interface ChatThreadProps {
   isVisible?: boolean;
   chatStreak?: ChatStreakState | null;
   onMessagesViewed?: (messageIds: string[]) => void;
+  profileOpeningFireworksEnabled?: boolean;
 }
 
 function channelIcon(ch: GroupChannel) {
@@ -306,7 +308,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   onMoveCategory,
   onMoveChannel,
   onOpenCommunityOverview,
-  onOpenCommunityEvents,
+  onOpenCommunityEvents: _onOpenCommunityEvents,
   onBoostCommunity,
   onCopyInviteLink,
   onCreateChannel,
@@ -348,6 +350,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   isVisible = true,
   chatStreak = null,
   onMessagesViewed,
+  profileOpeningFireworksEnabled = true,
 }) => {
   const [draft, setDraft] = useState('');
   const [streakModalOpen, setStreakModalOpen] = useState(false);
@@ -396,7 +399,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   });
   const [showHiddenMuted, setShowHiddenMuted] = useState(false);
-  const [channelNotifyMenuOpen, setChannelNotifyMenuOpen] = useState(false);
+  const [, setChannelNotifyMenuOpen] = useState(false);
   const [savingChannelNotify, setSavingChannelNotify] = useState(false);
   const [inactiveWarningDismissed, setInactiveWarningDismissed] = useState<Record<string, boolean>>({});
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
@@ -536,6 +539,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   });
   const [commandNotice, setCommandNotice] = useState<string | null>(null);
+  const [commandMenuDismissedDraft, setCommandMenuDismissedDraft] = useState<string | null>(null);
+  const [commandHighlightIdx, setCommandHighlightIdx] = useState(0);
+  const [activeCommandModal, setActiveCommandModal] = useState<ActiveCommandModalType>(null);
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
   const [selectedVoiceChannelId, setSelectedVoiceChannelId] = useState<string | null>(null);
   const [groupView, setGroupView] = useState<
@@ -842,8 +848,6 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     !blockedByArchivedChannel &&
     !blockedByAnnouncementsOnly &&
     !blockedByChannelPermission;
-  const activeChannelNotifyLevel: ChannelNotifyLevel =
-    (activeChannel ? channelNotifyMap[activeChannel.id] : undefined) || 'all';
   const inactiveWarningText = useMemo(() => {
     if (!isGroup || !activeChannel || activeChannel.is_archived) return null;
     const thresholdSec = Number(conversation.inactive_warning_seconds ?? 0);
@@ -1447,30 +1451,92 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     ) {
       return;
     }
-    // Functional slash command interception in communities
+    // Separate Economy command interception ("?" prefix) — never mixed with "/"
     if (
       isGroup &&
-      draft.trim().startsWith('/') &&
+      draft.trim().startsWith('?') &&
       !attachment &&
       !hasBatchFiles &&
-      !recordedVoice &&
-      onExecuteCommand
+      !recordedVoice
     ) {
       setSending(true);
       setSendError(null);
       setCommandNotice(null);
       try {
-        const result = await onExecuteCommand(draft.trim(), activeChannel?.id ?? null);
-        if (result?.message) {
-          setCommandNotice(result.message);
-        }
+        const res = await executeGroupEconomyCommand(
+          conversation.id,
+          draft.trim(),
+          activeChannel?.id ?? null
+        );
+        if (res.message) setCommandNotice(res.message);
         setDraft('');
       } catch (err) {
-        setSendError(extractApiErrorMessage(err, 'Command failed.'));
+        setSendError(extractApiErrorMessage(err, 'Economy command failed.'));
       } finally {
         setSending(false);
       }
       return;
+    }
+
+    // Unified Official Bot Slash command interception ("/" prefix)
+    if (
+      isGroup &&
+      draft.trim().startsWith('/') &&
+      !attachment &&
+      !hasBatchFiles &&
+      !recordedVoice
+    ) {
+      const trimmed = draft.trim();
+      const firstWord = trimmed.slice(1).split(/\s+/)[0]?.toLowerCase() ?? '';
+      const hasArgs = /\s/.test(trimmed);
+
+      // Open rich interactive modals when invoked without inline arguments
+      if (firstWord === 'ban' && !hasArgs) {
+        setActiveCommandModal('ban');
+        setDraft('');
+        return;
+      }
+      if (firstWord === 'kick' && !hasArgs) {
+        setActiveCommandModal('kick');
+        setDraft('');
+        return;
+      }
+      if (firstWord === 'help') {
+        setActiveCommandModal('help');
+        setDraft('');
+        return;
+      }
+      if (firstWord === 'announce' && !hasArgs) {
+        setActiveCommandModal('announce');
+        setDraft('');
+        return;
+      }
+      if (firstWord === 'poll') {
+        const parsed = parsePollSlashSyntax(trimmed);
+        if (!parsed) {
+          setCreatePollOpen(true);
+          setDraft('');
+          return;
+        }
+      }
+
+      if (onExecuteCommand) {
+        setSending(true);
+        setSendError(null);
+        setCommandNotice(null);
+        try {
+          const result = await onExecuteCommand(trimmed, activeChannel?.id ?? null);
+          if (result?.message) {
+            setCommandNotice(result.message);
+          }
+          setDraft('');
+        } catch (err) {
+          setSendError(extractApiErrorMessage(err, 'Command failed.'));
+        } finally {
+          setSending(false);
+        }
+        return;
+      }
     }
 
     setSending(true);
@@ -2360,16 +2426,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {isPrivateDm && (
+          {isPrivateDm && (
+            <div className="flex items-center gap-1.5 shrink-0">
               <StreakFlameBadge
                 streak={chatStreak}
                 reducedMotion={reducedMotion}
                 onClick={() => setStreakModalOpen(true)}
               />
-            )}
 
-            {isPrivateDm && (
               <button
                 type="button"
                 onClick={() => {
@@ -2387,186 +2451,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 <Phone className="w-4 h-4" />
                 <Plus className="w-3 h-3 -ml-0.5 -mt-2 text-[#DC2626] bg-white rounded-full p-[1px]" />
               </button>
-            )}
-
-            {isGroup && (
-              <button
-                type="button"
-                data-testid="server-header-boost-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  triggerOpenServerBoosts();
-                }}
-                aria-label="Open Server Boosts"
-                title="Server Boosts"
-                className="min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl bg-white text-black hover:bg-[#E5E5E5] text-xs font-bold transition-colors cursor-pointer press-scale whitespace-nowrap"
-              >
-                <Zap className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Server Boost</span>
-              </button>
-            )}
-
-            {isGroup && (
-              <button
-                type="button"
-                onClick={() => setSearchOpen((v) => !v)}
-                aria-label="Search messages"
-                className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border transition-colors cursor-pointer press-scale ${
-                  searchOpen
-                    ? 'bg-white text-black border-white'
-                    : 'bg-[#161618] text-[#A0A0A0] border-[#2C2C30] hover:bg-[#1E1E22] hover:text-white'
-                }`}
-              >
-                <Search className="w-4 h-4" />
-              </button>
-            )}
-
-            {isGroup && onOpenCommunityEvents && (
-              <button
-                type="button"
-                onClick={onOpenCommunityEvents}
-                aria-label="Community events"
-                className="hidden sm:flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl bg-[#161618] border border-[#2C2C30] text-[#A0A0A0] hover:bg-[#1E1E22] hover:text-white cursor-pointer press-scale"
-              >
-                <CalendarDays className="w-4 h-4" />
-              </button>
-            )}
-
-            {isGroup && (
-              <button
-                type="button"
-                onClick={() => setPinsOpen((v) => !v)}
-                aria-label="Pinned messages"
-                className={`min-h-[40px] px-2.5 flex items-center justify-center gap-1 rounded-xl border text-xs font-semibold transition-colors cursor-pointer press-scale ${
-                  pinsOpen
-                    ? 'bg-white text-black border-white'
-                    : 'bg-[#161618] text-[#A0A0A0] border-[#2C2C30] hover:bg-[#1E1E22] hover:text-white'
-                }`}
-              >
-                <Pin className="w-4 h-4" />
-                {pinnedMessages.length > 0 && (
-                  <span className="font-mono-tabular">{pinnedMessages.length}</span>
-                )}
-              </button>
-            )}
-
-            {isGroup && conversation.voice_room_enabled && (
-              <button
-                type="button"
-                onClick={() => {
-                  const voiceCh = groupChannels.find((c) => c.channel_type === 'voice');
-                  if (voiceCh) setSelectedVoiceChannelId(voiceCh.id);
-                  setGroupView('voiceRoom');
-                }}
-                aria-label="Open voice room"
-                className={`min-h-[40px] px-2.5 rounded-xl border flex items-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer press-scale whitespace-nowrap ${
-                  inVoiceRoom
-                    ? 'bg-white text-black border-white'
-                    : 'bg-[#161618] text-white border-[#2C2C30] hover:bg-[#1E1E22] hover:border-white/40'
-                }`}
-              >
-                <Radio className="w-4 h-4" />
-                <span className="hidden sm:inline">{inVoiceRoom ? 'In VC' : 'Voice Room'}</span>
-                {uniqueVoiceParticipants.length > 0 && (
-                  <span className="font-mono-tabular">{uniqueVoiceParticipants.length}</span>
-                )}
-              </button>
-            )}
-
-            {isGroup && activeChannel && (
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setChannelNotifyMenuOpen((v) => !v)}
-                  aria-label="Channel notification preferences"
-                  className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border transition-colors cursor-pointer press-scale ${
-                    activeChannelNotifyLevel === 'mute' || activeChannelNotifyLevel === 'nothing'
-                      ? 'bg-white text-black border-white'
-                      : 'bg-[#161618] text-[#A0A0A0] border-[#2C2C30] hover:bg-[#1E1E22] hover:text-white'
-                  }`}
-                >
-                  {activeChannelNotifyLevel === 'mute' || activeChannelNotifyLevel === 'nothing' ? (
-                    <BellOff className="w-4 h-4" />
-                  ) : (
-                    <Bell className="w-4 h-4" />
-                  )}
-                </button>
-                {channelNotifyMenuOpen && (
-                  <div
-                    role="menu"
-                    className="absolute end-0 mt-1.5 w-52 rounded-2xl bg-[#141418] border border-white/15 shadow-2xl p-1.5 z-40 space-y-0.5"
-                  >
-                    {(
-                      [
-                        { id: 'all', label: 'All Messages' },
-                        { id: 'mentions', label: 'Mentions Only' },
-                        { id: 'nothing', label: 'Nothing' },
-                        { id: 'mute', label: 'Mute Channel' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        disabled={savingChannelNotify}
-                        onClick={() => void handleSetChannelNotify(activeChannel.id, opt.id)}
-                        className={`w-full px-3 py-2 rounded-xl text-start text-xs font-semibold flex items-center justify-between cursor-pointer ${
-                          activeChannelNotifyLevel === opt.id
-                            ? 'bg-white text-black'
-                            : 'text-zinc-200 hover:bg-white/10'
-                        }`}
-                      >
-                        <span>{opt.label}</span>
-                        {activeChannelNotifyLevel === opt.id && (
-                          <span className="text-[10px] font-bold">Active</span>
-                        )}
-                      </button>
-                    ))}
-                    {activeChannelNotifyLevel === 'mute' && (
-                      <button
-                        type="button"
-                        disabled={savingChannelNotify}
-                        onClick={() =>
-                          void handleSetChannelNotify(activeChannel.id, { action: 'unmute' })
-                        }
-                        className="w-full px-3 py-2 rounded-xl text-start text-xs font-semibold text-white bg-white/10 hover:bg-white/20 cursor-pointer mt-1"
-                      >
-                        Unmute (Restore Previous)
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {isGroup && activeChannel && (
-              <button
-                type="button"
-                onClick={() =>
-                  setGroupReportTarget({
-                    targetType: 'channel',
-                    targetLabel: `#${activeChannel.name}`,
-                    targetChannelId: activeChannel.id,
-                  })
-                }
-                aria-label="Report channel"
-                title="Report channel"
-                className="hidden sm:flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl bg-[#161618] border border-[#2C2C30] text-[#A0A0A0] hover:bg-[#1E1E22] hover:text-red-400 cursor-pointer press-scale"
-              >
-                <Flag className="w-4 h-4" />
-              </button>
-            )}
-
-            {showSettingsButton && (
-              <button
-                type="button"
-                onClick={() => onOpenGroupSettings()}
-                aria-label="Group info and settings"
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-[#161618] border border-[#2C2C30] text-[#A0A0A0] hover:bg-[#1E1E22] hover:text-white hover:border-white/40 cursor-pointer press-scale"
-              >
-                <Settings className="w-4 h-4" />
-              </button>
-            )}
-          </div>
+            </div>
+          )}
         </header>
 
       {inactiveWarningText && activeChannel && (
@@ -2831,13 +2717,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           filteredMessages.map((msg) => {
             if (msg.message_type === 'system') {
               return (
-                <div
+                <OfficialBotMessageCard
                   key={msg.id}
-                  className="text-center text-[11px] text-[#777777] py-1 font-mono-tabular"
-                >
-                  {msg.sender?.display_name ? `${msg.sender.display_name} · ` : ''}
-                  {msg.content}
-                </div>
+                  messageId={msg.id}
+                  content={msg.content}
+                  createdAt={msg.created_at}
+                  eventType={msg.bot_event_type}
+                  metadata={msg.bot_metadata}
+                />
               );
             }
 
@@ -4168,23 +4055,60 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           </div>
         )}
 
-        {isGroup && draft.startsWith('/') && onExecuteCommand && (
-          <div className="mb-2 rounded-2xl border border-white/15 bg-[#0C0C0E] p-1.5 max-h-48 overflow-y-auto space-y-0.5">
-            {SLASH_COMMANDS.filter((sc) =>
-              sc.cmd.toLowerCase().startsWith(draft.trim().toLowerCase().split(' ')[0] || '/')
-            ).map((sc) => (
-              <button
-                key={sc.cmd}
-                type="button"
-                onClick={() => setDraft(sc.cmd)}
-                className="w-full px-3 py-2 rounded-xl hover:bg-white/10 text-left flex items-center justify-between gap-3 cursor-pointer"
-              >
-                <span className="text-xs font-mono font-semibold text-white truncate">{sc.cmd}</span>
-                <span className="text-[11px] text-neutral-400 truncate shrink-0">{sc.desc}</span>
-              </button>
-            ))}
-          </div>
-        )}
+        {isGroup && (() => {
+          const isDismissed = commandMenuDismissedDraft === draft;
+          const slashMatches = !isDismissed && draft.startsWith('/') ? filterSlashCommands(draft) : [];
+          const econMatches = !isDismissed && draft.startsWith('?') ? filterEconomyCommands(draft) : [];
+          const mode: 'slash' | 'economy' | null =
+            slashMatches.length > 0 ? 'slash' : econMatches.length > 0 ? 'economy' : null;
+          if (!mode) return null;
+
+          const selectSlash = (cmd: SlashCommandDef) => {
+            setCommandHighlightIdx(0);
+            if (cmd.name === 'ban') {
+              setDraft('');
+              setActiveCommandModal('ban');
+            } else if (cmd.name === 'kick') {
+              setDraft('');
+              setActiveCommandModal('kick');
+            } else if (cmd.name === 'help') {
+              setDraft('');
+              setActiveCommandModal('help');
+            } else if (cmd.name === 'announce') {
+              setDraft('');
+              setActiveCommandModal('announce');
+            } else if (cmd.name === 'poll') {
+              setDraft('/poll ');
+            } else {
+              setDraft(`${cmd.command} `);
+            }
+          };
+
+          const selectEconomy = (cmd: EconomyCommandDef) => {
+            setCommandHighlightIdx(0);
+            setDraft(
+              ['balance', 'daily', 'weekly', 'work', 'beg', 'leaderboard', 'inventory'].includes(cmd.name)
+                ? cmd.command
+                : `${cmd.command} `
+            );
+          };
+
+          return (
+            <CommandAutocompletePopover
+              mode={mode}
+              slashItems={slashMatches}
+              economyItems={econMatches}
+              activeIndex={Math.min(
+                commandHighlightIdx,
+                (mode === 'slash' ? slashMatches.length : econMatches.length) - 1
+              )}
+              onHoverIndex={setCommandHighlightIdx}
+              onSelectSlash={selectSlash}
+              onSelectEconomy={selectEconomy}
+              onClose={() => setCommandMenuDismissedDraft(draft)}
+            />
+          );
+        })()}
 
         {isMutedMember ? (
           <div
@@ -4407,8 +4331,38 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     type="text"
                     value={draft}
                     onChange={(e) => {
-                      setDraft(e.target.value);
+                      const next = e.target.value;
+                      setDraft(next);
+                      setCommandMenuDismissedDraft(null);
+                      setCommandHighlightIdx(0);
                       onTypingSignal();
+                    }}
+                    onKeyDown={(e) => {
+                      if (!isGroup || commandMenuDismissedDraft === draft) return;
+                      const slashMatches = draft.startsWith('/') ? filterSlashCommands(draft) : [];
+                      const econMatches = draft.startsWith('?') ? filterEconomyCommands(draft) : [];
+                      const listLen = slashMatches.length || econMatches.length;
+                      if (listLen === 0) return;
+
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setCommandHighlightIdx((i) => (i + 1) % listLen);
+                      } else if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setCommandHighlightIdx((i) => (i - 1 + listLen) % listLen);
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setCommandMenuDismissedDraft(draft);
+                      } else if (e.key === 'Tab') {
+                        e.preventDefault();
+                        if (slashMatches.length > 0) {
+                          const picked = slashMatches[commandHighlightIdx % slashMatches.length];
+                          setDraft(picked.command === '/poll' ? '/poll ' : picked.command);
+                        } else if (econMatches.length > 0) {
+                          const picked = econMatches[commandHighlightIdx % econMatches.length];
+                          setDraft(picked.command);
+                        }
+                      }
                     }}
                     placeholder={
                       recordedVoice
@@ -4741,6 +4695,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           onOpenConversation={onOpenConversation}
           onSendFriendRequest={onSendFriendRequest}
           onMemberUpdated={onRefreshChannels}
+          profileOpeningFireworksEnabled={profileOpeningFireworksEnabled}
         />
       )}
 
@@ -4777,6 +4732,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             isOpen={createPollOpen}
             conversationId={conversation.id}
             channelId={isGroup ? activeChannel?.id ?? null : null}
+            channels={isGroup ? channels : undefined}
             contextLabel={
               isGroup
                 ? activeChannel?.name
@@ -4788,7 +4744,34 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             onClose={() => setCreatePollOpen(false)}
             onCreated={() => {
               setCreatePollOpen(false);
+              setCommandNotice('Poll published!');
             }}
+          />
+        </Suspense>
+      )}
+      {isGroup && activeCommandModal && (
+        <Suspense fallback={null}>
+          <CommandActionModals
+            activeModal={activeCommandModal}
+            groupId={conversation.id}
+            groupName={conversation.name || 'Server'}
+            currentUserId={currentUser.id}
+            groupOwnerId={conversation.created_by ?? null}
+            members={conversation.members ?? []}
+            channels={channels}
+            activeChannelId={activeChannel?.id ?? null}
+            canBan={Boolean(isAdminBypass || combinedRoleContext.merged.ban_members)}
+            canKick={Boolean(isAdminBypass || combinedRoleContext.merged.kick_members)}
+            canAnnounce={Boolean(isAdminBypass || canPostAnnouncements)}
+            onClose={() => setActiveCommandModal(null)}
+            onExecuteSlash={async (command, chId) => {
+              if (!onExecuteCommand) return;
+              return onExecuteCommand(command, chId);
+            }}
+            onAnnouncementPosted={(_msg, notice) => {
+              setCommandNotice(notice);
+            }}
+            onSuccessNotice={(msg) => setCommandNotice(msg)}
           />
         </Suspense>
       )}

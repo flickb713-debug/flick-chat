@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Ban, Check, Loader2, ShoppingBag, X } from 'lucide-react';
+import { Ban, Check, Loader2, Lock, ShoppingBag, Sparkles, X } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { AvatarDecoration } from './AvatarDecoration';
 import { preloadDecorationAssets } from './AnimatedAvatarDecoration';
+import { NEW_YEAR_2027_DECORATIONS } from '../data/newYear2027Catalog';
 import { getDecorationMeta } from '../data/shopCatalog';
 import { dedupeById } from '../lib/dedupe';
 import type { AvatarDecoration as AvatarDecorationType, Profile, UserDecoration } from '../types/flick';
@@ -110,18 +111,32 @@ export const ChangeAvatarDecorationSheet: React.FC<ChangeAvatarDecorationSheetPr
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, saving, onClose]);
 
+  const effectiveCatalog = useMemo(() => {
+    const map = new Map(catalog.map((item) => [item.id, item]));
+    const combined = [...catalog];
+    for (const ny of NEW_YEAR_2027_DECORATIONS) {
+      if (!map.has(ny.id)) combined.push(ny);
+    }
+    return dedupeById(combined);
+  }, [catalog]);
+
   const ownedItems = useMemo(() => {
     const ownedSet = new Set(ownedDecorationIds);
-    return dedupeById(catalog.filter((item) => ownedSet.has(item.id)));
-  }, [catalog, ownedDecorationIds]);
+    return dedupeById(effectiveCatalog.filter((item) => ownedSet.has(item.id)));
+  }, [effectiveCatalog, ownedDecorationIds]);
+
+  const lockedNyItems = useMemo(() => {
+    const ownedSet = new Set(ownedDecorationIds);
+    return NEW_YEAR_2027_DECORATIONS.filter((item) => !ownedSet.has(item.id));
+  }, [ownedDecorationIds]);
 
   const selectedMeta = useMemo(() => {
     if (!draftDecorationId) return null;
     return (
-      catalog.find((d) => d.id === draftDecorationId) ??
+      effectiveCatalog.find((d) => d.id === draftDecorationId) ??
       getDecorationMeta(draftDecorationId)
     );
-  }, [catalog, draftDecorationId]);
+  }, [effectiveCatalog, draftDecorationId]);
 
   const selectedRecord = useMemo(
     () => ownedRecords.find((r) => r.decoration_id === draftDecorationId) ?? null,
@@ -378,8 +393,58 @@ export const ChangeAvatarDecorationSheet: React.FC<ChangeAvatarDecorationSheetPr
 
                 {ownedItems.length === 0 && (
                   <p className="text-xs text-[#8E8E98] text-center pt-1">
-                    Visit the Shop tile above to unlock animated decorations like FIRE AURA.
+                    Visit the Shop tile above to unlock animated decorations like FIRE AURA and New Year 2027 frames.
                   </p>
+                )}
+
+                {lockedNyItems.length > 0 && (
+                  <div className="pt-3 border-t border-white/10 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold uppercase tracking-wider text-amber-200 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>New Year 2027 — Locked</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenShop();
+                        }}
+                        className="text-[11px] font-semibold text-amber-200 hover:underline cursor-pointer"
+                      >
+                        Unlock in Shop →
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {lockedNyItems.map((dec) => (
+                        <button
+                          key={dec.id}
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenShop();
+                          }}
+                          className="rounded-xl bg-[#131318] border border-white/10 hover:border-amber-300/45 p-2 flex flex-col items-center text-center gap-1 cursor-pointer opacity-80 hover:opacity-100 transition-opacity"
+                        >
+                          <div className="relative">
+                            <AvatarDecoration
+                              avatarUrl={null}
+                              centerMode="transparent"
+                              decorationId={dec.id}
+                              name={dec.name}
+                              size={36}
+                              fitWithinPx={54}
+                              animated={!reducedMotion}
+                            />
+                            <Lock className="w-3 h-3 text-amber-200 absolute -top-1 -right-1" />
+                          </div>
+                          <span className="text-[10px] font-semibold text-white/85 truncate max-w-full">
+                            {dec.name}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 )}
               </div>
             </div>

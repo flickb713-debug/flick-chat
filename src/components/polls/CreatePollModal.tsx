@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Eye, Plus, Trash2, X } from 'lucide-react';
-import type { Message, PollIconSelection, PollRecord } from '../../types/flick';
+import type { GroupChannel, Message, PollIconSelection, PollRecord } from '../../types/flick';
 import * as api from '../../services/flickApi';
 import { ButtonLoader } from '../PremiumLoader';
 import { PollIconDisplay } from './PollIconDisplay';
@@ -38,6 +38,7 @@ export interface CreatePollModalProps {
   isOpen: boolean;
   conversationId: string;
   channelId?: string | null;
+  channels?: GroupChannel[];
   contextLabel: string;
   isGroup: boolean;
   joinedServers?: JoinedServerSummary[];
@@ -49,12 +50,20 @@ export const CreatePollModal: React.FC<CreatePollModalProps> = ({
   isOpen,
   conversationId,
   channelId,
+  channels,
   contextLabel,
   isGroup,
   joinedServers,
   onClose,
   onCreated,
 }) => {
+  const selectableChannels = useMemo(
+    () => (channels ?? []).filter((ch) => ch.channel_type !== 'voice'),
+    [channels]
+  );
+  const [selectedChannelId, setSelectedChannelId] = useState<string>(
+    channelId || selectableChannels[0]?.id || ''
+  );
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [pollIcon, setPollIcon] = useState<PollIconSelection>(DEFAULT_POLL_ICON);
@@ -70,6 +79,11 @@ export const CreatePollModal: React.FC<CreatePollModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [loadedServers, setLoadedServers] = useState<JoinedServerSummary[]>([]);
   const fetchedServersRef = useRef(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setSelectedChannelId(channelId || selectableChannels[0]?.id || '');
+  }, [isOpen, channelId, selectableChannels]);
 
   // Load real joined servers when not supplied by parent so Server Emoji tab works everywhere
   useEffect(() => {
@@ -149,9 +163,12 @@ export const CreatePollModal: React.FC<CreatePollModalProps> = ({
     setSubmitting(true);
     setError(null);
     try {
+      const targetChannelId = isGroup
+        ? selectedChannelId || channelId || null
+        : null;
       const result = await api.createPoll({
         conversationId,
-        channelId: isGroup ? channelId ?? null : null,
+        channelId: targetChannelId,
         title: title.trim(),
         description: description.trim(),
         iconEmoji: pollIcon.iconEmoji || '📊',
@@ -252,6 +269,27 @@ export const CreatePollModal: React.FC<CreatePollModalProps> = ({
             </div>
           ) : (
             <>
+              {/* Target Server Channel selector */}
+              {isGroup && selectableChannels.length > 0 && (
+                <div>
+                  <label className="mb-1.5 block text-[11px] font-bold uppercase tracking-wider text-white/60">
+                    Target Channel
+                  </label>
+                  <select
+                    value={selectedChannelId}
+                    onChange={(e) => setSelectedChannelId(e.target.value)}
+                    aria-label="Target server channel"
+                    className="h-10 w-full rounded-xl border border-white/15 bg-black px-3.5 text-xs font-medium text-white focus:border-white focus:outline-none"
+                  >
+                    {selectableChannels.map((ch) => (
+                      <option key={ch.id} value={ch.id}>
+                        #{ch.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {/* Poll Header Icon + Name */}
               <div className="flex items-end gap-3">
                 <div className="relative shrink-0">

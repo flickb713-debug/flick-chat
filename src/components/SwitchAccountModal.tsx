@@ -5,6 +5,13 @@ import { BrandLogo } from './BrandLogo';
 import { dedupeByKey } from '../lib/dedupe';
 import { isSafeMediaUrl } from '../lib/validation';
 
+import {
+  checkAccountSlotSessionReady,
+  DEFAULT_ACCOUNT_APP_NAME,
+  readActiveAccountAppName,
+  signOutAccountSlot,
+} from '../lib/multiAccountAuth';
+
 export interface SavedAccount {
   id: string;
   email: string;
@@ -12,6 +19,8 @@ export interface SavedAccount {
   username: string;
   avatarUrl?: string | null;
   lastActiveAt?: string;
+  firebaseUid?: string | null;
+  appName?: string | null;
 }
 
 interface SwitchAccountModalProps {
@@ -45,6 +54,8 @@ export function getSavedAccounts(): SavedAccount[] {
         username: String(a.username || ''),
         avatarUrl: typeof a.avatarUrl === 'string' && isSafeMediaUrl(a.avatarUrl) ? a.avatarUrl : null,
         lastActiveAt: typeof a.lastActiveAt === 'string' ? a.lastActiveAt : undefined,
+        firebaseUid: typeof a.firebaseUid === 'string' && a.firebaseUid.trim() ? a.firebaseUid.trim() : null,
+        appName: typeof a.appName === 'string' && a.appName.trim() ? a.appName.trim() : DEFAULT_ACCOUNT_APP_NAME,
       }));
     return dedupeByKey(sanitized, (a) => a.id);
   } catch {
@@ -61,6 +72,8 @@ export function saveAccountToStorage(account: SavedAccount) {
       username: String(account.username || ''),
       avatarUrl: account.avatarUrl && isSafeMediaUrl(account.avatarUrl) ? account.avatarUrl : null,
       lastActiveAt: new Date().toISOString(),
+      firebaseUid: account.firebaseUid ?? null,
+      appName: account.appName || readActiveAccountAppName(),
     };
     const accounts = getSavedAccounts();
     const idx = accounts.findIndex((a) => a.id === safe.id || (safe.email && a.email === safe.email));
@@ -115,15 +128,39 @@ export const SwitchAccountModal: React.FC<SwitchAccountModalProps> = ({
 }) => {
   const [accounts, setAccounts] = useState<SavedAccount[]>(() => (open ? getSavedAccounts() : []));
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [sessionStatusMap, setSessionStatusMap] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    if (open) {
-      setAccounts(getSavedAccounts());
-      setConfirmRemoveId(null);
-    }
-  }, [open]);
+    if (!open) return;
+    let mounted = true;
+    const list = getSavedAccounts();
+    setAccounts(list);
+    setConfirmRemoveId(null);
+    void Promise.all(
+      list.map(async (acc) => {
+        const ready = acc.id === currentUserId
+          ? true
+          : await checkAccountSlotSessionReady(acc.appName);
+        return [acc.id, ready] as const;
+      })
+    ).then((entries) => {
+      if (!mounted) return;
+      const next: Record<string, boolean> = {};
+      for (const [id, ready] of entries) {
+        next[id] = ready;
+      }
+      setSessionStatusMap(next);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [open, currentUserId]);
 
   const handleConfirmRemove = (idOrEmail: string) => {
+    const target = accounts.find((a) => a.id === idOrEmail || a.email === idOrEmail);
+    if (target && target.id !== currentUserId && target.appName && target.appName !== DEFAULT_ACCOUNT_APP_NAME) {
+      void signOutAccountSlot(target.appName);
+    }
     removeAccountFromStorage(idOrEmail);
     setAccounts(getSavedAccounts());
     setConfirmRemoveId(null);
@@ -218,11 +255,19 @@ export const SwitchAccountModal: React.FC<SwitchAccountModalProps> = ({
                             <p className="font-display text-sm font-bold text-white truncate">
                               {acc.displayName}
                             </p>
-                            {isActive && (
+                            {isActive ? (
                               <span className="px-2 py-0.5 rounded-full bg-white text-black font-bold text-[10px] uppercase tracking-wider shrink-0">
                                 Active
                               </span>
-                            )}
+                            ) : sessionStatusMap[acc.id] ? (
+                              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 font-bold text-[10px] uppercase tracking-wider shrink-0">
+                                Ready
+                              </span>
+                            ) : sessionStatusMap[acc.id] === false ? (
+                              <span className="px-2 py-0.5 rounded-full bg-white/10 border border-white/25 text-white/70 font-bold text-[10px] uppercase tracking-wider shrink-0">
+                                Sign in needed
+                              </span>
+                            ) : null}
                           </div>
                           <p className="text-xs text-[#DADADA] truncate">{handle}</p>
                         </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BadgeCheck,
   Check,
@@ -59,7 +59,9 @@ async function loadCachedInvitePreview(token: string): Promise<InvitePreviewPayl
 export interface ServerInviteCardProps {
   token: string;
   initialPreview?: InvitePreviewPayload | null;
-  onJoinedServer?: (conversationId: string) => void;
+  isAuthenticated?: boolean;
+  onRequireAuth?: () => void;
+  onJoinedServer?: (conversationId: string) => Promise<void> | void;
   className?: string;
 }
 
@@ -75,6 +77,8 @@ export interface ServerInviteCardProps {
 export const ServerInviteCard: React.FC<ServerInviteCardProps> = ({
   token,
   initialPreview = null,
+  isAuthenticated = true,
+  onRequireAuth,
   onJoinedServer,
   className = '',
 }) => {
@@ -86,6 +90,7 @@ export const ServerInviteCard: React.FC<ServerInviteCardProps> = ({
   const [joinError, setJoinError] = useState<string | null>(null);
   const [joinedConvId, setJoinedConvId] = useState<string | null>(null);
   const [bannerFailed, setBannerFailed] = useState(false);
+  const joiningRef = useRef(false);
 
   useEffect(() => {
     setBannerFailed(false);
@@ -123,20 +128,35 @@ export const ServerInviteCard: React.FC<ServerInviteCardProps> = ({
   }, [token, initialPreview]);
 
   const handleJoin = async () => {
-    if (joining) return;
-    if (joinedConvId) {
-      onJoinedServer?.(joinedConvId);
-      return;
-    }
-    if (preview?.status === 'already_member' && preview.group?.id) {
-      onJoinedServer?.(preview.group.id);
-      return;
-    }
-    if (!preview?.valid) return;
+    if (joiningRef.current || joining) return;
 
+    if (!isAuthenticated) {
+      try {
+        sessionStorage.setItem('flick_pending_invite_token', token.trim());
+      } catch {
+        // Ignore storage errors
+      }
+      onRequireAuth?.();
+      return;
+    }
+
+    joiningRef.current = true;
     setJoining(true);
     setJoinError(null);
     try {
+      if (joinedConvId) {
+        await onJoinedServer?.(joinedConvId);
+        return;
+      }
+      if (preview?.status === 'already_member' && preview.group?.id) {
+        await onJoinedServer?.(preview.group.id);
+        return;
+      }
+      if (!preview?.valid) {
+        setJoinError(preview?.error || 'This invite link is no longer valid.');
+        return;
+      }
+
       const res = await acceptGroupInvite(token);
       clearInvitePreviewCache(token);
       const targetId = res.conversationId || preview.group?.id || '';
@@ -151,11 +171,12 @@ export const ServerInviteCard: React.FC<ServerInviteCardProps> = ({
           : prev
       );
       if (targetId && onJoinedServer) {
-        onJoinedServer(targetId);
+        await onJoinedServer(targetId);
       }
     } catch (err) {
       setJoinError(extractApiErrorMessage(err, 'Unable to join this server.'));
     } finally {
+      joiningRef.current = false;
       setJoining(false);
     }
   };

@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { ProfileEffectOverlay } from './ProfileEffectOverlay';
+import { NewYear2027FireworksOverlay } from './NewYear2027FireworksOverlay';
 import { ProfileTagBadge } from './ProfileTagBadge';
 import { StaffTeamBadge } from './RoleBadge';
 import { BrandLogo } from './BrandLogo';
@@ -33,6 +34,7 @@ import {
   validateUsernameSearchQuery,
 } from '../lib/validation';
 import { dedupeById, dedupeByKey } from '../lib/dedupe';
+import { loadProfileEffectDurationSec } from '../lib/profileEffectPrefs';
 import { extractApiErrorMessage } from '../services/flickApi';
 import type { CommunityTemplateType, Conversation, Friendship, Message, Profile } from '../types/flick';
 
@@ -756,6 +758,7 @@ interface FriendProfileModalProps {
   onRemoveFriend: (friendshipId: string) => Promise<void>;
   onBlockUser: (userId: string) => Promise<void>;
   onReportUser: (userId: string, reason: string) => Promise<void>;
+  profileOpeningFireworksEnabled?: boolean;
 }
 
 export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
@@ -770,6 +773,7 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
   onRemoveFriend,
   onBlockUser,
   onReportUser,
+  profileOpeningFireworksEnabled = true,
 }) => {
   const [copied, setCopied] = useState(false);
   const [reporting, setReporting] = useState(false);
@@ -777,13 +781,21 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
   const [busyAction, setBusyAction] = useState(false);
   const [requestSentLocal, setRequestSentLocal] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [nyFireworksOpen, setNyFireworksOpen] = useState(() =>
+    Boolean(profile && profile.id !== currentUserId && profileOpeningFireworksEnabled)
+  );
 
   useEffect(() => {
     setRequestSentLocal(false);
     setActionError(null);
     setReporting(false);
     setReportReason('');
-  }, [profile?.id]);
+    if (profile && profile.id !== currentUserId && profileOpeningFireworksEnabled) {
+      setNyFireworksOpen(true);
+    } else {
+      setNyFireworksOpen(false);
+    }
+  }, [profile?.id, currentUserId, profileOpeningFireworksEnabled]);
 
   const isAcceptedFriend = friendship?.status === 'accepted';
   const isIncomingPending =
@@ -810,7 +822,18 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
             <ProfileEffectOverlay
               effectId={profile.equipped_profile_effect_id}
               animated={!reducedMotion}
-              className="z-20"
+              active={Boolean(profile)}
+              playOnce={true}
+              durationSec={loadProfileEffectDurationSec(currentUserId)}
+              replayKey={profile.id}
+              className="z-[5]"
+            />
+            <NewYear2027FireworksOverlay
+              open={nyFireworksOpen}
+              userName={profile.display_name}
+              reducedMotion={reducedMotion}
+              durationMs={3000}
+              onComplete={() => setNyFireworksOpen(false)}
             />
 
             <div className="relative z-10 space-y-4">

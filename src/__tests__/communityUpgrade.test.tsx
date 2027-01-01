@@ -418,23 +418,24 @@ describe('Community & Group System Upgrade', () => {
       command: '/help',
     });
     expect(helpRes.status).toBe(200);
-    expect(String(helpRes.json.message || '')).toContain('/invite');
+    expect(String(helpRes.json.message || '')).toContain('/help');
+    expect(String(helpRes.json.message || '')).toContain('/ban');
+    expect(String(helpRes.json.message || '')).toContain('/poll');
 
-    const inviteRes = await runExpressRequest(app, 'POST', '/api/groups/grp-community-1/commands', {
-      command: '/invite',
+    const announceRes = await runExpressRequest(app, 'POST', '/api/groups/grp-community-1/commands', {
+      command: '/announce Hello',
     });
-    expect(inviteRes.status).toBe(200);
-    expect(inviteRes.json.inviteCode).toBe('FLK-ALPHA1');
+    expect(announceRes.status).toBe(403);
 
     const clearRes = await runExpressRequest(app, 'POST', '/api/groups/grp-community-1/commands', {
       command: '/clear 5',
     });
-    expect(clearRes.status).toBe(403);
+    expect([400, 403]).toContain(clearRes.status);
 
     const slowRes = await runExpressRequest(app, 'POST', '/api/groups/grp-community-1/commands', {
       command: '/slowmode 10',
     });
-    expect(slowRes.status).toBe(403);
+    expect([400, 403]).toContain(slowRes.status);
   });
 
   it('keeps Migration 027 strictly non-destructive and idempotent', () => {

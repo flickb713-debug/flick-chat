@@ -1,8 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Ban, Check, Loader2, ShoppingBag, Sparkles, X } from 'lucide-react';
+import { Ban, Check, Loader2, Lock, RotateCcw, ShoppingBag, Sparkles, X } from 'lucide-react';
+import { NEW_YEAR_2027_EFFECTS } from '../data/newYear2027Catalog';
 import { DEFAULT_PROFILE_EFFECTS, getProfileEffectMeta } from '../data/shopCatalog';
 import { dedupeById } from '../lib/dedupe';
+import {
+  loadProfileEffectDurationSec,
+  PROFILE_EFFECT_DURATION_OPTIONS,
+  saveProfileEffectDurationSec,
+  type ProfileEffectDurationSec,
+} from '../lib/profileEffectPrefs';
 import { isSafeMediaUrl } from '../lib/validation';
 import type { Profile, ProfileEffect, UserProfileEffect } from '../types/flick';
 import { Avatar } from './Avatar';
@@ -15,9 +22,10 @@ interface ChangeProfileEffectSheetProps {
   ownedEffectIds: string[];
   ownedRecords?: UserProfileEffect[];
   equippedEffectId: string | null;
+  durationSec?: ProfileEffectDurationSec;
   reducedMotion: boolean;
   onClose: () => void;
-  onSave: (effectId: string | null) => Promise<void>;
+  onSave: (effectId: string | null, durationSec: ProfileEffectDurationSec) => Promise<void>;
   onOpenShop: () => void;
 }
 
@@ -39,21 +47,29 @@ export const ChangeProfileEffectSheet: React.FC<ChangeProfileEffectSheetProps> =
   ownedEffectIds,
   ownedRecords = [],
   equippedEffectId,
+  durationSec,
   reducedMotion,
   onClose,
   onSave,
   onOpenShop,
 }) => {
   const [draftEffectId, setDraftEffectId] = useState<string | null>(equippedEffectId);
+  const resolvedInitialDuration = durationSec ?? loadProfileEffectDurationSec(profile.id);
+  const [draftDurationSec, setDraftDurationSec] = useState<ProfileEffectDurationSec>(
+    resolvedInitialDuration
+  );
+  const [previewReplayKey, setPreviewReplayKey] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setDraftEffectId(equippedEffectId ?? null);
+      setDraftDurationSec(durationSec ?? loadProfileEffectDurationSec(profile.id));
+      setPreviewReplayKey((k) => k + 1);
       setError(null);
     }
-  }, [open, equippedEffectId]);
+  }, [open, equippedEffectId, durationSec, profile.id]);
 
   useEffect(() => {
     if (!open) return;
@@ -66,12 +82,25 @@ export const ChangeProfileEffectSheet: React.FC<ChangeProfileEffectSheetProps> =
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, saving, onClose]);
 
-  const effectiveCatalog = catalog.length > 0 ? catalog : DEFAULT_PROFILE_EFFECTS;
+  const effectiveCatalog = useMemo(() => {
+    const base = catalog.length > 0 ? catalog : DEFAULT_PROFILE_EFFECTS;
+    const map = new Map(base.map((item) => [item.id, item]));
+    const combined = [...base];
+    for (const ny of NEW_YEAR_2027_EFFECTS) {
+      if (!map.has(ny.id)) combined.push(ny);
+    }
+    return dedupeById(combined);
+  }, [catalog]);
 
   const ownedItems = useMemo(() => {
     const ownedSet = new Set(ownedEffectIds);
     return dedupeById(effectiveCatalog.filter((item) => ownedSet.has(item.id)));
   }, [effectiveCatalog, ownedEffectIds]);
+
+  const lockedNyEffects = useMemo(() => {
+    const ownedSet = new Set(ownedEffectIds);
+    return NEW_YEAR_2027_EFFECTS.filter((item) => !ownedSet.has(item.id));
+  }, [ownedEffectIds]);
 
   const selectedMeta = useMemo(() => {
     if (!draftEffectId) return null;
@@ -87,13 +116,16 @@ export const ChangeProfileEffectSheet: React.FC<ChangeProfileEffectSheetProps> =
   );
 
   const acquiredLabel = formatAcquiredDate(selectedRecord?.purchased_at);
-  const hasUnsavedChange = (draftEffectId ?? null) !== (equippedEffectId ?? null);
+  const hasUnsavedChange =
+    (draftEffectId ?? null) !== (equippedEffectId ?? null) ||
+    draftDurationSec !== resolvedInitialDuration;
 
   const handleSave = async () => {
     setSaving(true);
     setError(null);
     try {
-      await onSave(draftEffectId ?? null);
+      const savedDuration = saveProfileEffectDurationSec(draftDurationSec, profile.id);
+      await onSave(draftEffectId ?? null, savedDuration);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update profile effect.');
@@ -159,7 +191,11 @@ export const ChangeProfileEffectSheet: React.FC<ChangeProfileEffectSheetProps> =
                 <ProfileEffectOverlay
                   effectId={draftEffectId}
                   animated={!reducedMotion}
-                  className="z-10"
+                  active={open}
+                  playOnce={true}
+                  durationSec={draftDurationSec}
+                  replayKey={`${draftEffectId ?? 'none'}-${draftDurationSec}-${previewReplayKey}`}
+                  className="z-[5]"
                 />
 
                 <div className="relative h-24 w-full bg-[#07070A] overflow-hidden">
@@ -176,7 +212,7 @@ export const ChangeProfileEffectSheet: React.FC<ChangeProfileEffectSheetProps> =
                   <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-black/30 to-transparent" />
                 </div>
 
-                <div className="relative z-[5] px-5 pb-4 flex flex-col items-center text-center">
+                <div className="relative z-10 px-5 pb-4 flex flex-col items-center text-center">
                   <div className="-mt-10 rounded-full p-1 bg-[#0B0B0F]">
                     <Avatar
                       src={profile.avatar_url}
@@ -193,11 +229,67 @@ export const ChangeProfileEffectSheet: React.FC<ChangeProfileEffectSheetProps> =
                     <p className="text-[11px] text-[#A1A1AA] mt-0.5">
                       {acquiredLabel ? `Acquired ${acquiredLabel} · ` : ''}
                       {selectedMeta.rarity}
+                      {' · '}
+                      {draftDurationSec}s playback
                     </p>
                   ) : (
                     <p className="text-[11px] text-[#8E8E98] mt-0.5">
                       Display your profile card cleanly without an overlay effect
                     </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Effect Duration Selector (3s / 4s / 5s / 6s) */}
+              <div className="flex items-center justify-between gap-3 px-1">
+                <div className="min-w-0">
+                  <p className="font-display text-xs font-bold text-white">
+                    Playback Duration
+                  </p>
+                  <p className="text-[11px] text-[#8E8E98]">
+                    Plays once each time you open your profile
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <div
+                    role="radiogroup"
+                    aria-label="Profile effect duration"
+                    className="inline-flex items-center p-1 rounded-xl bg-[#18181F] border border-[#2A2A34]"
+                  >
+                    {PROFILE_EFFECT_DURATION_OPTIONS.map((sec) => {
+                      const activeOpt = draftDurationSec === sec;
+                      return (
+                        <button
+                          key={sec}
+                          type="button"
+                          role="radio"
+                          aria-checked={activeOpt}
+                          data-testid={`effect-duration-${sec}s`}
+                          onClick={() => {
+                            setDraftDurationSec(sec);
+                            setPreviewReplayKey((k) => k + 1);
+                          }}
+                          className={`min-h-[30px] px-2.5 rounded-lg text-xs font-mono-tabular font-semibold transition-colors cursor-pointer ${
+                            activeOpt
+                              ? 'bg-white text-black shadow-sm'
+                              : 'text-[#A1A1AA] hover:text-white'
+                          }`}
+                        >
+                          {sec}s
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {draftEffectId && (
+                    <button
+                      type="button"
+                      onClick={() => setPreviewReplayKey((k) => k + 1)}
+                      aria-label="Replay effect preview"
+                      title="Replay preview"
+                      className="min-h-[38px] min-w-[38px] rounded-xl bg-[#18181F] hover:bg-[#24242E] border border-[#2A2A34] flex items-center justify-center text-[#D4D4D8] hover:text-white cursor-pointer transition-colors"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    </button>
                   )}
                 </div>
               </div>
@@ -267,7 +359,10 @@ export const ChangeProfileEffectSheet: React.FC<ChangeProfileEffectSheetProps> =
                         key={eff.id}
                         type="button"
                         whileTap={reducedMotion ? undefined : { scale: 0.96 }}
-                        onClick={() => setDraftEffectId(eff.id)}
+                        onClick={() => {
+                          setDraftEffectId(eff.id);
+                          setPreviewReplayKey((k) => k + 1);
+                        }}
                         aria-label={`Select ${eff.name}`}
                         aria-pressed={isSelected}
                         className={`relative aspect-square rounded-2xl p-2 flex flex-col items-center justify-end gap-1.5 border overflow-hidden transition-all cursor-pointer ${
@@ -297,8 +392,54 @@ export const ChangeProfileEffectSheet: React.FC<ChangeProfileEffectSheetProps> =
 
                 {ownedItems.length === 0 && (
                   <p className="text-xs text-[#8E8E98] text-center pt-1">
-                    Visit the Shop tile above to unlock Bonsai Eternity, Spider-Man Inspired, and Venom Inspired effects.
+                    Visit the Shop tile above to unlock animated effects like New Year 2027 Fireworks, Starfall, and Neon Galaxy Aura.
                   </p>
+                )}
+
+                {lockedNyEffects.length > 0 && (
+                  <div className="pt-3 border-t border-white/10 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold uppercase tracking-wider text-amber-200 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>New Year 2027 Effects — Locked</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenShop();
+                        }}
+                        className="text-[11px] font-semibold text-amber-200 hover:underline cursor-pointer"
+                      >
+                        Unlock in Shop →
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {lockedNyEffects.map((eff) => (
+                        <button
+                          key={eff.id}
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenShop();
+                          }}
+                          className="relative rounded-xl bg-[#131318] border border-white/10 hover:border-amber-300/45 p-2 flex flex-col items-center text-center gap-1 cursor-pointer overflow-hidden opacity-85 hover:opacity-100 transition-opacity"
+                        >
+                          <div className="relative w-12 h-12 rounded-lg overflow-hidden bg-black/50 flex items-center justify-center">
+                            <ProfileEffectOverlay
+                              effectId={eff.id}
+                              variant="compact"
+                              animated={!reducedMotion}
+                            />
+                            <Lock className="relative z-10 w-3.5 h-3.5 text-amber-200" />
+                          </div>
+                          <span className="text-[10px] font-semibold text-white/85 truncate max-w-full">
+                            {eff.name}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 )}
               </div>
             </div>

@@ -23,6 +23,8 @@ import { ChatThread } from './ChatThread';
 import type { VideoFullscreenLaunchPayload } from './ChatVideoMessage';
 import { AsyncStateView } from './LoadingSpinner';
 import { ProfileTagBadge } from './ProfileTagBadge';
+import { OfficialBoardBanner } from './OfficialBoardBanner';
+import type { OfficialBoardConfig } from '../lib/officialBoard';
 import { ServerTagBadge } from './ServerTagBadge';
 import { StaffTeamBadge } from './RoleBadge';
 import { dedupeById, dedupeByKey } from '../lib/dedupe';
@@ -165,6 +167,8 @@ interface HomeWorkspaceProps {
   ) => Promise<void | { pending?: boolean; message?: string }>;
   isVisible?: boolean;
   onMessagesViewed?: (convId: string, messageIds: string[]) => void;
+  profileOpeningFireworksEnabled?: boolean;
+  officialBoardConfig?: OfficialBoardConfig | null;
 }
 
 export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
@@ -188,6 +192,8 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   shardsState,
   streaksByConv,
   coinSyncing = false,
+  profileOpeningFireworksEnabled = true,
+  officialBoardConfig = null,
   coinConfirmed = true,
   onOpenShards,
   onOpenCoinCenter,
@@ -391,6 +397,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               reducedMotion={reducedMotion}
               shardsState={shardsState}
               onOpenShards={onOpenShards}
+              profileOpeningFireworksEnabled={profileOpeningFireworksEnabled}
               channels={activeConversation.channels ?? []}
               categories={
                 categoriesByConv?.[activeConversation.id]?.length
@@ -632,6 +639,9 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                     message={workspaceError}
                     onRetry={onRetryWorkspace}
                   />
+                )}
+                {officialBoardConfig && (
+                  <OfficialBoardBanner config={officialBoardConfig} />
                 )}
                 {/* Segmented Navigation: Friends | Chats | Groups */}
                 <nav

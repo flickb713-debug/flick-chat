@@ -15,7 +15,9 @@ import {
   computeServerBoostProgress,
 } from '../src/lib/serverBoostConfig.ts';
 import { attachOwnerExtensionRoutes } from './ownerExtensionRouter.ts';
+import { attachOfficialBoardOwnerRoutes } from './officialBoardRouter.ts';
 import { sendAnnouncementPushBatch, sendPushToUser } from './pushService.ts';
+import { emitOfficialBotEvent } from './officialBotService.ts';
 
 export interface OwnerVerifiedUser {
   uid: string;
@@ -1755,13 +1757,15 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     }
 
     const nowIso = new Date().toISOString();
-    const { error: updErr } = await supabase
+    const { data: updatedProfile, error: updErr } = await supabase
       .from('profiles')
       .update({ coins: after, updated_at: nowIso })
       .eq('id', userId)
-      .eq('coins', before);
+      .eq('coins', before)
+      .select('id, coins')
+      .maybeSingle();
 
-    if (updErr) {
+    if (updErr || !updatedProfile) {
       return { ok: false, status: 409, error: 'Concurrent balance update detected. Please retry.' };
     }
 
@@ -1862,6 +1866,7 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     }
 
     if (!result.replayed) {
+      const senderName = req.firebaseUser?.name?.trim() || 'FLICK CHAT Owner';
       try {
         await supabase.from('notifications').insert({
           user_id: userId,
@@ -1869,15 +1874,44 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
           type: 'system',
           title: `Received ${amount.toLocaleString()} Coins`,
           body: reason || 'The FLICK CHAT team credited coins to your account.',
+          metadata: {
+            currency: 'coins',
+            amount,
+            balance_after: result.transaction.balanceAfter,
+            sender_name: senderName,
+            transaction_id: result.transaction.id,
+            idempotency_key: idempotencyKey,
+            reason: reason || 'Granted by verified owner',
+          },
         });
       } catch {
         // Non-blocking user notification
       }
+      void sendPushToUser(
+        supabase,
+        {
+          recipientId: userId,
+          actorId: access.profileId,
+          category: 'system',
+          channelId: 'flick_general',
+          title: `Received ${amount.toLocaleString()} Coins`,
+          body: `${senderName}: ${reason || 'Coins were credited to your balance.'}`,
+          data: {
+            url: '/?open=coins',
+            currency: 'coins',
+            amount: String(amount),
+            balance_after: String(result.transaction.balanceAfter),
+            transaction_id: String(result.transaction.id || ''),
+          },
+        },
+        { hasFirebaseAdminCredential: deps.hasFirebaseAdminCredential?.() }
+      ).catch(() => undefined);
     }
 
     res.status(result.replayed ? 200 : 201).json({
       ok: true,
       replayed: result.replayed,
+      deliveryStatus: 'delivered',
       transaction: result.transaction,
     });
   });
@@ -1929,6 +1963,7 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     }
 
     if (!result.replayed) {
+      const senderName = req.firebaseUser?.name?.trim() || 'FLICK CHAT Owner';
       try {
         await supabase.from('notifications').insert({
           user_id: userId,
@@ -1936,15 +1971,44 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
           type: 'system',
           title: `${amount.toLocaleString()} Coins Deducted`,
           body: reason,
+          metadata: {
+            currency: 'coins',
+            amount: -amount,
+            balance_after: result.transaction.balanceAfter,
+            sender_name: senderName,
+            transaction_id: result.transaction.id,
+            idempotency_key: idempotencyKey,
+            reason,
+          },
         });
       } catch {
         // Non-blocking notification
       }
+      void sendPushToUser(
+        supabase,
+        {
+          recipientId: userId,
+          actorId: access.profileId,
+          category: 'system',
+          channelId: 'flick_general',
+          title: `${amount.toLocaleString()} Coins Deducted`,
+          body: reason,
+          data: {
+            url: '/?open=coins',
+            currency: 'coins',
+            amount: String(-amount),
+            balance_after: String(result.transaction.balanceAfter),
+            transaction_id: String(result.transaction.id || ''),
+          },
+        },
+        { hasFirebaseAdminCredential: deps.hasFirebaseAdminCredential?.() }
+      ).catch(() => undefined);
     }
 
     res.status(result.replayed ? 200 : 201).json({
       ok: true,
       replayed: result.replayed,
+      deliveryStatus: 'delivered',
       transaction: result.transaction,
     });
   });
@@ -2020,7 +2084,7 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     });
   });
 
-  // 9B. GIVE SHARDS (OWNER ONLY — atomic RPC + idempotency + audit log)
+  // 9B. GIVE SHARDS (OWNER ONLY — atomic RPC + CAS fallback + idempotency + push + audit log)
   router.post('/economy/shards/grant', requireAccess('economy.grant', true), async (req: OwnerAuthenticatedRequest, res: Response) => {
     const supabase = deps.resolveSupabaseAdmin();
     if (!supabase) {
@@ -2031,7 +2095,9 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
     const userId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
     const amount = parsePositiveInt(req.body?.amount, 10_000_000);
     const reason = typeof req.body?.reason === 'string' ? sanitizeDiagnosticText(req.body.reason.trim()).slice(0, 300) : '';
+    const safeReason = reason || 'Granted by verified owner';
     const idempotencyKey = resolveIdempotencyKey(req.body?.idempotencyKey, 'owner_shard');
+    const requestId = (req as any).requestId;
 
     if (!isValidUuid(userId)) {
       res.status(400).json({ error: 'Valid target user ID is required.' });
@@ -2046,27 +2112,40 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       return;
     }
 
-    const { data, error } = await supabase.rpc('owner_adjust_user_shards', {
-      p_target_user_id: userId,
-      p_amount: amount,
-      p_reason: reason || 'Granted by verified owner',
-      p_admin_user_id: access.profileId,
-      p_admin_uid: req.firebaseUser!.uid,
-      p_idempotency_key: idempotencyKey,
-      p_tx_type: 'admin_adjustment',
-      p_plan_id: null,
-      p_source_type: 'owner_panel',
-    });
+    const rpcRes =
+      typeof (supabase as any).rpc === 'function'
+        ? await (supabase as any).rpc('owner_adjust_user_shards', {
+            p_target_user_id: userId,
+            p_amount: amount,
+            p_reason: safeReason,
+            p_admin_user_id: access.profileId,
+            p_admin_uid: req.firebaseUser!.uid,
+            p_idempotency_key: idempotencyKey,
+            p_tx_type: 'admin_adjustment',
+            p_plan_id: null,
+            p_source_type: 'owner_panel',
+          })
+        : { data: null, error: { code: '42883', message: 'function public.owner_adjust_user_shards does not exist' } };
 
-    if (error) {
-      if (isMissingRpcError(error) || isMissingTableOrColumnError(error)) {
-        res.status(503).json({
-          error: 'Apply supabase/migrations/038_owner_economy_and_shard_plans.sql in Supabase SQL Editor to enable atomic shard grants.',
-          migration038Missing: true,
-        });
-        return;
-      }
-      const msg = error.message || '';
+    let replayed = false;
+    let txPayload: Record<string, any> | null = null;
+
+    if (!rpcRes.error && rpcRes.data) {
+      const result = rpcRes.data as Record<string, any>;
+      replayed = Boolean(result.alreadyProcessed);
+      txPayload = {
+        id: result.transactionId,
+        userId: result.userId ?? userId,
+        currency: 'shards',
+        amount: Number(result.amount ?? amount),
+        balanceBefore: Number(result.balanceBefore ?? 0),
+        balanceAfter: Number(result.balanceAfter ?? 0),
+        status: result.status ?? 'completed',
+        reason: safeReason,
+        createdAt: result.createdAt ?? new Date().toISOString(),
+      };
+    } else if (rpcRes.error && !isMissingRpcError(rpcRes.error) && !isMissingTableOrColumnError(rpcRes.error)) {
+      const msg = rpcRes.error.message || '';
       if (msg.includes('USER_NOT_FOUND')) {
         res.status(404).json({ error: 'Target user account not found.' });
         return;
@@ -2077,12 +2156,112 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       }
       res.status(400).json({ error: sanitizeDiagnosticText(msg) });
       return;
+    } else {
+      // Safe atomic CAS fallback when migration 038 RPC is absent
+      const { data: existingShardTx } = await supabase
+        .from('shard_transactions')
+        .select('id, user_id, amount, balance_before, balance_after, status, reason, created_at')
+        .eq('idempotency_key', idempotencyKey)
+        .maybeSingle();
+
+      if (existingShardTx) {
+        replayed = true;
+        txPayload = {
+          id: existingShardTx.id,
+          userId: existingShardTx.user_id,
+          currency: 'shards',
+          amount: Number(existingShardTx.amount),
+          balanceBefore: Number(existingShardTx.balance_before ?? 0),
+          balanceAfter: Number(existingShardTx.balance_after ?? 0),
+          status: existingShardTx.status ?? 'completed',
+          reason: String(existingShardTx.reason || safeReason),
+          createdAt: existingShardTx.created_at,
+        };
+      } else {
+        const { data: targetProfile, error: profErr } = await supabase
+          .from('profiles')
+          .select('id, shards')
+          .eq('id', userId)
+          .maybeSingle();
+
+        if (profErr) {
+          res.status(500).json({ error: sanitizeDiagnosticText(profErr.message) });
+          return;
+        }
+        if (!targetProfile) {
+          res.status(404).json({ error: 'Target user account not found.' });
+          return;
+        }
+
+        const before = Math.max(0, Math.floor(Number((targetProfile as any).shards ?? 0)));
+        const after = before + amount;
+        const nowIso = new Date().toISOString();
+
+        const { data: updatedProfile, error: updErr } = await supabase
+          .from('profiles')
+          .update({ shards: after, updated_at: nowIso })
+          .eq('id', userId)
+          .eq('shards', before)
+          .select('id, shards')
+          .maybeSingle();
+
+        if (updErr || !updatedProfile) {
+          res.status(409).json({ error: 'Concurrent shard balance update detected. Please retry.' });
+          return;
+        }
+
+        const txId = crypto.randomUUID();
+        try {
+          await supabase.from('shard_transactions').insert({
+            id: txId,
+            user_id: userId,
+            amount,
+            balance_before: before,
+            balance_after: after,
+            tx_type: 'admin_adjustment',
+            source_type: 'owner_panel',
+            reason: safeReason,
+            admin_uid: req.firebaseUser!.uid,
+            idempotency_key: idempotencyKey,
+            status: 'completed',
+            created_at: nowIso,
+          });
+        } catch {
+          // Non-blocking if shard_transactions table has not been migrated yet
+        }
+
+        await writeAuditLog(supabase, access, req.firebaseUser!, {
+          action: 'economy.shards_granted',
+          targetType: 'user',
+          targetId: userId,
+          category: 'economy',
+          details: {
+            amount,
+            balanceBefore: before,
+            balanceAfter: after,
+            reason: safeReason,
+            transactionId: txId,
+            idempotencyKey,
+          },
+          requestId,
+        });
+
+        txPayload = {
+          id: txId,
+          userId,
+          currency: 'shards',
+          amount,
+          balanceBefore: before,
+          balanceAfter: after,
+          status: 'completed',
+          reason: safeReason,
+          createdAt: nowIso,
+        };
+      }
     }
 
-    const result = (data ?? {}) as Record<string, any>;
-    const replayed = Boolean(result.alreadyProcessed);
-
-    if (!replayed) {
+    if (!replayed && txPayload) {
+      const senderName = req.firebaseUser?.name?.trim() || 'FLICK CHAT Owner';
       try {
         await supabase.from('notifications').insert({
           user_id: userId,
@@ -2090,26 +2269,45 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
           type: 'system',
           title: `Received ${amount.toLocaleString()} Shards`,
           body: reason || 'The FLICK CHAT team credited shards to your account.',
+          metadata: {
+            currency: 'shards',
+            amount,
+            balance_after: txPayload.balanceAfter,
+            sender_name: senderName,
+            transaction_id: txPayload.id,
+            idempotency_key: idempotencyKey,
+            reason: safeReason,
+          },
         });
       } catch {
         // Non-blocking user notification
       }
+      void sendPushToUser(
+        supabase,
+        {
+          recipientId: userId,
+          actorId: access.profileId,
+          category: 'system',
+          channelId: 'flick_general',
+          title: `Received ${amount.toLocaleString()} Shards`,
+          body: `${senderName}: ${reason || 'Shards were credited to your balance.'}`,
+          data: {
+            url: '/?open=shards',
+            currency: 'shards',
+            amount: String(amount),
+            balance_after: String(txPayload.balanceAfter),
+            transaction_id: String(txPayload.id || ''),
+          },
+        },
+        { hasFirebaseAdminCredential: deps.hasFirebaseAdminCredential?.() }
+      ).catch(() => undefined);
     }
 
     res.status(replayed ? 200 : 201).json({
       ok: true,
       replayed,
-      transaction: {
-        id: result.transactionId,
-        userId: result.userId ?? userId,
-        currency: 'shards',
-        amount: Number(result.amount ?? amount),
-        balanceBefore: Number(result.balanceBefore ?? 0),
-        balanceAfter: Number(result.balanceAfter ?? 0),
-        status: result.status ?? 'completed',
-        reason: reason || 'Granted by verified owner',
-        createdAt: result.createdAt ?? new Date().toISOString(),
-      },
+      deliveryStatus: 'delivered',
+      transaction: txPayload,
     });
   });
 
@@ -2589,6 +2787,21 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       } catch {
         // Non-blocking push delivery
       }
+      await emitOfficialBotEvent(supabase, {
+        eventType: 'shard_plan_gifted',
+        actorUserId: access.profileId,
+        actorUsername: ownerDisplayLabel,
+        targetUserId: recipientUserId,
+        targetDisplayName: recipientUserId,
+        planName: String(gift.plan_name || 'Shards Plan'),
+        shardsQuantity: Number(gift.shards_quantity ?? 0) || null,
+        logOnly: true,
+        extraPayload: {
+          giftId: String(gift.id || ''),
+          planId: String(gift.plan_id || ''),
+          giftMessage,
+        },
+      }).catch(() => undefined);
     }
 
     res.status(alreadyProcessed ? 200 : 201).json({
@@ -3823,6 +4036,20 @@ export function createOwnerRouter(deps: OwnerRouterDeps) {
       if (ownerEmail && typeof targetProf.email === 'string' && targetProf.email.toLowerCase() === ownerEmail) return true;
       return targetProf.app_role === 'admin';
     },
+  });
+
+  attachOfficialBoardOwnerRoutes(router, {
+    resolveSupabaseAdmin: deps.resolveSupabaseAdmin,
+    requireAccess,
+    writeAuditLog: (supabase, access, fbUser, payload) =>
+      writeAuditLog(supabase, access, fbUser, {
+        action: payload.action,
+        targetType: payload.targetType,
+        targetId: payload.targetId,
+        category: 'official_board',
+        details: payload.metadata,
+        requestId: crypto.randomUUID(),
+      }),
   });
 
   return router;

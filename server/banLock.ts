@@ -527,3 +527,252 @@ export async function revokePlatformMute(
 
   return { ok: true };
 }
+export interface AccountShardRestrictionState {
+  isRestricted: boolean;
+  restrictionId: string | null;
+  scope: 'account';
+  reason: string;
+  expiresAt: string | null;
+  issuedAt: string | null;
+  issuedBy: string | null;
+}
+
+/**
+ * Checks whether ONE exact user account UUID has an active account-level Shard restriction.
+ * Never checks IP, email, device ID, or any linked accounts — strictly scoped to `user_id`.
+ */
+export async function checkAccountShardRestriction(
+  supabase: SupabaseClient,
+  userId: string,
+  nowMs = Date.now()
+): Promise<AccountShardRestrictionState> {
+  const cleanUserId = String(userId || '').trim();
+  const base: AccountShardRestrictionState = {
+    isRestricted: false,
+    restrictionId: null,
+    scope: 'account',
+    reason: '',
+    expiresAt: null,
+    issuedAt: null,
+    issuedBy: null,
+  };
+  if (!cleanUserId) return base;
+
+  try {
+    const { data, error } = await supabase
+      .from('account_shard_restrictions')
+      .select('id, user_id, scope, reason, expires_at, issued_by, is_active, created_at')
+      .eq('user_id', cleanUserId)
+      .eq('is_active', true)
+      .eq('scope', 'account')
+      .maybeSingle();
+
+    if (error || !data) return base;
+
+    const expiresAt = typeof data.expires_at === 'string' ? data.expires_at : null;
+    if (expiresAt && !isFutureIsoTimestamp(expiresAt, nowMs)) {
+      const nowIso = new Date(nowMs).toISOString();
+      await supabase
+        .from('account_shard_restrictions')
+        .update({
+          is_active: false,
+          revoked_at: nowIso,
+          revoke_reason: 'Temporary shard restriction expired automatically',
+          updated_at: nowIso,
+        })
+        .eq('id', data.id)
+        .eq('user_id', cleanUserId);
+      return base;
+    }
+
+    return {
+      isRestricted: true,
+      restrictionId: String(data.id),
+      scope: 'account',
+      reason: typeof data.reason === 'string' ? data.reason : '',
+      expiresAt,
+      issuedAt: typeof data.created_at === 'string' ? data.created_at : null,
+      issuedBy: typeof data.issued_by === 'string' ? data.issued_by : null,
+    };
+  } catch {
+    return base;
+  }
+}
+
+export async function issueAccountShardRestriction(
+  supabase: SupabaseClient,
+  params: {
+    targetUserId: string;
+    actorUserId: string | null;
+    reason?: string;
+    expiresAt?: string | null;
+    isProtectedTarget?: boolean;
+  }
+): Promise<{ ok: boolean; statusCode?: number; error?: string; restriction?: any }> {
+  const targetUserId = String(params.targetUserId || '').trim();
+  if (!targetUserId) {
+    return { ok: false, statusCode: 400, error: 'Target account ID is required.' };
+  }
+  if (params.actorUserId && params.actorUserId === targetUserId) {
+    return { ok: false, statusCode: 400, error: 'You cannot shard-ban your own account.' };
+  }
+  if (params.isProtectedTarget) {
+    return { ok: false, statusCode: 403, error: 'Protected owner accounts cannot be shard-banned.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const reason = (params.reason || '').trim().slice(0, 500) || 'Shard access restricted by owner.';
+
+  // Verify target account exists cleanly
+  const { data: targetProf, error: profErr } = await supabase
+    .from('profiles')
+    .select('id, username, display_name')
+    .eq('id', targetUserId)
+    .maybeSingle();
+
+  if (profErr || !targetProf) {
+    return { ok: false, statusCode: 404, error: 'Target user account not found.' };
+  }
+
+  // Deactivate any previous active shard restriction for this EXACT user_id only
+  const prevRes = await supabase
+    .from('account_shard_restrictions')
+    .update({
+      is_active: false,
+      revoked_at: nowIso,
+      revoked_by: params.actorUserId,
+      revoke_reason: 'Superseded by updated shard restriction',
+      updated_at: nowIso,
+    })
+    .eq('user_id', targetUserId)
+    .eq('is_active', true);
+
+  if (prevRes.error && isMissingModerationTableError(prevRes.error)) {
+    return {
+      ok: false,
+      statusCode: 503,
+      error: 'Apply supabase/migrations/058_official_bot_and_shard_ban_scope.sql first.',
+    };
+  }
+
+  const { data, error } = await supabase
+    .from('account_shard_restrictions')
+    .insert({
+      user_id: targetUserId,
+      scope: 'account',
+      reason,
+      issued_by: params.actorUserId,
+      is_active: true,
+      expires_at: params.expiresAt ?? null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    })
+    .select('*')
+    .single();
+
+  if (error) {
+    if (isMissingModerationTableError(error)) {
+      return {
+        ok: false,
+        statusCode: 503,
+        error: 'Apply supabase/migrations/058_official_bot_and_shard_ban_scope.sql first.',
+      };
+    }
+    return { ok: false, statusCode: 400, error: error.message };
+  }
+
+  return {
+    ok: true,
+    restriction: {
+      ...data,
+      target: targetProf,
+    },
+  };
+}
+
+export async function revokeAccountShardRestriction(
+  supabase: SupabaseClient,
+  params: {
+    targetUserId: string;
+    actorUserId: string | null;
+    reason?: string;
+  }
+): Promise<{ ok: boolean; statusCode?: number; error?: string; revokedCount: number }> {
+  const targetUserId = String(params.targetUserId || '').trim();
+  if (!targetUserId) {
+    return { ok: false, statusCode: 400, error: 'Target account ID is required.', revokedCount: 0 };
+  }
+  const nowIso = new Date().toISOString();
+  const revokeReason = (params.reason || '').trim().slice(0, 500) || 'Revoked by owner';
+
+  const { data, error } = await supabase
+    .from('account_shard_restrictions')
+    .update({
+      is_active: false,
+      revoked_by: params.actorUserId,
+      revoked_at: nowIso,
+      revoke_reason: revokeReason,
+      updated_at: nowIso,
+    })
+    .eq('user_id', targetUserId)
+    .eq('is_active', true)
+    .select('id');
+
+  if (error) {
+    if (isMissingModerationTableError(error)) {
+      return {
+        ok: false,
+        statusCode: 503,
+        error: 'Apply supabase/migrations/058_official_bot_and_shard_ban_scope.sql first.',
+        revokedCount: 0,
+      };
+    }
+    return { ok: false, statusCode: 400, error: error.message, revokedCount: 0 };
+  }
+
+  return { ok: true, revokedCount: Array.isArray(data) ? data.length : 0 };
+}
+
+export async function listAccountShardRestrictions(
+  supabase: SupabaseClient,
+  activeOnly = true
+): Promise<{ restrictions: any[]; migration058Applied: boolean; error?: string }> {
+  let query = supabase
+    .from('account_shard_restrictions')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(200);
+
+  if (activeOnly) {
+    query = query.eq('is_active', true);
+  }
+
+  const res = await query;
+  if (res.error) {
+    if (isMissingModerationTableError(res.error)) {
+      return { restrictions: [], migration058Applied: false };
+    }
+    return { restrictions: [], migration058Applied: true, error: res.error.message };
+  }
+
+  const rows = res.data ?? [];
+  const userIds = Array.from(new Set(rows.map((r: any) => String(r.user_id || '')).filter(Boolean)));
+  const profileMap = new Map<string, any>();
+  if (userIds.length > 0) {
+    const { data: profs } = await supabase
+      .from('profiles')
+      .select('id, username, display_name, avatar_url')
+      .in('id', userIds);
+    for (const p of profs ?? []) {
+      profileMap.set(String((p as any).id), p);
+    }
+  }
+
+  return {
+    restrictions: rows.map((r: any) => ({
+      ...r,
+      target: profileMap.get(String(r.user_id)) ?? null,
+    })),
+    migration058Applied: true,
+  };
+}

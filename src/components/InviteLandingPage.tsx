@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -57,6 +57,7 @@ export const InviteLandingPage: React.FC<InviteLandingPageProps> = ({
   const [preview, setPreview] = useState<InvitePreviewPayload | null>(null);
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
+  const joiningRef = useRef(false);
 
   const loadPreview = useCallback(async () => {
     setLoading(true);
@@ -80,7 +81,7 @@ export const InviteLandingPage: React.FC<InviteLandingPageProps> = ({
   }, [loadPreview]);
 
   const handleJoinClick = async () => {
-    if (joining) return;
+    if (joiningRef.current || joining) return;
 
     if (!isAuthenticated) {
       savePendingInviteToken(inviteToken);
@@ -88,34 +89,35 @@ export const InviteLandingPage: React.FC<InviteLandingPageProps> = ({
       return;
     }
 
-    if (preview?.status === 'already_member' && preview.group?.id) {
-      savePendingInviteToken(null);
-      await onJoinedServer(preview.group.id);
-      return;
-    }
-
+    joiningRef.current = true;
     setJoining(true);
     setJoinError(null);
     try {
+      if (preview?.status === 'already_member' && preview.group?.id) {
+        await onJoinedServer(preview.group.id);
+        savePendingInviteToken(null);
+        return;
+      }
+
       // Re-validate right before joining
       const latest = await api.fetchInvitePreview(inviteToken);
       if (!latest.valid && latest.status !== 'already_member') {
         setPreview(latest);
-        setJoining(false);
         return;
       }
       if (latest.status === 'already_member' && latest.group?.id) {
-        savePendingInviteToken(null);
         await onJoinedServer(latest.group.id);
+        savePendingInviteToken(null);
         return;
       }
 
       const res = await api.acceptGroupInvite(inviteToken);
-      savePendingInviteToken(null);
       await onJoinedServer(res.conversationId);
+      savePendingInviteToken(null);
     } catch (err) {
       setJoinError(api.extractApiErrorMessage(err, 'Could not join this server right now.'));
     } finally {
+      joiningRef.current = false;
       setJoining(false);
     }
   };

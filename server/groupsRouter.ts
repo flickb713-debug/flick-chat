@@ -22,6 +22,8 @@ import { getTierEntitlements } from '../src/lib/shardsConfig.ts';
 import { resolveUserEffectiveShardsTier } from './shardsRouter.ts';
 import { resolveChatMediaAssetUrlsBatch } from './mediaUrlHelper.ts';
 import { registerServerTemplateRoutes } from './serverTemplatesRouter.ts';
+import { emitOfficialBotEvent } from './officialBotService.ts';
+import { mountCommandsAndEconomyRoutes } from './commandsEconomyRouter.ts';
 import { sanitizeServerTagSizeConfig } from '../src/lib/displayTags.ts';
 import {
   ANNUAL_MONTHLY_BOOST_CREDITS,
@@ -43,6 +45,15 @@ import {
   type ServerTagBadgePackId,
   type TargetBoostLevelNumber,
 } from '../src/lib/serverBoostConfig.ts';
+import {
+  formatEventMessageForDelivery,
+  mergeEventMessageSettings,
+  normalizeEventConfig,
+  resolveMessageVariables,
+  sanitizeMessageSettingsPatch,
+  type MessageEventKey,
+  type MessageVariableContext,
+} from '../src/lib/messageSettings.ts';
 
 const DEFAULT_CANONICAL_APP_URL = 'https://flick-chat.ethiodeploy.app';
 
@@ -1087,63 +1098,327 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     return { blocked: false, requireApproval: false };
   }
 
+  const eventMessageDedup = new Map<string, number>();
+
+  async function resolveValidGroupChannelId(
+    supabase: SupabaseClient,
+    groupId: string,
+    preferredChannelId: string | null | undefined,
+    fallbackSystemChannelId: string | null | undefined,
+    preferredSlugs: string[] = ['welcome', 'general']
+  ): Promise<string | null> {
+    if (typeof preferredChannelId === 'string' && preferredChannelId.trim()) {
+      const { data: ch } = await supabase
+        .from('group_channels')
+        .select('id')
+        .eq('conversation_id', groupId)
+        .eq('id', preferredChannelId.trim())
+        .maybeSingle();
+      if (ch?.id) return String(ch.id);
+    }
+    if (typeof fallbackSystemChannelId === 'string' && fallbackSystemChannelId.trim()) {
+      const { data: ch } = await supabase
+        .from('group_channels')
+        .select('id')
+        .eq('conversation_id', groupId)
+        .eq('id', fallbackSystemChannelId.trim())
+        .maybeSingle();
+      if (ch?.id) return String(ch.id);
+    }
+    const { data: fallbackCh } = await supabase
+      .from('group_channels')
+      .select('id, slug')
+      .eq('conversation_id', groupId)
+      .in('slug', preferredSlugs)
+      .limit(4);
+    const list = (fallbackCh ?? []) as Array<{ id: string; slug: string }>;
+    for (const slug of preferredSlugs) {
+      const hit = list.find((c) => c.slug === slug);
+      if (hit?.id) return hit.id;
+    }
+    return list[0]?.id ?? null;
+  }
+
+  async function dispatchConfiguredGroupEventMessage(
+    supabase: SupabaseClient,
+    params: {
+      eventKey: MessageEventKey;
+      groupRow: Record<string, any>;
+      targetUserId: string;
+      targetDisplayName?: string | null;
+      targetUsername?: string | null;
+      targetAvatarUrl?: string | null;
+      boostCount?: number | null;
+      boostLevel?: number | null;
+      banReason?: string | null;
+      fallbackContent?: string | null;
+      dedupSuffix?: string;
+    }
+  ): Promise<void> {
+    try {
+      const { eventKey, groupRow, targetUserId } = params;
+      if (!groupRow?.id || !targetUserId) return;
+
+      const dedupKey = `${eventKey}:${groupRow.id}:${targetUserId}:${params.dedupSuffix ?? ''}`;
+      const prevTs = eventMessageDedup.get(dedupKey) ?? 0;
+      if (Date.now() - prevTs < 30_000) return;
+      eventMessageDedup.set(dedupKey, Date.now());
+      if (eventMessageDedup.size > 2000) {
+        const cutoff = Date.now() - 60_000;
+        for (const [k, ts] of eventMessageDedup.entries()) {
+          if (ts < cutoff) eventMessageDedup.delete(k);
+        }
+      }
+
+      const rawSettings =
+        groupRow.message_settings && typeof groupRow.message_settings === 'object'
+          ? (groupRow.message_settings as Record<string, unknown>)
+          : null;
+      const rawEventCfg =
+        rawSettings && rawSettings[eventKey] && typeof rawSettings[eventKey] === 'object'
+          ? rawSettings[eventKey]
+          : null;
+
+      // Resolve real user profile fields if caller did not supply them all
+      let displayName = params.targetDisplayName ?? null;
+      let username = params.targetUsername ?? null;
+      let avatarUrl = params.targetAvatarUrl ?? null;
+      if (rawEventCfg && (!username || !displayName || avatarUrl === undefined || avatarUrl === null)) {
+        const { data: prof } = await supabase
+          .from('profiles')
+          .select('display_name, username, avatar_url')
+          .eq('id', targetUserId)
+          .maybeSingle();
+        if (prof) {
+          displayName = displayName || (prof.display_name ? String(prof.display_name) : null);
+          username = username || (prof.username ? String(prof.username) : null);
+          avatarUrl = avatarUrl || (prof.avatar_url ? String(prof.avatar_url) : null);
+        }
+      }
+
+      // Compute real member count when using configured templates
+      let memberCount: number | null =
+        typeof groupRow.member_count === 'number' ? groupRow.member_count : null;
+      if (rawEventCfg && memberCount === null) {
+        const { count } = await supabase
+          .from('conversation_members')
+          .select('user_id', { count: 'exact', head: true })
+          .eq('conversation_id', groupRow.id);
+        if (typeof count === 'number') memberCount = count;
+      }
+
+      const varCtx: MessageVariableContext = {
+        userName: displayName || username || 'Member',
+        userUsername: username || displayName || 'member',
+        userId: targetUserId,
+        userAvatar: avatarUrl || '',
+        serverName: String(groupRow.name || 'this group'),
+        serverId: String(groupRow.id),
+        serverIcon: typeof groupRow.icon_url === 'string' ? groupRow.icon_url : '',
+        serverMemberCount: memberCount ?? 0,
+        boostLevel: params.boostLevel ?? groupRow.boost_level ?? groupRow.activated_boost_level ?? 0,
+        boostCount: params.boostCount ?? groupRow.boost_count ?? 0,
+        banReason: params.banReason ?? 'No reason provided',
+      };
+
+      const botEventMap: Record<MessageEventKey, 'member_joined' | 'member_left' | 'member_banned' | 'member_boosted'> = {
+        welcome: 'member_joined',
+        leave: 'member_left',
+        ban: 'member_banned',
+        boost: 'member_boosted',
+      };
+      const mappedBotEvent = botEventMap[eventKey];
+
+      if (rawEventCfg) {
+        const cfg = normalizeEventConfig(rawEventCfg, eventKey, {
+          fallbackChannelId:
+            typeof groupRow.system_channel_id === 'string' ? groupRow.system_channel_id : null,
+          strictServer: true,
+        });
+        if (!cfg.enabled) {
+          // Still log event in Official Bot Activity Logs without posting to channel
+          await emitOfficialBotEvent(supabase, {
+            eventType: mappedBotEvent,
+            conversationId: String(groupRow.id),
+            targetUserId,
+            targetUsername: username,
+            targetDisplayName: displayName,
+            serverName: String(groupRow.name || 'this group'),
+            reason: params.banReason ?? null,
+            boostCount: params.boostCount ?? null,
+            boostLevel: params.boostLevel ?? null,
+            logOnly: true,
+          });
+          return;
+        }
+
+        const content = formatEventMessageForDelivery(cfg, varCtx);
+        if (!content) return;
+
+        const targetChannelId = await resolveValidGroupChannelId(
+          supabase,
+          String(groupRow.id),
+          cfg.channelId,
+          typeof groupRow.system_channel_id === 'string' ? groupRow.system_channel_id : null,
+          eventKey === 'welcome' ? ['welcome', 'general'] : ['general', 'announcements', 'welcome']
+        );
+
+        await emitOfficialBotEvent(supabase, {
+          eventType: mappedBotEvent,
+          conversationId: String(groupRow.id),
+          channelId: targetChannelId,
+          targetUserId,
+          targetUsername: username,
+          targetDisplayName: displayName,
+          serverName: String(groupRow.name || 'this group'),
+          reason: params.banReason ?? null,
+          boostCount: params.boostCount ?? null,
+          boostLevel: params.boostLevel ?? null,
+          contentOverride: content,
+          fallbackSenderId: targetUserId,
+        });
+
+        if (cfg.sendDm) {
+          await supabase
+            .from('notifications')
+            .insert({
+              user_id: targetUserId,
+              actor_id: targetUserId,
+              type: 'group_invite',
+              title: String(groupRow.name || 'Community'),
+              body: content.slice(0, 240),
+              entity_id: groupRow.id,
+            })
+            .then(() => undefined, () => undefined);
+        }
+        return;
+      }
+
+      // Legacy / default Official Bot handling when no custom message_settings[eventKey] exists
+      if (eventKey === 'welcome') {
+        if (groupRow.system_welcome_messages === false) {
+          await emitOfficialBotEvent(supabase, {
+            eventType: 'member_joined',
+            conversationId: String(groupRow.id),
+            targetUserId,
+            targetUsername: username,
+            targetDisplayName: displayName,
+            serverName: String(groupRow.name || 'this group'),
+            logOnly: true,
+          });
+          return;
+        }
+        const templates = Array.isArray(groupRow.welcome_templates)
+          ? (groupRow.welcome_templates as unknown[]).filter(
+              (t): t is string => typeof t === 'string' && t.trim().length > 0
+            )
+          : [];
+        let rawTemplate = '';
+        if (groupRow.welcome_random_enabled && templates.length > 0) {
+          rawTemplate = templates[Math.floor(Math.random() * templates.length)]!;
+        } else if (typeof groupRow.welcome_message === 'string' && groupRow.welcome_message.trim()) {
+          rawTemplate = groupRow.welcome_message.trim();
+        } else {
+          rawTemplate = 'Welcome {username} to {group_name}!';
+        }
+        const content = resolveMessageVariables(rawTemplate, varCtx).slice(0, 500);
+        const targetChannelId = await resolveValidGroupChannelId(
+          supabase,
+          String(groupRow.id),
+          null,
+          typeof groupRow.system_channel_id === 'string' ? groupRow.system_channel_id : null,
+          ['welcome', 'general']
+        );
+        await emitOfficialBotEvent(supabase, {
+          eventType: 'member_joined',
+          conversationId: String(groupRow.id),
+          channelId: targetChannelId,
+          targetUserId,
+          targetUsername: username,
+          targetDisplayName: displayName,
+          serverName: String(groupRow.name || 'this group'),
+          contentOverride: content,
+          fallbackSenderId: targetUserId,
+        });
+        return;
+      }
+
+      if (eventKey === 'leave' || eventKey === 'ban') {
+        const targetChannelId = await resolveValidGroupChannelId(
+          supabase,
+          String(groupRow.id),
+          null,
+          typeof groupRow.system_channel_id === 'string' ? groupRow.system_channel_id : null,
+          ['general', 'announcements', 'welcome']
+        );
+        await emitOfficialBotEvent(supabase, {
+          eventType: mappedBotEvent,
+          conversationId: String(groupRow.id),
+          channelId: targetChannelId,
+          targetUserId,
+          targetUsername: username,
+          targetDisplayName: displayName,
+          serverName: String(groupRow.name || 'this group'),
+          reason: params.banReason ?? null,
+          fallbackSenderId: targetUserId,
+        });
+        return;
+      }
+
+      if (eventKey === 'boost' && params.fallbackContent) {
+        if (groupRow.system_boost_messages === false) {
+          await emitOfficialBotEvent(supabase, {
+            eventType: 'member_boosted',
+            conversationId: String(groupRow.id),
+            targetUserId,
+            targetUsername: username,
+            targetDisplayName: displayName,
+            serverName: String(groupRow.name || 'this group'),
+            boostCount: params.boostCount ?? null,
+            boostLevel: params.boostLevel ?? null,
+            logOnly: true,
+          });
+          return;
+        }
+        const targetChannelId =
+          typeof groupRow.system_channel_id === 'string' && groupRow.system_channel_id
+            ? groupRow.system_channel_id
+            : null;
+        await emitOfficialBotEvent(supabase, {
+          eventType: 'member_boosted',
+          conversationId: String(groupRow.id),
+          channelId: targetChannelId,
+          targetUserId,
+          targetUsername: username,
+          targetDisplayName: displayName,
+          serverName: String(groupRow.name || 'this group'),
+          boostCount: params.boostCount ?? null,
+          boostLevel: params.boostLevel ?? null,
+          contentOverride: params.fallbackContent,
+          fallbackSenderId: targetUserId,
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
   async function dispatchWelcomeTemplate(
     supabase: SupabaseClient,
     groupRow: Record<string, any>,
     joinedProfileId: string,
     joinedDisplayName: string
   ) {
-    try {
-      if (groupRow.system_welcome_messages === false) return;
-      const dedupKey = `${groupRow.id}:${joinedProfileId}`;
-      const prevTs = welcomeSentDedup.get(dedupKey) ?? 0;
-      if (Date.now() - prevTs < 30_000) return;
-      welcomeSentDedup.set(dedupKey, Date.now());
-
-      const templates = Array.isArray(groupRow.welcome_templates)
-        ? (groupRow.welcome_templates as unknown[])
-            .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
-        : [];
-      let rawTemplate = '';
-      if (groupRow.welcome_random_enabled && templates.length > 0) {
-        rawTemplate = templates[Math.floor(Math.random() * templates.length)]!;
-      } else if (typeof groupRow.welcome_message === 'string' && groupRow.welcome_message.trim()) {
-        rawTemplate = groupRow.welcome_message.trim();
-      } else {
-        rawTemplate = 'Welcome {username} to {group_name}!';
-      }
-
-      const content = rawTemplate
-        .replace(/\{username\}/gi, joinedDisplayName || 'Member')
-        .replace(/\{group_name\}/gi, String(groupRow.name || 'this community'))
-        .slice(0, 500);
-
-      let targetChannelId =
-        typeof groupRow.system_channel_id === 'string' && groupRow.system_channel_id
-          ? groupRow.system_channel_id
-          : null;
-      if (!targetChannelId) {
-        const { data: fallbackCh } = await supabase
-          .from('group_channels')
-          .select('id, slug')
-          .eq('conversation_id', groupRow.id)
-          .in('slug', ['welcome', 'general'])
-          .limit(2);
-        const list = (fallbackCh ?? []) as Array<{ id: string; slug: string }>;
-        targetChannelId =
-          list.find((c) => c.slug === 'welcome')?.id ?? list[0]?.id ?? null;
-      }
-
-      await supabase.from('messages').insert({
-        conversation_id: groupRow.id,
-        sender_id: joinedProfileId,
-        content,
-        message_type: 'system',
-        ...(targetChannelId ? { channel_id: targetChannelId } : {}),
-      });
-    } catch {
-      // Non-fatal
-    }
+    const dedupKey = `${groupRow.id}:${joinedProfileId}`;
+    const prevTs = welcomeSentDedup.get(dedupKey) ?? 0;
+    if (Date.now() - prevTs < 30_000) return;
+    welcomeSentDedup.set(dedupKey, Date.now());
+    await dispatchConfiguredGroupEventMessage(supabase, {
+      eventKey: 'welcome',
+      groupRow,
+      targetUserId: joinedProfileId,
+      targetDisplayName: joinedDisplayName,
+    });
   }
 
   async function fetchProfilesMap(supabase: SupabaseClient, ids: string[]) {
@@ -2741,14 +3016,18 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         created_by: caller.id,
       });
 
-      const sysMsgPayload: Record<string, unknown> = {
-        conversation_id: convId,
-        sender_id: caller.id,
-        content: 'Created the community.',
-        message_type: 'system',
-        ...(generalChannelId ? { channel_id: generalChannelId } : {}),
-      };
-      await supabase.from('messages').insert(sysMsgPayload);
+      await emitOfficialBotEvent(supabase, {
+        eventType: 'server_created',
+        conversationId: convId,
+        channelId: generalChannelId,
+        actorUserId: caller.id,
+        actorUsername: caller.display_name || caller.username || 'Owner',
+        targetUserId: caller.id,
+        targetUsername: caller.username || caller.display_name || 'Owner',
+        targetDisplayName: caller.display_name,
+        serverName: cleanName,
+        fallbackSenderId: caller.id,
+      });
 
       await recordAudit(supabase, {
         conversationId: convId,
@@ -3982,6 +4261,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       'welcome_message',
       'welcome_templates',
       'welcome_random_enabled',
+      'message_settings',
       'member_rules',
       'allow_direct_messages',
       'allow_message_requests',
@@ -4584,6 +4864,18 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         notify_sound: Boolean(scfg.notify_sound),
       };
     }
+    if ('message_settings' in body) {
+      const sanitized = sanitizeMessageSettingsPatch(body.message_settings);
+      if (!sanitized.ok) {
+        res.status(400).json({ error: sanitized.error });
+        return;
+      }
+      // Atomic per-event merge so saving one event never overwrites another
+      updatePayload.message_settings = mergeEventMessageSettings(
+        ctx.group.message_settings,
+        sanitized.patch
+      );
+    }
     if ('security_verification_level' in body) {
       const levels = new Set(['none', 'low', 'medium', 'high', 'highest']);
       if (
@@ -4624,6 +4916,20 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
           .eq('id', groupId)
           .select('*')
           .single();
+      }
+
+      // Never fake success when saving message_settings without Migration 057 applied
+      if (
+        updateRes.error &&
+        /message_settings|schema cache/i.test(String(updateRes.error.message || '')) &&
+        'message_settings' in updatePayload
+      ) {
+        res.status(503).json({
+          error:
+            'Database Migration 057 is required to save Group Message Settings. Run supabase/migrations/057_group_message_settings.sql in Supabase SQL Editor.',
+          migrationRequired: true,
+        });
+        return;
       }
 
       // Gracefully strip server_tag_size_config when null on older DBs without Migration 051,
@@ -4992,6 +5298,13 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       res.status(500).json({ error: error.message });
       return;
     }
+
+    await dispatchConfiguredGroupEventMessage(supabase, {
+      eventKey: 'leave',
+      groupRow: ctx.group,
+      targetUserId: caller.id,
+      targetDisplayName: caller.display_name,
+    });
 
     await recordAudit(supabase, {
       conversationId: groupId,
@@ -6883,8 +7196,26 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
       return;
     }
 
+    const { data: bannedProf } = await supabase
+      .from('profiles')
+      .select('display_name, username, avatar_url')
+      .eq('id', userId)
+      .maybeSingle();
+
     await supabase.from('voice_room_participants').delete().eq('conversation_id', groupId).eq('user_id', userId);
     await supabase.from('conversation_members').delete().eq('conversation_id', groupId).eq('user_id', userId);
+
+    if (ctx.group) {
+      await dispatchConfiguredGroupEventMessage(supabase, {
+        eventKey: 'ban',
+        groupRow: ctx.group,
+        targetUserId: userId,
+        targetDisplayName: bannedProf?.display_name ? String(bannedProf.display_name) : null,
+        targetUsername: bannedProf?.username ? String(bannedProf.username) : null,
+        targetAvatarUrl: bannedProf?.avatar_url ? String(bannedProf.avatar_url) : null,
+        banReason: reason || 'No reason provided',
+      });
+    }
 
     await recordAudit(supabase, {
       conversationId: groupId,
@@ -6918,6 +7249,30 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     }
 
     await supabase.from('group_bans').delete().eq('conversation_id', groupId).eq('user_id', userId);
+    const { data: unbannedProf } = await supabase
+      .from('profiles')
+      .select('display_name, username')
+      .eq('id', userId)
+      .maybeSingle();
+    const unbanChannelId = await resolveValidGroupChannelId(
+      supabase,
+      String(groupId),
+      null,
+      typeof ctx.group?.system_channel_id === 'string' ? ctx.group.system_channel_id : null,
+      ['general', 'announcements', 'welcome']
+    );
+    await emitOfficialBotEvent(supabase, {
+      eventType: 'member_unbanned',
+      conversationId: String(groupId),
+      channelId: unbanChannelId,
+      actorUserId: caller.id,
+      actorUsername: caller.display_name || caller.username || 'Moderator',
+      targetUserId: userId,
+      targetUsername: unbannedProf?.username ? String(unbannedProf.username) : null,
+      targetDisplayName: unbannedProf?.display_name ? String(unbannedProf.display_name) : null,
+      serverName: String(ctx.group?.name || 'the server'),
+      fallbackSenderId: caller.id,
+    });
     await recordAudit(supabase, {
       conversationId: groupId,
       actorId: caller.id,
@@ -9695,17 +10050,17 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         idempotencyKey,
       });
 
-      if (!result.alreadyProcessed && ctx.group.system_boost_messages !== false) {
-        const boostMsgPayload: Record<string, unknown> = {
-          conversation_id: groupId,
-          sender_id: caller.id,
-          content: `Boosted the server with +${quantity} boost${quantity > 1 ? 's' : ''}! (Total: ${result.serverBoostCount} boosts · Eligible Level ${result.eligibleLevel})`,
-          message_type: 'system',
-        };
-        if (ctx.group.system_channel_id) {
-          boostMsgPayload.channel_id = ctx.group.system_channel_id;
-        }
-        await supabase.from('messages').insert(boostMsgPayload).then(() => undefined, () => undefined);
+      if (!result.alreadyProcessed) {
+        await dispatchConfiguredGroupEventMessage(supabase, {
+          eventKey: 'boost',
+          groupRow: ctx.group,
+          targetUserId: caller.id,
+          targetDisplayName: caller.display_name,
+          boostCount: result.serverBoostCount,
+          boostLevel: result.eligibleLevel,
+          fallbackContent: `Boosted the server with +${quantity} boost${quantity > 1 ? 's' : ''}! (Total: ${result.serverBoostCount} boosts · Eligible Level ${result.eligibleLevel})`,
+          dedupSuffix: `alloc:${result.serverBoostCount}`,
+        });
       }
 
       if (!result.alreadyProcessed) {
@@ -9834,17 +10189,17 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         idempotencyKey: idempotencyKey ? `${idempotencyKey}:alloc` : null,
       });
 
-      if (!result.alreadyProcessed && ctx.group.system_boost_messages !== false) {
-        const boostMsgPayload: Record<string, unknown> = {
-          conversation_id: groupId,
-          sender_id: caller.id,
-          content: `Boosted the server with +${quantity} boost${quantity > 1 ? 's' : ''}! (Total: ${result.serverBoostCount} boosts · Eligible Level ${result.eligibleLevel})`,
-          message_type: 'system',
-        };
-        if (ctx.group.system_channel_id) {
-          boostMsgPayload.channel_id = ctx.group.system_channel_id;
-        }
-        await supabase.from('messages').insert(boostMsgPayload).then(() => undefined, () => undefined);
+      if (!result.alreadyProcessed) {
+        await dispatchConfiguredGroupEventMessage(supabase, {
+          eventKey: 'boost',
+          groupRow: ctx.group,
+          targetUserId: caller.id,
+          targetDisplayName: caller.display_name,
+          boostCount: result.serverBoostCount,
+          boostLevel: result.eligibleLevel,
+          fallbackContent: `Boosted the server with +${quantity} boost${quantity > 1 ? 's' : ''}! (Total: ${result.serverBoostCount} boosts · Eligible Level ${result.eligibleLevel})`,
+          dedupSuffix: `buy:${result.serverBoostCount}`,
+        });
       }
 
       if (!result.alreadyProcessed) {
@@ -10216,16 +10571,16 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
         }
       }
 
-      if (ctx.group.system_boost_messages !== false) {
-        const msgPayload: Record<string, unknown> = {
-          conversation_id: groupId,
-          sender_id: caller.id,
-          content: `Server Boost Level ${targetLevel} activated! New server perks are now live.`,
-          message_type: 'system',
-        };
-        if (ctx.group.system_channel_id) msgPayload.channel_id = ctx.group.system_channel_id;
-        await supabase.from('messages').insert(msgPayload).then(() => undefined, () => undefined);
-      }
+      await dispatchConfiguredGroupEventMessage(supabase, {
+        eventKey: 'boost',
+        groupRow: ctx.group,
+        targetUserId: caller.id,
+        targetDisplayName: caller.display_name,
+        boostCount: activeCount,
+        boostLevel: targetLevel,
+        fallbackContent: `Server Boost Level ${targetLevel} activated! New server perks are now live.`,
+        dedupSuffix: `level:${targetLevel}`,
+      });
 
       await recordAudit(supabase, {
         conversationId: groupId,
@@ -11269,266 +11624,7 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     res.json({ deleted: true, id: String(deletedRow.id) });
   });
 
-  // 21. Community Slash Command System (Server-validated RBAC)
-  router.post('/:groupId/commands', deps.authMiddleware, async (req: GroupsAuthenticatedRequest, res) => {
-    const supabase = deps.resolveSupabaseAdmin();
-    if (!supabase) {
-      res.status(503).json({ error: 'Database service unavailable.' });
-      return;
-    }
-    const caller = await resolveCallerProfile(req, supabase);
-    if (!caller) {
-      res.status(401).json({ error: 'Authenticated profile not found.' });
-      return;
-    }
-
-    const groupId = req.params.groupId;
-    const ctx = await getGroupContext(supabase, groupId, caller.id);
-    if (!ctx.group || ctx.isBanned || !ctx.member) {
-      res.status(403).json({ error: 'You must be a member of this community.' });
-      return;
-    }
-
-    const rawCmd = typeof req.body?.command === 'string' ? req.body.command.trim() : '';
-    const channelId =
-      typeof req.body?.channelId === 'string' && req.body.channelId.trim()
-        ? req.body.channelId.trim()
-        : null;
-    if (!rawCmd.startsWith('/')) {
-      res.status(400).json({ error: 'Commands must start with /.' });
-      return;
-    }
-
-    const parts = rawCmd.slice(1).trim().split(/\s+/);
-    const cmd = (parts[0] || '').toLowerCase();
-    const argText = rawCmd.slice(1 + (parts[0]?.length || 0)).trim();
-
-    if (cmd === 'help') {
-      res.json({
-        command: 'help',
-        ephemeral: true,
-        message:
-          'Available commands: /help, /invite, /profile, /rules, /poll <question | opt1 | opt2>, /announce <text>, /clear [count], /slowmode <seconds>, /memberinfo <username>',
-      });
-      return;
-    }
-
-    if (cmd === 'invite') {
-      if (!ctx.permissions.invite_members && !ctx.permissions.manage_invites && !ctx.group.is_public) {
-        res.status(403).json({ error: 'Forbidden: missing invite_members permission.' });
-        return;
-      }
-      const code = ctx.group.invite_code || makeInviteToken();
-      res.json({
-        command: 'invite',
-        ephemeral: true,
-        message: `Invite code for ${ctx.group.name}: ${code}`,
-        inviteCode: code,
-      });
-      return;
-    }
-
-    if (cmd === 'profile') {
-      res.json({
-        command: 'profile',
-        ephemeral: true,
-        message: `${ctx.group.name} — ${ctx.group.description || 'No description yet.'} • Role: ${ctx.member.role}`,
-      });
-      return;
-    }
-
-    if (cmd === 'rules') {
-      res.json({
-        command: 'rules',
-        ephemeral: true,
-        message: ctx.group.member_rules || 'Be respectful, follow channel topics, and avoid spam.',
-      });
-      return;
-    }
-
-    if (cmd === 'memberinfo') {
-      const targetQuery = argText.replace(/^@/, '').trim().toLowerCase();
-      const { data: memRows } = await supabase
-        .from('conversation_members')
-        .select('user_id, role, joined_at')
-        .eq('conversation_id', groupId);
-      const members = (memRows ?? []) as Array<{ user_id: string; role: string; joined_at?: string }>;
-      const profMap = await fetchProfilesMap(supabase, members.map((m) => m.user_id));
-      const matched = targetQuery
-        ? members.find((m) => {
-            const p = profMap.get(m.user_id);
-            const dn = String(p?.display_name ?? '').toLowerCase();
-            const un = String(p?.username ?? '').toLowerCase();
-            return dn.includes(targetQuery) || un.includes(targetQuery);
-          })
-        : members.find((m) => m.user_id === caller.id);
-      if (!matched) {
-        res.status(404).json({ error: `Member "${targetQuery}" not found in this community.` });
-        return;
-      }
-      const p = profMap.get(matched.user_id);
-      res.json({
-        command: 'memberinfo',
-        ephemeral: true,
-        message: `${p?.display_name || 'Member'} (@${p?.username || p?.flick_id || 'user'}) • Role: ${
-          matched.user_id === ctx.group.created_by ? 'owner' : matched.role
-        } • Status: ${p?.status || 'offline'}`,
-      });
-      return;
-    }
-
-    if (cmd === 'poll') {
-      const segments = argText
-        .split('|')
-        .map((s: string) => s.trim())
-        .filter(Boolean);
-      const question = segments[0] || '';
-      const options = segments.slice(1, 7).map((label: string) => ({ label, votes: 0 }));
-      if (!question || options.length < 2) {
-        res.status(400).json({ error: 'Usage: /poll Question | Option 1 | Option 2' });
-        return;
-      }
-      const formatted = `POLL: ${question}\n${options.map((o: { label: string; votes: number }, i: number) => `${i + 1}. ${o.label}`).join('\n')}`;
-      const msgRes = await supabase
-        .from('messages')
-        .insert({
-          conversation_id: groupId,
-          sender_id: caller.id,
-          content: formatted,
-          message_type: 'text',
-          ...(channelId ? { channel_id: channelId } : {}),
-        })
-        .select('*')
-        .single();
-      await supabase.from('community_polls').insert({
-        conversation_id: groupId,
-        channel_id: channelId,
-        created_by: caller.id,
-        question,
-        options,
-      });
-      res.status(201).json({ command: 'poll', postedMessage: msgRes.data, message: 'Poll posted.' });
-      return;
-    }
-
-    if (cmd === 'announce') {
-      if (!ctx.permissions.manage_announcements && !ctx.permissions.manage_community) {
-        res.status(403).json({ error: 'Forbidden: missing manage_announcements permission.' });
-        return;
-      }
-      if (!argText) {
-        res.status(400).json({ error: 'Usage: /announce <message>' });
-        return;
-      }
-      const msgRes = await supabase
-        .from('messages')
-        .insert({
-          conversation_id: groupId,
-          sender_id: caller.id,
-          content: argText.slice(0, 1500),
-          message_type: 'announcement',
-          ...(channelId ? { channel_id: channelId } : {}),
-        })
-        .select('*')
-        .single();
-      if (msgRes.error) {
-        res.status(400).json({ error: msgRes.error.message });
-        return;
-      }
-      await recordAudit(supabase, {
-        conversationId: groupId,
-        actorId: caller.id,
-        action: 'command_announce',
-        targetType: 'message',
-        targetId: msgRes.data.id,
-      });
-      res.status(201).json({ command: 'announce', postedMessage: msgRes.data, message: 'Announcement posted.' });
-      return;
-    }
-
-    if (cmd === 'clear') {
-      if (!ctx.permissions.delete_messages && !ctx.permissions.manage_messages) {
-        res.status(403).json({ error: 'Forbidden: missing delete_messages permission.' });
-        return;
-      }
-      const count = Math.max(1, Math.min(50, Number.parseInt(parts[1] || '10', 10) || 10));
-      let q = supabase
-        .from('messages')
-        .select('id')
-        .eq('conversation_id', groupId)
-        .is('deleted_at', null)
-        .order('created_at', { ascending: false })
-        .limit(count);
-      if (channelId) q = q.eq('channel_id', channelId);
-      const { data: recentMsgs } = await q;
-      const ids = (recentMsgs ?? []).map((m) => String(m.id));
-      if (ids.length > 0) {
-        await supabase
-          .from('messages')
-          .update({ deleted_at: new Date().toISOString() })
-          .in('id', ids);
-      }
-      await recordAudit(supabase, {
-        conversationId: groupId,
-        actorId: caller.id,
-        action: 'command_clear',
-        targetType: 'channel',
-        targetId: channelId ?? groupId,
-        details: { clearedCount: ids.length },
-      });
-      res.json({
-        command: 'clear',
-        ephemeral: true,
-        clearedCount: ids.length,
-        clearedIds: ids,
-        message: `Cleared ${ids.length} message${ids.length === 1 ? '' : 's'}.`,
-      });
-      return;
-    }
-
-    if (cmd === 'slowmode') {
-      if (!ctx.permissions.manage_channels && !ctx.permissions.manage_group_settings) {
-        res.status(403).json({ error: 'Forbidden: missing manage_channels permission.' });
-        return;
-      }
-      const seconds = Math.max(0, Math.min(21600, Number.parseInt(parts[1] || '0', 10) || 0));
-      const slowmodeRes = channelId
-        ? await supabase
-            .from('group_channels')
-            .update({ slowmode_seconds: seconds })
-            .eq('id', channelId)
-            .eq('conversation_id', groupId)
-        : await supabase
-            .from('conversations')
-            .update({ slowmode_seconds: seconds })
-            .eq('id', groupId);
-      if (slowmodeRes.error) {
-        const msg =
-          slowmodeRes.error.code === '42501'
-            ? 'Database permission trigger blocked updating slowmode. Apply supabase/migrations/030_group_permissions_and_sb_secret_fix.sql in Supabase SQL Editor and retry.'
-            : slowmodeRes.error.message;
-        res.status(slowmodeRes.error.code === '42501' ? 403 : 500).json({ error: msg });
-        return;
-      }
-      await recordAudit(supabase, {
-        conversationId: groupId,
-        actorId: caller.id,
-        action: 'command_slowmode',
-        targetType: channelId ? 'channel' : 'group',
-        targetId: channelId ?? groupId,
-        details: { seconds },
-      });
-      res.json({
-        command: 'slowmode',
-        ephemeral: true,
-        slowmodeSeconds: seconds,
-        message: seconds === 0 ? 'Slowmode disabled.' : `Slowmode set to ${seconds}s.`,
-      });
-      return;
-    }
-
-    res.status(400).json({ error: `Unknown command "/${cmd}". Try /help.` });
-  });
+  // Legacy /commands route replaced by unified mountCommandsAndEconomyRoutes() below.
 
   // --------------------------------------------------------------------------
   // CHANNEL DETAILS, THREADS, CHANNEL NOTIFICATIONS & MEMBER PROFILE PANEL
@@ -12711,6 +12807,38 @@ export function createGroupsRouter(deps: GroupsRouterDeps) {
     resolveCallerProfile,
     getGroupContext,
     recordAudit,
+  });
+
+  // Register unified slash command system (/ban, /kick, /help, /announce, /poll)
+  // and separate server economy system (?balance .. ?gamble)
+  mountCommandsAndEconomyRoutes({
+    router,
+    authMiddleware: deps.authMiddleware,
+    resolveSupabaseAdmin: deps.resolveSupabaseAdmin,
+    resolveCallerProfile: async (req, supabase) =>
+      resolveCallerProfile(req as GroupsAuthenticatedRequest, supabase),
+    getGroupContext: async (supabase, groupId, userId) => {
+      const ctx = await getGroupContext(supabase, groupId, userId);
+      return {
+        group: (ctx.group as Record<string, any> | null) ?? null,
+        member: (ctx.member as Record<string, any> | null) ?? null,
+        roles: (ctx.roles as Array<Record<string, any>>) ?? [],
+        permissions: ctx.permissions as unknown as Record<string, boolean>,
+        isBanned: Boolean(ctx.isBanned),
+      };
+    },
+    recordAudit: async (supabase, entry) => {
+      await recordAudit(supabase, {
+        conversationId: entry.conversationId,
+        actorId: entry.actorId,
+        action: entry.action,
+        targetType: entry.targetType,
+        targetId: entry.targetId,
+        details: entry.details,
+      });
+    },
+    fetchProfilesMap: async (supabase, ids) =>
+      (await fetchProfilesMap(supabase, ids)) as unknown as Map<string, Record<string, any>>,
   });
 
   return router;

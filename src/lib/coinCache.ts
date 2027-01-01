@@ -131,6 +131,26 @@ export function recordConfirmedCoinBalance(
   });
 }
 
+export function recordConfirmedShardBalance(
+  userId: string,
+  shards: number,
+  options?: {
+    source?: CoinBalanceSnapshot['source'];
+    updatedAt?: string;
+  }
+): CoinBalanceSnapshot {
+  const prev = memoryCache.get(userId) ?? readCachedCoinSnapshot(userId);
+  return writeCachedCoinSnapshot({
+    userId,
+    balance: prev?.balance ?? 0,
+    shards: Math.max(0, Math.floor(Number.isFinite(shards) ? shards : 0)),
+    confirmed: prev?.confirmed ?? true,
+    syncing: false,
+    updatedAt: options?.updatedAt || new Date().toISOString(),
+    source: options?.source || 'realtime',
+  });
+}
+
 export function clearCachedCoinSnapshot(userId?: string): void {
   if (userId) {
     memoryCache.delete(userId);

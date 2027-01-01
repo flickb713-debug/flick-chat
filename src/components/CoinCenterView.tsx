@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Clock,
   Coins,
+  Gift,
   History,
   Loader2,
   Play,
@@ -25,6 +26,7 @@ import type {
   CoinCenterStatePayload,
   CoinLeaderboardPayload,
   DailyTaskRecord,
+  NewYearFestivalState,
 } from '../types/flick';
 import { formatCoins } from '../data/shopCatalog';
 import {
@@ -42,6 +44,7 @@ import * as api from '../services/flickApi';
 import { dedupeById } from '../lib/dedupe';
 import { useI18n } from '../lib/i18n';
 import { CoinLeaderboardView } from './CoinLeaderboardView';
+import { NewYearFestivalPanel } from './NewYearFestivalPanel';
 
 interface CoinCenterViewProps {
   currentBalance: number;
@@ -50,6 +53,10 @@ interface CoinCenterViewProps {
   coinConfirmed?: boolean;
   reducedMotion: boolean;
   initialState?: CoinCenterStatePayload | null;
+  festivalState?: NewYearFestivalState | null;
+  avatarUrl?: string | null;
+  displayName?: string;
+  onFestivalStateChange?: (next: NewYearFestivalState) => void;
   onBalanceUpdated: (nextBalance: number) => void;
   onDailyClaimed?: (payload: { coins: number; lastCoinClaimAt: string; nextClaimAt: string }) => void;
   onClose: () => void;
@@ -172,6 +179,10 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
   coinConfirmed = true,
   reducedMotion,
   initialState = null,
+  festivalState: propFestivalState = null,
+  avatarUrl = null,
+  displayName = 'Player',
+  onFestivalStateChange,
   onBalanceUpdated,
   onDailyClaimed,
   onClose,
@@ -179,6 +190,10 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
 }) => {
   const { t, formatDate } = useI18n();
   const [centerState, setCenterState] = useState<CoinCenterStatePayload | null>(initialState);
+  const [localFestivalState, setLocalFestivalState] = useState<NewYearFestivalState | null>(
+    propFestivalState
+  );
+  const [festivalLoading, setFestivalLoading] = useState(false);
   const [loading, setLoading] = useState(!initialState);
   const [error, setError] = useState<string | null>(null);
 
@@ -411,8 +426,28 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
   };
 
   useEffect(() => {
+    if (propFestivalState) {
+      setLocalFestivalState(propFestivalState);
+    }
+  }, [propFestivalState]);
+
+  useEffect(() => {
     if (!initialState) {
       void loadCenter();
+    }
+    if (!propFestivalState && typeof api.fetchFestivalState === 'function') {
+      setFestivalLoading(true);
+      void api
+        .fetchFestivalState()
+        .then((nextFest) => {
+          if (!mountedRef.current || !nextFest) return;
+          setLocalFestivalState(nextFest);
+          onFestivalStateChange?.(nextFest);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (mountedRef.current) setFestivalLoading(false);
+        });
     }
     if (isNativeAndroid()) {
       void initUnitySdk();
@@ -463,6 +498,16 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
       null
     );
   }, [centerState?.tasks]);
+
+  const featuredChallenge2 = useMemo(() => {
+    const all = dedupeById((centerState?.tasks ?? []).filter((tItem) => tItem.status !== 'expired'));
+    return (
+      all.find((tItem) => tItem.title.toLowerCase().includes('#2')) ||
+      all.find((tItem) => tItem.task_index === 2 && tItem.id !== featuredChallenge?.id) ||
+      all.find((tItem) => tItem.id !== featuredChallenge?.id) ||
+      null
+    );
+  }, [centerState?.tasks, featuredChallenge?.id]);
 
   const completedTodayCount = useMemo(
     () => (centerState?.tasks ?? []).filter((tItem) => tItem.status === 'claimed').length,
@@ -1200,6 +1245,102 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
                   )}
                 </button>
               )}
+            </section>
+          )}
+
+          {/* New Year 2027 3-Day Festival & Daily Profile Decoration Missions */}
+          <NewYearFestivalPanel
+            festivalState={localFestivalState}
+            loading={festivalLoading}
+            reducedMotion={reducedMotion}
+            avatarUrl={avatarUrl}
+            displayName={displayName}
+            currentBalance={displayedBalance}
+            onStateUpdated={(nextState) => {
+              setLocalFestivalState(nextState);
+              onFestivalStateChange?.(nextState);
+            }}
+            onBalanceUpdated={(nextBalance) => {
+              setCenterState((prev) => (prev ? { ...prev, balance: nextBalance } : prev));
+              onBalanceUpdated(nextBalance);
+            }}
+            onOpenShop={onOpenShop}
+          />
+
+          {/* Featured Daily Video Challenge #2 Card (Gift Icon + Unity Rewarded Video) */}
+          {featuredChallenge2 && (
+            <section
+              aria-label="Daily Video Challenge #2"
+              data-testid="daily-video-challenge-2-card"
+              className="rounded-[24px] bg-[#0B0B0B] light:bg-white border border-white/30 light:border-[#0A0A0A]/20 p-5 space-y-3 shadow-[0_14px_38px_rgba(0,0,0,0.55)] light:shadow-[0_10px_28px_rgba(0,0,0,0.06)]"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3.5 min-w-0">
+                  <div className="w-11 h-11 rounded-[16px] bg-white text-black light:bg-[#0A0A0A] light:text-white flex items-center justify-center shrink-0">
+                    <Gift className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <h2 className="font-display text-base font-bold truncate">
+                      Daily Video Challenge #2
+                    </h2>
+                    <p className="text-xs text-[#BDBDBD] light:text-[#555555] leading-relaxed">
+                      Watch a verified Unity rewarded video to unlock {featuredChallenge2.reward_coins || 250} Coins.
+                    </p>
+                    <p className="text-xs font-mono-tabular font-semibold text-white/90 light:text-[#1A1A1A]">
+                      +{featuredChallenge2.reward_coins || 250} Coins · Unity Rewarded ·{' '}
+                      {featuredChallenge2.status === 'claimed'
+                        ? 'Claimed'
+                        : featuredChallenge2.status === 'completed'
+                        ? 'Ready to Claim'
+                        : 'Available'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="shrink-0">
+                  {featuredChallenge2.status === 'claimed' ? (
+                    <button
+                      type="button"
+                      disabled
+                      className="w-full sm:w-auto min-h-[44px] px-5 rounded-[18px] bg-[#141414] light:bg-[#E7E7EC] border border-white/20 light:border-black/10 text-xs font-bold text-white/60 light:text-black/50 inline-flex items-center justify-center gap-1.5 cursor-not-allowed"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>Claimed</span>
+                    </button>
+                  ) : featuredChallenge2.status === 'completed' ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openClaimScreenForTask(featuredChallenge2, featuredChallenge2.ad_session_id || '')
+                      }
+                      className="w-full sm:w-auto min-h-[44px] px-5 rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black light:bg-[#0A0A0A] light:hover:bg-[#222222] light:text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer press-scale transition-colors"
+                    >
+                      <Coins className="w-4 h-4" />
+                      <span>Claim Now</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={startingTaskId !== null}
+                      onClick={() => void handlePlayNow(featuredChallenge2)}
+                      aria-label="Play Now — Daily Video Challenge #2"
+                      className="w-full sm:w-auto min-h-[44px] px-5 rounded-[18px] bg-white hover:bg-[#E5E5E5] text-black light:bg-[#0A0A0A] light:hover:bg-[#222222] light:text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer press-scale transition-colors disabled:opacity-50"
+                    >
+                      {startingTaskId === featuredChallenge2.id ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Loading Ad…</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          <span>Play Now</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
             </section>
           )}
 

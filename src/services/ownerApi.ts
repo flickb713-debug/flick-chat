@@ -898,3 +898,206 @@ export function fetchOwnerBoostsOverview(): Promise<OwnerBoostsOverviewPayload> 
   return ownerRequest<OwnerBoostsOverviewPayload>('/boosts/overview');
 }
 
+// ── Official FLICK CHAT Bot Activity Logs ─────────────────────────────────────
+
+export function fetchOwnerBotEvents(params?: {
+  eventType?: string;
+  groupId?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ events: any[]; total: number; migration058Applied: boolean }> {
+  const qs = new URLSearchParams();
+  if (params?.eventType && params.eventType !== 'all') qs.set('eventType', params.eventType);
+  if (params?.groupId && params.groupId !== 'all') qs.set('groupId', params.groupId);
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+  if (typeof params?.offset === 'number') qs.set('offset', String(params.offset));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return ownerRequest(`/bot/events${suffix}`);
+}
+
+export function fetchOwnerBotDeliveries(params?: {
+  eventType?: string;
+  groupId?: string;
+  status?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ deliveries: any[]; total: number; migration058Applied: boolean }> {
+  const qs = new URLSearchParams();
+  if (params?.eventType && params.eventType !== 'all') qs.set('eventType', params.eventType);
+  if (params?.groupId && params.groupId !== 'all') qs.set('groupId', params.groupId);
+  if (params?.status && params.status !== 'all') qs.set('status', params.status);
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+  if (typeof params?.offset === 'number') qs.set('offset', String(params.offset));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return ownerRequest(`/bot/deliveries${suffix}`);
+}
+
+export function retryOwnerBotDelivery(
+  deliveryId: string
+): Promise<{ ok: boolean; delivery: any }> {
+  return ownerRequest(`/bot/deliveries/${encodeURIComponent(deliveryId)}/retry`, {
+    method: 'POST',
+  });
+}
+
+// ── Account-Scoped Shard Restrictions ─────────────────────────────────────────
+
+export function fetchOwnerShardRestrictions(
+  activeOnly = true
+): Promise<{ restrictions: any[]; migration058Applied: boolean }> {
+  return ownerRequest(`/shard-restrictions?activeOnly=${activeOnly ? 'true' : 'false'}`);
+}
+
+export function shardBanUser(
+  userId: string,
+  payload: { reason?: string; durationMinutes?: number; expiresAt?: string } = {}
+): Promise<{ ok: boolean; restriction: any }> {
+  return ownerRequest(`/users/${encodeURIComponent(userId)}/shard-ban`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function shardUnbanUser(
+  userId: string,
+  payload: { reason?: string } = {}
+): Promise<{ ok: boolean; revokedCount: number }> {
+  return ownerRequest(`/users/${encodeURIComponent(userId)}/shard-unban`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+// ── New Year 2027 Festival Owner Event Management ─────────────────────────────
+
+async function festivalAdminRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const token = await getFreshFirebaseIdToken(false);
+  if (!token) {
+    throw new OwnerApiError('Authentication required.', 401);
+  }
+  const headers = new Headers(options.headers || {});
+  headers.set('Authorization', `Bearer ${token}`);
+  headers.set('Accept', 'application/json');
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await apiFetchWithRetry(
+    `/api/festival/admin${path}`,
+    { ...options, headers },
+    { retries: options.method && options.method !== 'GET' ? 0 : 1, timeoutMs: 12_000, contextLabel: 'New Year Event Admin API' }
+  );
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) {
+    throw new OwnerApiError(data.error || `Request failed (${res.status})`, res.status);
+  }
+  return data;
+}
+
+export function fetchOwnerNewYearConfig(): Promise<{
+  config: import('../types/flick').NewYearFestivalConfig;
+  metrics: import('../types/flick').OwnerNewYearMetrics;
+  migration060Applied: boolean;
+  catalogDecorations: import('../types/flick').AvatarDecoration[];
+  catalogEffects: import('../types/flick').ProfileEffect[];
+}> {
+  return festivalAdminRequest('/config');
+}
+
+export function updateOwnerNewYearConfig(
+  patch: Partial<import('../types/flick').NewYearFestivalConfig>
+): Promise<{
+  ok: boolean;
+  config: import('../types/flick').NewYearFestivalConfig;
+  metrics: import('../types/flick').OwnerNewYearMetrics;
+  migration060Applied: boolean;
+}> {
+  return festivalAdminRequest('/config', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function fetchOwnerNewYearMetrics(): Promise<{
+  metrics: import('../types/flick').OwnerNewYearMetrics;
+}> {
+  return festivalAdminRequest('/metrics');
+}
+
+// ── FLICK CHAT Official Board Management ─────────────────────────────────────
+
+export async function fetchPublicOfficialBoard(): Promise<{
+  config: import('../lib/officialBoard').OfficialBoardConfig | null;
+}> {
+  const token = await getFreshFirebaseIdToken(false).catch(() => null);
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await apiFetchWithRetry(
+    '/api/official-board',
+    { headers },
+    { retries: 1, timeoutMs: 8_000, contextLabel: 'Official Board API' }
+  );
+  if (!res.ok) {
+    return { config: null };
+  }
+  const data = (await res.json().catch(() => ({ config: null }))) as {
+    config: import('../lib/officialBoard').OfficialBoardConfig | null;
+  };
+  return data;
+}
+
+export function fetchOwnerOfficialBoard(): Promise<
+  import('../lib/officialBoard').OfficialBoardState
+> {
+  return ownerRequest('/official-board');
+}
+
+export function saveOwnerOfficialBoard(
+  patch: Partial<import('../lib/officialBoard').OfficialBoardConfig>
+): Promise<
+  { ok: boolean; savedToDb: boolean } & import('../lib/officialBoard').OfficialBoardState
+> {
+  return ownerRequest('/official-board', {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function publishOwnerOfficialBoard(
+  patch?: Partial<import('../lib/officialBoard').OfficialBoardConfig>
+): Promise<
+  { ok: boolean; savedToDb: boolean } & import('../lib/officialBoard').OfficialBoardState
+> {
+  return ownerRequest('/official-board/publish', {
+    method: 'POST',
+    body: JSON.stringify(patch ?? {}),
+  });
+}
+
+export function unpublishOwnerOfficialBoard(): Promise<
+  { ok: boolean; savedToDb: boolean } & import('../lib/officialBoard').OfficialBoardState
+> {
+  return ownerRequest('/official-board/unpublish', {
+    method: 'POST',
+  });
+}
+
+export function restoreOwnerOfficialBoard(): Promise<
+  { ok: boolean; savedToDb: boolean } & import('../lib/officialBoard').OfficialBoardState
+> {
+  return ownerRequest('/official-board/restore', {
+    method: 'POST',
+  });
+}
+
+export function uploadOwnerOfficialBoardImage(payload: {
+  kind: 'logo' | 'banner' | 'profile';
+  dataUrl: string;
+  fileName: string;
+}): Promise<{ ok: boolean; url: string; kind: 'logo' | 'banner' | 'profile' }> {
+  return ownerRequest('/official-board/upload-image', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}

@@ -8,6 +8,8 @@ import {
   SHARDS_PLAN_DEFINITIONS,
 } from '../src/lib/shardsConfig.ts';
 import { findCountryByCode } from '../src/data/countries.ts';
+import { checkAccountShardRestriction } from './banLock.ts';
+import { emitOfficialBotEvent } from './officialBotService.ts';
 import type {
   ShardsConfigPayload,
   ShardsPlanPricing,
@@ -674,6 +676,20 @@ export function createShardsRouter(deps: {
         });
       }
 
+      await emitOfficialBotEvent(supabaseAdmin, {
+        eventType: eventType === 'gift.completed' || giftedByUserId ? 'shard_plan_gifted' : 'shard_plan_activated',
+        actorUserId: giftedByUserId ?? userId,
+        targetUserId: userId,
+        planName: planDef.name,
+        logOnly: true,
+        extraPayload: {
+          planId: planDef.planId,
+          provider,
+          expiresAt,
+          webhookEvent: eventType,
+        },
+      }).catch(() => undefined);
+
       res.json({ ok: true, subscription: insertRes.data });
     } catch (err) {
       res.status(500).json({
@@ -789,6 +805,22 @@ export function createShardsRouter(deps: {
     if (!supabaseAdmin) {
       res.status(503).json({ error: 'Database service unavailable.' });
       return;
+    }
+
+    const callerProfile = await resolveProfileByFirebaseUid(supabaseAdmin, fbUser.uid);
+    if (callerProfile?.id) {
+      const shardLock = await checkAccountShardRestriction(supabaseAdmin, callerProfile.id);
+      if (shardLock.isRestricted) {
+        res.status(403).json({
+          error: `Shards access is restricted for this account only${shardLock.reason ? `: ${shardLock.reason}` : '.'}`,
+          code: 'SHARD_RESTRICTED',
+          scope: 'account',
+          accountId: callerProfile.id,
+          reason: shardLock.reason,
+          expiresAt: shardLock.expiresAt,
+        });
+        return;
+      }
     }
 
     const body = (req.body ?? {}) as {

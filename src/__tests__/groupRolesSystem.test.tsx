@@ -238,6 +238,7 @@ describe('FLICK Role & Chat Permission UI', () => {
       announcements_only: false,
       boost_count: 3,
       boost_level: 1,
+      activated_boost_level: 1,
       member_count: 1,
       created_by: 'u-owner',
       created_at: '2026-01-01T00:00:00.000Z',

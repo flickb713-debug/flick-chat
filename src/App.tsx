@@ -62,6 +62,7 @@ import {
   dedupeCoinBalanceRefresh,
   readCachedCoinSnapshot,
   recordConfirmedCoinBalance,
+  recordConfirmedShardBalance,
   subscribeCoinSnapshot,
 } from './lib/coinCache';
 import {
@@ -78,6 +79,11 @@ import {
   preloadDecorationAssets,
   warmAvatarUrls,
 } from './components/AnimatedAvatarDecoration';
+import {
+  normalizeOfficialBoardConfig,
+  type OfficialBoardConfig,
+} from './lib/officialBoard';
+import { fetchPublicOfficialBoard } from './services/ownerApi';
 
 const loadShayariView = () => import('./components/ShayariView').then((m) => ({ default: m.ShayariView }));
 const loadShortsView = () => import('./components/ShortsView').then((m) => ({ default: m.ShortsView }));
@@ -116,7 +122,12 @@ const ServerInviteView = lazyWithRetry(loadServerInviteView);
 const PollVoteModal = lazyWithRetry(() =>
   import('./components/polls/PollVoteModal').then((m) => ({ default: m.PollVoteModal }))
 );
-import { DEFAULT_AVATAR_DECORATIONS, DEFAULT_PROFILE_EFFECTS } from './data/shopCatalog';
+import {
+  ALL_AVATAR_DECORATIONS,
+  ALL_PROFILE_EFFECTS,
+} from './data/shopCatalog';
+import { NewYearLaunchPopup } from './components/NewYearLaunchPopup';
+import type { NewYearFestivalState } from './types/flick';
 import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
 import {
   hideNativeSplashScreen,
@@ -142,6 +153,21 @@ import {
   type PendingNotificationPayload,
 } from './lib/notificationDeepLink';
 import { firebaseAuth, waitForFirebaseAuthReady } from './lib/firebase';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import {
+  allocateSecondaryAccountAppName,
+  DEFAULT_ACCOUNT_APP_NAME,
+  getActiveFirebaseAuth,
+  readActiveAccountAppName,
+  setActiveAccountAppName,
+  setActiveAccountUid,
+  waitForAccountAuthReady,
+} from './lib/multiAccountAuth';
+import {
+  saveAccountToStorage,
+  setSwitchAccountHint,
+  type SavedAccount,
+} from './components/SwitchAccountModal';
 import {
   clearSupabaseBridgeToken,
   initializeSupabaseFromRuntime,
@@ -288,6 +314,10 @@ export default function App() {
     offlineSendQueueRef.current = new OfflineSendQueue();
   }
   const [bannedNotice, setBannedNotice] = useState<PlatformBanNotice | null>(null);
+  const sessionSwitchGenRef = useRef(0);
+  const selectConvGenRef = useRef(0);
+  const activeAuthSlotRef = useRef<string>(readActiveAccountAppName());
+  const rebindAuthSlotRef = useRef<(() => void) | null>(null);
   const [hasMoreByConv, setHasMoreByConv] = useState<Record<string, boolean>>({});
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [typingUsersByConv, setTypingUsersByConv] = useState<Record<string, string[]>>({});
@@ -297,6 +327,7 @@ export default function App() {
   const [activeAnnouncementModal, setActiveAnnouncementModal] = useState<AnnouncementRecord | null>(null);
   const [pendingTagEvent, setPendingTagEvent] = useState<TagAssignmentEvent | null>(null);
   const [addAccountMode, setAddAccountMode] = useState(false);
+  const previousAccountSlotRef = useRef<string | null>(null);
   const [shayariOpen, setShayariOpen] = useState(false);
   const [shortsOpen, setShortsOpen] = useState(false);
   const [foregroundToast, setForegroundToast] = useState<{
@@ -308,6 +339,7 @@ export default function App() {
   const fgToastTimerRef = useRef<number | null>(null);
   const [shardsPlanGiftPopup, setShardsPlanGiftPopup] = useState<ShardsPlanGiftPopupData | null>(null);
   const shownShardsGiftPopupIdsRef = useRef<Set<string>>(new Set());
+  const seenEconomyNotifIdsRef = useRef<Set<string>>(new Set());
 
   // Voice Room Live Session
   const voiceSessionRef = useRef<VoiceRoomSession | null>(null);
@@ -402,9 +434,20 @@ export default function App() {
   const [shopOpen, setShopOpen] = useState(false);
   const [shopInitialView, setShopInitialView] = useState<ShopSubView>('home');
   const [shopInitialDecorationId, setShopInitialDecorationId] = useState<string | null>(null);
-  const [shopCatalog, setShopCatalog] = useState<AvatarDecoration[]>(DEFAULT_AVATAR_DECORATIONS);
+  const [shopCatalog, setShopCatalog] = useState<AvatarDecoration[]>(ALL_AVATAR_DECORATIONS);
   const [profileEffectsCatalog, setProfileEffectsCatalog] =
-    useState<ProfileEffect[]>(DEFAULT_PROFILE_EFFECTS);
+    useState<ProfileEffect[]>(ALL_PROFILE_EFFECTS);
+  const [festivalState, setFestivalState] = useState<NewYearFestivalState | null>(null);
+  const [officialBoardConfig, setOfficialBoardConfig] = useState<OfficialBoardConfig | null>(null);
+  const [nyPopupDismissedLocal, setNyPopupDismissedLocal] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined'
+        ? window.localStorage.getItem('flick_ny2027_popup_dismissed') === '1'
+        : false;
+    } catch {
+      return false;
+    }
+  });
   const [ownedDecorationIds, setOwnedDecorationIds] = useState<string[]>([]);
   const [ownedDecorationRecords, setOwnedDecorationRecords] = useState<UserDecoration[]>([]);
   const [ownedProfileEffectIds, setOwnedProfileEffectIds] = useState<string[]>([]);
@@ -818,7 +861,16 @@ export default function App() {
       firebaseAuth?.currentUser
         ? api.fetchDmMessageRequests().catch(() => null)
         : Promise.resolve(null),
-    ]).then(([discover, discoverGroups, shopRes, shardsRes, streaksRes, giftsRes, dmReqRes]) => {
+      firebaseAuth?.currentUser
+        ? api.fetchFestivalState().catch(() => null)
+        : Promise.resolve(null),
+    ]).then(([discover, discoverGroups, shopRes, shardsRes, streaksRes, giftsRes, dmReqRes, festRes]) => {
+      if (festRes) {
+        setFestivalState(festRes);
+        if (festRes.popupDismissedAt && !festRes.config.forceShowPopup) {
+          setNyPopupDismissedLocal(true);
+        }
+      }
       if (dmReqRes && Array.isArray(dmReqRes.incoming)) {
         setDmRequests(dedupeById(dmReqRes.incoming));
       }
@@ -944,7 +996,8 @@ export default function App() {
 
   // Retry restoring the active Firebase user session without signing out or creating a new account.
   const retryAuthRestore = useCallback(async () => {
-    if (!firebaseAuth) {
+    const activeAuth = getActiveFirebaseAuth() ?? firebaseAuth;
+    if (!activeAuth) {
       setAuthRestoreError(null);
       setAuthStatus('UNAUTHENTICATED');
       return;
@@ -953,8 +1006,8 @@ export default function App() {
     setAuthRestoreError(null);
     setAuthStatus('RESTORING_SESSION');
     try {
-      await waitForFirebaseAuthReady();
-      const fbUser = firebaseAuth.currentUser;
+      await waitForAccountAuthReady(readActiveAccountAppName());
+      const fbUser = activeAuth.currentUser;
       if (!fbUser) {
         clearSupabaseBridgeToken();
         api.clearCachedProfile();
@@ -1041,6 +1094,7 @@ export default function App() {
     let unsubscribeAuth: (() => void) | undefined;
     let unsubscribeIdToken: (() => void) | undefined;
     let unsubscribeDeepLink: (() => void) | undefined;
+    let unsubscribeVisibility: (() => void) | undefined;
 
     if (isNativeGoogleBridgeRoute) {
       return;
@@ -1058,20 +1112,29 @@ export default function App() {
         return ok;
       });
 
-      if (firebaseAuth) {
-        const auth = firebaseAuth;
-        unsubscribeIdToken = onIdTokenChanged(auth, async (fbUser) => {
-          if (!mounted) return;
+      const attachActiveSlotListeners = () => {
+        unsubscribeIdToken?.();
+        unsubscribeAuth?.();
+        const boundSlot = readActiveAccountAppName();
+        activeAuthSlotRef.current = boundSlot;
+        const activeAuth = getActiveFirebaseAuth() ?? firebaseAuth;
+        if (!activeAuth) {
+          if (mounted) setAuthStatus('UNAUTHENTICATED');
+          return;
+        }
+        const authReadyPromise = waitForAccountAuthReady(boundSlot, 5_000);
+
+        unsubscribeIdToken = onIdTokenChanged(activeAuth, async (fbUser) => {
+          if (!mounted || readActiveAccountAppName() !== boundSlot) return;
           if (!fbUser) {
-            // Only clear bridge token when Firebase has finished initializing persistence
-            await waitForFirebaseAuthReady();
-            if (!mounted || auth.currentUser) return;
+            await authReadyPromise;
+            if (!mounted || readActiveAccountAppName() !== boundSlot || activeAuth.currentUser) return;
             clearSupabaseBridgeToken();
             return;
           }
           try {
             const idToken = await fbUser.getIdToken(false);
-            if (mounted && isFirebaseIdTokenValid(idToken, 5_000)) {
+            if (mounted && readActiveAccountAppName() === boundSlot && isFirebaseIdTokenValid(idToken, 5_000)) {
               setSupabaseBridgeToken(idToken);
             }
           } catch {
@@ -1079,15 +1142,14 @@ export default function App() {
           }
         });
 
-        // Await initial persistence restoration before accepting any null auth callback
-        const authReadyPromise = waitForFirebaseAuthReady();
-
-        unsubscribeAuth = onAuthStateChanged(auth, async (fbUser) => {
-          if (!mounted) return;
+        unsubscribeAuth = onAuthStateChanged(activeAuth, async (fbUser) => {
+          // CRITICAL: Ignore callbacks from any non-active FirebaseApp slot so a background
+          // token refresh on Account A never overwrites the currently selected Account B!
+          if (!mounted || readActiveAccountAppName() !== boundSlot) return;
 
           if (!fbUser) {
             await authReadyPromise;
-            if (!mounted || auth.currentUser) return;
+            if (!mounted || readActiveAccountAppName() !== boundSlot || activeAuth.currentUser) return;
             clearSupabaseBridgeToken();
             api.clearCachedProfile();
             clearCachedCoinSnapshot();
@@ -1100,6 +1162,7 @@ export default function App() {
             setAuthStatus('UNAUTHENTICATED');
             return;
           }
+          setActiveAccountUid(fbUser.uid);
 
           // When AuthGate is actively driving interactive login/signup, let AuthGate finish
           // syncing profile metadata and showing the cinematic checkmark before entering Home.
@@ -1193,9 +1256,40 @@ export default function App() {
             }
           }
         });
-      } else if (mounted) {
-        setAuthStatus('UNAUTHENTICATED');
-      }
+      };
+
+      rebindAuthSlotRef.current = attachActiveSlotListeners;
+      attachActiveSlotListeners();
+
+      // Re-verify ONLY the last selected active account slot when the app resumes from background
+      const handleVisibilityResume = () => {
+        if (document.visibilityState !== 'visible' || !mounted) return;
+        const currentSlot = readActiveAccountAppName();
+        if (activeAuthSlotRef.current !== currentSlot) {
+          attachActiveSlotListeners();
+          return;
+        }
+        const activeAuth = getActiveFirebaseAuth();
+        const currentFbUser = activeAuth?.currentUser;
+        if (currentFbUser) {
+          void currentFbUser
+            .getIdToken(false)
+            .then((tok) => {
+              if (
+                mounted &&
+                readActiveAccountAppName() === currentSlot &&
+                isFirebaseIdTokenValid(tok, 5_000)
+              ) {
+                setSupabaseBridgeToken(tok);
+              }
+            })
+            .catch(() => {});
+        }
+      };
+      document.addEventListener('visibilitychange', handleVisibilityResume);
+      unsubscribeVisibility = () => {
+        document.removeEventListener('visibilitychange', handleVisibilityResume);
+      };
 
       if (firebaseAuth) {
         const redirectRes = await api.consumeGoogleRedirectResult();
@@ -1272,9 +1366,10 @@ export default function App() {
           }
         }
         await runtimeReadyPromise;
-        if (firebaseAuth.currentUser && !pendingAuthSuccessRef.current && isSupabaseConfigured) {
+        const resumeActiveAuth = getActiveFirebaseAuth();
+        if (resumeActiveAuth?.currentUser && !pendingAuthSuccessRef.current && isSupabaseConfigured) {
           try {
-            const synced = await api.syncFirebaseSessionWithBackend(firebaseAuth.currentUser);
+            const synced = await api.syncFirebaseSessionWithBackend(resumeActiveAuth.currentUser);
             if (!mounted) return;
             setBannedNotice(null);
             setProfile(synced.profile);
@@ -1305,17 +1400,22 @@ export default function App() {
     return () => {
       mounted = false;
       authListenersAttachedRef.current = false;
+      rebindAuthSlotRef.current = null;
       unsubscribeAuth?.();
       unsubscribeIdToken?.();
       unsubscribeDeepLink?.();
+      unsubscribeVisibility?.();
     };
   }, [isNativeGoogleBridgeRoute]);
 
-  // Select Conversation & Load Paginated Messages
+  // Select Conversation & Load Paginated Messages (race-safe, parallel, non-blocking)
   const handleSelectConversation = useCallback(
     async (convId: string | null, opts?: { isGroup?: boolean }) => {
+      const clickGen = ++selectConvGenRef.current;
+      // Immediately update active server/conversation indicator so clicks always respond instantly
       setActiveConversationId(convId);
-      if (!convId || !sessionUserId) return;
+      const effectiveUid = sessionUserId ?? profileRef.current?.id ?? null;
+      if (!convId || !effectiveUid) return;
 
       const channelId = resolveActiveChannelId(convId);
       if (channelId) {
@@ -1335,31 +1435,16 @@ export default function App() {
       } else {
         setLoadingMessages(true);
       }
-      try {
-        const msgs = dedupeById(await api.fetchMessages(convId, 40, undefined, channelId));
-        setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
-        setHasMoreByConv((prev) => ({ ...prev, [convId]: msgs.length === 40 }));
-        writeCachedMessages(convId, msgs, channelId);
-        if (channelId) {
-          void api.markChannelRead(channelId, sessionUserId);
-        }
-        let targetConv = conversationsRef.current.find((c) => c.id === convId);
-        if (!targetConv) {
-          await loadWorkspaceData(sessionUserId);
-          targetConv = conversationsRef.current.find((c) => c.id === convId);
-        }
-        if (targetConv?.type === 'dm' && firebaseAuth?.currentUser) {
-          void api
-            .fetchChatStreak(convId)
-            .then((streakState) => {
-              setStreaksByConv((prev) => ({ ...prev, [convId]: streakState }));
-            })
-            .catch(() => {});
-        }
-        if (opts?.isGroup || targetConv?.type === 'group') {
-          void api
+
+      let targetConv = conversationsRef.current.find((c) => c.id === convId);
+      const shouldLoadGroup = Boolean(opts?.isGroup || targetConv?.type === 'group');
+
+      // Kick off group workspace fetch IN PARALLEL with messages fetch for faster server switching
+      const groupWorkspacePromise = shouldLoadGroup
+        ? api
             .fetchGroupWorkspace(convId, { lite: true })
             .then((ws) => {
+              if (clickGen !== selectConvGenRef.current) return;
               if (Array.isArray(ws.categories)) {
                 setGroupCategoriesByConv((prev) => ({
                   ...prev,
@@ -1408,7 +1493,11 @@ export default function App() {
                   conversationsRef.current = updated;
                   return updated;
                 });
-                if (!activeChannelByConvRef.current[convId] && Array.isArray(ws.channels) && ws.channels.length > 0) {
+                if (
+                  !activeChannelByConvRef.current[convId] &&
+                  Array.isArray(ws.channels) &&
+                  ws.channels.length > 0
+                ) {
                   const firstText =
                     ws.channels.find((ch) => ch.channel_type !== 'voice')?.id ?? ws.channels[0].id;
                   if (firstText) {
@@ -1421,12 +1510,48 @@ export default function App() {
                 }
               }
             })
+            .catch((err) => {
+              if (clickGen !== selectConvGenRef.current) return;
+              setGlobalNotice(
+                api.extractApiErrorMessage(err, 'Failed to load server details. Tap again to retry.')
+              );
+            })
+        : Promise.resolve();
+
+      try {
+        const msgs = dedupeById(await api.fetchMessages(convId, 40, undefined, channelId));
+        if (clickGen !== selectConvGenRef.current) return;
+        setMessagesByConv((prev) => ({ ...prev, [convId]: msgs }));
+        setHasMoreByConv((prev) => ({ ...prev, [convId]: msgs.length === 40 }));
+        writeCachedMessages(convId, msgs, channelId);
+        if (channelId) {
+          void api.markChannelRead(channelId, effectiveUid);
+        }
+        targetConv = conversationsRef.current.find((c) => c.id === convId);
+        if (!targetConv) {
+          await loadWorkspaceData(effectiveUid);
+          if (clickGen !== selectConvGenRef.current) return;
+          targetConv = conversationsRef.current.find((c) => c.id === convId);
+        }
+        const activeAuthUser = getActiveFirebaseAuth()?.currentUser ?? firebaseAuth?.currentUser;
+        if (targetConv?.type === 'dm' && activeAuthUser) {
+          void api
+            .fetchChatStreak(convId)
+            .then((streakState) => {
+              if (clickGen === selectConvGenRef.current) {
+                setStreaksByConv((prev) => ({ ...prev, [convId]: streakState }));
+              }
+            })
             .catch(() => {});
         }
+        await groupWorkspacePromise;
       } catch (err) {
+        if (clickGen !== selectConvGenRef.current) return;
         setGlobalNotice(api.extractApiErrorMessage(err, 'Failed to load messages.'));
       } finally {
-        setLoadingMessages(false);
+        if (clickGen === selectConvGenRef.current) {
+          setLoadingMessages(false);
+        }
       }
     },
     [sessionUserId, resolveActiveChannelId]
@@ -1650,6 +1775,7 @@ export default function App() {
         .catch(() => {});
     }, 350);
 
+    let globalNeedsResync = false;
     const globalChannel = supabase
       .channel(`flick-user:${sessionUserId}`)
       .on(
@@ -1692,6 +1818,7 @@ export default function App() {
             id?: string;
             type?: string;
             title?: string;
+            body?: string;
             metadata?: Record<string, any> | null;
           } | null;
           if (row?.metadata?.gift_kind === 'shards_plan_gifted') {
@@ -1717,6 +1844,55 @@ export default function App() {
               });
             }
             return;
+          }
+          const notifCurrency =
+            row?.metadata && typeof row.metadata.currency === 'string'
+              ? row.metadata.currency
+              : null;
+          const balanceAfter =
+            row?.metadata && typeof row.metadata.balance_after === 'number'
+              ? row.metadata.balance_after
+              : null;
+          if (notifCurrency === 'coins') {
+            if (balanceAfter !== null && Number.isFinite(balanceAfter)) {
+              recordConfirmedCoinBalance(sessionUserId, balanceAfter, { source: 'realtime' });
+            } else {
+              void loadWorkspaceData(sessionUserId);
+            }
+          } else if (notifCurrency === 'shards') {
+            if (balanceAfter !== null && Number.isFinite(balanceAfter)) {
+              recordConfirmedShardBalance(sessionUserId, balanceAfter, { source: 'realtime' });
+            }
+            void refreshShardsState();
+          }
+          if (
+            payload.eventType === 'INSERT' &&
+            row?.id &&
+            !seenEconomyNotifIdsRef.current.has(row.id) &&
+            (notifCurrency === 'coins' ||
+              notifCurrency === 'shards' ||
+              row.type === 'gift_received' ||
+              (typeof row.title === 'string' &&
+                /coin|shard|gift|reward/i.test(row.title)))
+          ) {
+            seenEconomyNotifIdsRef.current.add(row.id);
+            if (seenEconomyNotifIdsRef.current.size > 120) {
+              const first = seenEconomyNotifIdsRef.current.values().next().value;
+              if (first) seenEconomyNotifIdsRef.current.delete(first);
+            }
+            setForegroundToast({
+              id: row.id,
+              title: String(row.title || 'Balance Updated'),
+              body: String(row.body || 'Your account balance or gifts have been updated.'),
+              payload: null,
+            });
+            if (fgToastTimerRef.current !== null) {
+              window.clearTimeout(fgToastTimerRef.current);
+            }
+            fgToastTimerRef.current = window.setTimeout(() => {
+              setForegroundToast((cur) => (cur?.id === row.id ? null : cur));
+              fgToastTimerRef.current = null;
+            }, 5200);
           }
           if (
             row?.type === 'gift_received' ||
@@ -1778,8 +1954,17 @@ export default function App() {
           api.invalidatePublicProfileCache(sessionUserId);
           const nextRow = payload.new as Partial<Profile> | null;
           if (nextRow && nextRow.id === sessionUserId) {
-            if (typeof nextRow.coins === 'number') {
-              recordConfirmedCoinBalance(sessionUserId, nextRow.coins, { source: 'realtime' });
+            const hasCoins = typeof nextRow.coins === 'number';
+            const hasShards = typeof nextRow.shards === 'number';
+            if (hasCoins) {
+              recordConfirmedCoinBalance(sessionUserId, nextRow.coins as number, {
+                shards: hasShards ? (nextRow.shards as number) : undefined,
+                source: 'realtime',
+              });
+            } else if (hasShards) {
+              recordConfirmedShardBalance(sessionUserId, nextRow.shards as number, {
+                source: 'realtime',
+              });
             }
             setProfile((prev) => (prev ? { ...prev, ...nextRow } : prev));
           }
@@ -1821,7 +2006,52 @@ export default function App() {
           debouncedStreaks.schedule();
         }
       )
-      .subscribe();
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'app_config',
+          filter: 'id=eq.global',
+        },
+        (payload) => {
+          const row = payload.new as { feature_flags?: Record<string, unknown> } | null;
+          const rawBoard = row?.feature_flags?.officialBoard as
+            | { config?: unknown }
+            | Record<string, unknown>
+            | undefined;
+          if (rawBoard && typeof rawBoard === 'object') {
+            const candidate = 'config' in rawBoard && rawBoard.config ? rawBoard.config : rawBoard;
+            const normalized = normalizeOfficialBoardConfig(candidate);
+            if (normalized.status === 'published' && normalized.visibility !== 'hidden') {
+              setOfficialBoardConfig(normalized);
+            } else {
+              setOfficialBoardConfig(null);
+            }
+          } else {
+            void fetchPublicOfficialBoard()
+              .then((res) => setOfficialBoardConfig(res.config ?? null))
+              .catch(() => {});
+          }
+        }
+      )
+      .subscribe((status) => {
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          globalNeedsResync = true;
+          return;
+        }
+        if (status === 'SUBSCRIBED' && globalNeedsResync) {
+          globalNeedsResync = false;
+          debouncedNotifs.schedule();
+          debouncedConvs.schedule();
+          void refreshShopGifts();
+          void refreshShardsState();
+          void fetchPublicOfficialBoard()
+            .then((res) => setOfficialBoardConfig(res.config ?? null))
+            .catch(() => {});
+          void loadWorkspaceData(sessionUserId);
+        }
+      });
 
     const unsubCoinSnap = subscribeCoinSnapshot(sessionUserId, (snap) => {
       setCoinBalanceConfirmed(snap.confirmed);
@@ -1838,10 +2068,26 @@ export default function App() {
       debouncedConvs.cancel();
       debouncedProfiles.cancel();
       debouncedStreaks.cancel();
+      for (const timerId of Object.values(typingTimeoutsRef.current)) {
+        window.clearTimeout(timerId);
+      }
+      typingTimeoutsRef.current = {};
       unsubCoinSnap();
       void globalChannel.unsubscribe();
     };
-  }, [sessionUserId, refreshShopGifts]);
+  }, [sessionUserId, refreshShopGifts, refreshShardsState]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchPublicOfficialBoard()
+      .then((res) => {
+        if (active) setOfficialBoardConfig(res.config ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [sessionUserId]);
 
   // Persist user language & theme preferences to Supabase asynchronously (graceful no-op pre-migration-036)
   useEffect(() => {
@@ -3480,6 +3726,12 @@ export default function App() {
         initialPendingLink={redirectPendingLink}
         addAccountMode={addAccountMode && Boolean(profile)}
         onCancelAddAccount={() => {
+          if (previousAccountSlotRef.current) {
+            setActiveAccountAppName(previousAccountSlotRef.current);
+            previousAccountSlotRef.current = null;
+          }
+          setActiveAccountUid(getActiveFirebaseAuth()?.currentUser?.uid ?? null);
+          rebindAuthSlotRef.current?.();
           setAddAccountMode(false);
           setRedirectAuthError(null);
           setPendingAuthSuccess(false);
@@ -3489,6 +3741,7 @@ export default function App() {
           setPendingAuthSuccess(pending);
         }}
         onAuthConfirmed={async (confirmedProfile) => {
+          previousAccountSlotRef.current = null;
           pendingAuthSuccessRef.current = false;
           setPendingAuthSuccess(false);
           setAddAccountMode(false);
@@ -3498,10 +3751,25 @@ export default function App() {
           setAuthRestoreError(null);
           setInviteAuthPrompt(false);
 
+          const activeAuth = getActiveFirebaseAuth() ?? firebaseAuth;
+          const activeSlot = readActiveAccountAppName();
+          setActiveAccountUid(activeAuth?.currentUser?.uid ?? null);
+          rebindAuthSlotRef.current?.();
+
           if (confirmedProfile) {
-            if (firebaseAuth?.currentUser) {
-              api.saveCachedProfile(firebaseAuth.currentUser.uid, confirmedProfile);
+            if (activeAuth?.currentUser) {
+              api.saveCachedProfile(activeAuth.currentUser.uid, confirmedProfile);
             }
+            saveAccountToStorage({
+              id: confirmedProfile.id,
+              email: confirmedProfile.email || activeAuth?.currentUser?.email || '',
+              displayName: confirmedProfile.display_name,
+              username: confirmedProfile.username || '',
+              avatarUrl: confirmedProfile.avatar_url,
+              firebaseUid: activeAuth?.currentUser?.uid ?? null,
+              appName: activeSlot,
+            });
+            setBannedNotice(null);
             setProfile(confirmedProfile);
             setSessionUserId(confirmedProfile.id);
             setAuthStatus('AUTHENTICATED');
@@ -3513,13 +3781,22 @@ export default function App() {
             return;
           }
 
-          if (firebaseAuth?.currentUser) {
+          if (activeAuth?.currentUser) {
             const supaOk = isSupabaseConfigured || (await initializeSupabaseFromRuntime());
             if (supaOk) {
               let claimErrorNotice: string | null = null;
               try {
-                const synced = await api.syncFirebaseSessionWithBackend(firebaseAuth.currentUser);
+                const synced = await api.syncFirebaseSessionWithBackend(activeAuth.currentUser);
                 setBannedNotice(null);
+                saveAccountToStorage({
+                  id: synced.profile.id,
+                  email: synced.profile.email || activeAuth.currentUser.email || '',
+                  displayName: synced.profile.display_name,
+                  username: synced.profile.username || '',
+                  avatarUrl: synced.profile.avatar_url,
+                  firebaseUid: activeAuth.currentUser.uid,
+                  appName: activeSlot,
+                });
                 setProfile(synced.profile);
                 setSessionUserId(synced.profile.id);
                 setAuthStatus('AUTHENTICATED');
@@ -3553,10 +3830,10 @@ export default function App() {
         isAuthenticated={true}
         onRequireAuth={() => setInviteAuthPrompt(true)}
         onJoinedServer={async (conversationId) => {
-          closeInviteLanding();
           await loadWorkspaceData(profile.id);
           setActiveTab('home');
           await handleSelectConversation(conversationId, { isGroup: true });
+          closeInviteLanding();
         }}
         onClose={closeInviteLanding}
       />
@@ -3616,6 +3893,7 @@ export default function App() {
               }}
               className="h-full w-full"
             >
+                <ErrorBoundary label="Workspace">
                 <HomeWorkspace
                   currentUser={profile}
                   friendships={friendships}
@@ -3643,6 +3921,10 @@ export default function App() {
                   streaksByConv={streaksByConv}
                   coinSyncing={coinBalanceSyncing}
                   coinConfirmed={coinBalanceConfirmed}
+                  profileOpeningFireworksEnabled={
+                    festivalState?.config?.profileOpeningFireworksEnabled ?? true
+                  }
+                  officialBoardConfig={officialBoardConfig}
                   onOpenShards={() => setShardsOpen(true)}
                   onOpenCoinCenter={() => setCoinCenterOpen(true)}
                   onSelectConversation={(id) => void handleSelectConversation(id)}
@@ -3923,6 +4205,7 @@ export default function App() {
                   isVisible={activeTab === 'home'}
                   onMessagesViewed={handleMessagesViewed}
                 />
+                </ErrorBoundary>
               </motion.div>
             )}
 
@@ -4129,6 +4412,11 @@ export default function App() {
                     reducedMotion={motionPrefs.reducedMotion}
                     initialView={shopInitialView}
                     initialDecorationId={shopInitialDecorationId}
+                    festivalConfig={festivalState?.config ?? null}
+                    onOpenFestival={() => {
+                      setShopOpen(false);
+                      setCoinCenterOpen(true);
+                    }}
                     onClose={() => setShopOpen(false)}
                     onOpenCoinCenter={() => {
                       setShopOpen(false);
@@ -4268,7 +4556,90 @@ export default function App() {
                     }}
                     onOpenCoinCenter={() => setCoinCenterOpen(true)}
                     onOpenShards={() => setShardsOpen(true)}
-                    onOpenAddAccount={() => setAddAccountMode(true)}
+                    onOpenAddAccount={() => {
+                      previousAccountSlotRef.current = readActiveAccountAppName();
+                      const nextSlot = allocateSecondaryAccountAppName();
+                      setActiveAccountAppName(nextSlot);
+                      setAddAccountMode(true);
+                    }}
+                    onSwitchAccount={async (account: SavedAccount) => {
+                      const switchGen = ++sessionSwitchGenRef.current;
+                      callManager.cleanup();
+                      callManager.stopListeningForIncomingCalls();
+                      await handleLeaveVoice();
+
+                      // Reset previous account UI/ban state immediately so NOTHING bleeds across accounts
+                      setBannedNotice(null);
+                      setShopOpen(false);
+                      setShopGifts([]);
+                      setDismissedGiftIds([]);
+                      setManualOpenGift(null);
+                      setOwnedDecorationIds([]);
+                      setOwnedDecorationRecords([]);
+                      setOwnedProfileEffectIds([]);
+                      setOwnedProfileEffectRecords([]);
+                      setConversations([]);
+                      setMessagesByConv({});
+                      setNotifications([]);
+                      setDmRequests([]);
+                      setActiveConversationId(null);
+
+                      const targetSlot = account.appName || DEFAULT_ACCOUNT_APP_NAME;
+                      setActiveAccountAppName(targetSlot);
+                      setActiveAccountUid(account.firebaseUid ?? null);
+                      rebindAuthSlotRef.current?.();
+                      setAuthStatus('RESTORING_SESSION');
+                      try {
+                        const targetAuth = await waitForAccountAuthReady(targetSlot, 5_000);
+                        if (switchGen !== sessionSwitchGenRef.current) return;
+                        const fbUser = targetAuth?.currentUser ?? null;
+                        if (!fbUser) {
+                          // No live Firebase session in this slot — prompt sign-in cleanly for THIS account only
+                          setSwitchAccountHint(account.email || '');
+                          setProfile(null);
+                          setSessionUserId(null);
+                          setAuthRestoreError(null);
+                          setAuthStatus('UNAUTHENTICATED');
+                          return;
+                        }
+
+                        setActiveAccountUid(fbUser.uid);
+                        const synced = await api.syncFirebaseSessionWithBackend(fbUser);
+                        if (switchGen !== sessionSwitchGenRef.current) return;
+                        setBannedNotice(null);
+                        saveAccountToStorage({
+                          id: synced.profile.id,
+                          email: synced.profile.email || fbUser.email || '',
+                          displayName: synced.profile.display_name,
+                          username: synced.profile.username || '',
+                          avatarUrl: synced.profile.avatar_url,
+                          firebaseUid: fbUser.uid,
+                          appName: readActiveAccountAppName(),
+                        });
+                        setProfile(synced.profile);
+                        setSessionUserId(synced.profile.id);
+                        setAuthRestoreError(null);
+                        setAuthStatus('AUTHENTICATED');
+                        rebindAuthSlotRef.current?.();
+                        await loadWorkspaceData(synced.profile.id);
+                      } catch (err) {
+                        if (switchGen !== sessionSwitchGenRef.current) return;
+                        if (err instanceof api.AccountBannedError) {
+                          setBannedNotice(err.ban);
+                          setAuthRestoreError(null);
+                          return;
+                        }
+                        setSwitchAccountHint(account.email || '');
+                        setGlobalNotice(
+                          err instanceof Error
+                            ? err.message
+                            : 'Session expired for that account. Please sign in again.'
+                        );
+                        setProfile(null);
+                        setSessionUserId(null);
+                        setAuthStatus('UNAUTHENTICATED');
+                      }
+                    }}
                     onOpenShayari={() => setShayariOpen(true)}
                     onOpenShorts={() => setShortsOpen(true)}
                     onProfileUpdated={(updated) => setProfile(updated)}
@@ -4429,6 +4800,9 @@ export default function App() {
         )}
         onClose={() => setInspectedProfile(null)}
         reducedMotion={motionPrefs.reducedMotion}
+        profileOpeningFireworksEnabled={
+          festivalState?.config?.profileOpeningFireworksEnabled ?? true
+        }
         onStartDm={async (targetUserId) => {
           setInspectedProfile(null);
           await handleStartDm(targetUserId);
@@ -4938,6 +5312,15 @@ export default function App() {
                 coinSyncing={coinBalanceSyncing}
                 coinConfirmed={coinBalanceConfirmed}
                 reducedMotion={motionPrefs.reducedMotion}
+                festivalState={festivalState}
+                avatarUrl={profile.avatar_url}
+                displayName={profile.display_name}
+                onFestivalStateChange={(nextFest) => {
+                  setFestivalState(nextFest);
+                  setOwnedDecorationIds((prev) =>
+                    Array.from(new Set([...prev, ...nextFest.unlockedItemIds]))
+                  );
+                }}
                 onBalanceUpdated={(nextBalance) => {
                   recordConfirmedCoinBalance(profile.id, nextBalance, { source: 'transaction' });
                   setProfile((prev) => (prev ? { ...prev, coins: nextBalance } : prev));
@@ -4962,6 +5345,54 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* New Year 2027 App Opening Celebration Popup (frequency capped via DB + localStorage) */}
+      <NewYearLaunchPopup
+        open={Boolean(
+          festivalState?.shouldShowPopup &&
+            (festivalState.config.forceShowPopup || !nyPopupDismissedLocal)
+        )}
+        userName={profile.display_name}
+        username={profile.username}
+        reducedMotion={motionPrefs.reducedMotion}
+        onDismiss={async () => {
+          setNyPopupDismissedLocal(true);
+          try {
+            window.localStorage.setItem('flick_ny2027_popup_dismissed', '1');
+          } catch {
+            // ignore storage errors
+          }
+          setFestivalState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  shouldShowPopup: false,
+                  popupDismissedAt: new Date().toISOString(),
+                }
+              : prev
+          );
+          await api.dismissNewYearPopup().catch(() => null);
+        }}
+        onOpenFestival={() => {
+          setNyPopupDismissedLocal(true);
+          try {
+            window.localStorage.setItem('flick_ny2027_popup_dismissed', '1');
+          } catch {
+            // ignore storage errors
+          }
+          setFestivalState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  shouldShowPopup: false,
+                  popupDismissedAt: new Date().toISOString(),
+                }
+              : prev
+          );
+          void api.dismissNewYearPopup().catch(() => null);
+          setCoinCenterOpen(true);
+        }}
+      />
 
       <AnimatePresence>
         {shardsOpen && (
@@ -5092,7 +5523,13 @@ export default function App() {
               }}
               onOpenConversation={(convId, chId) => {
                 setActiveTab('home');
-                void handleSelectConversation(convId, chId ? { isGroup: true } : undefined).catch(() => undefined);
+                void (async () => {
+                  const exists = conversationsRef.current.some((c) => c.id === convId);
+                  if (!exists && profile?.id) {
+                    await loadWorkspaceData(profile.id).catch(() => undefined);
+                  }
+                  await handleSelectConversation(convId, chId ? { isGroup: true } : { isGroup: !exists }).catch(() => undefined);
+                })();
               }}
             />
           </Suspense>

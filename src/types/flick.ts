@@ -953,6 +953,7 @@ export interface Conversation {
   welcome_message?: string;
   welcome_templates?: string[];
   welcome_random_enabled?: boolean;
+  message_settings?: import('../lib/messageSettings').GroupMessageSettings;
   member_rules?: string;
   allow_direct_messages?: boolean;
   allow_message_requests?: boolean;
@@ -1088,6 +1089,9 @@ export interface Message {
   reactions?: MessageReaction[];
   reads?: MessageRead[];
   poll?: PollRecord | null;
+  is_official_bot?: boolean;
+  bot_event_type?: string | null;
+  bot_metadata?: Record<string, unknown> | null;
 }
 
 export interface VoiceParticipant {
@@ -1601,5 +1605,104 @@ export interface ShardsPlanGiftRecord {
   revoked_at?: string | null;
   revoke_reason?: string | null;
   created_at: string;
+}
+
+export interface NewYearItemOverride {
+  priceCoins: number;
+  isAvailable: boolean;
+}
+
+export interface NewYearFestivalConfig {
+  enabled: boolean;
+  eventName: string;
+  startDate: string;
+  endDate: string;
+  popupEnabled: boolean;
+  popupStartDate: string;
+  popupEndDate: string;
+  forceShowPopup: boolean;
+  profileOpeningFireworksEnabled: boolean;
+  dailyBonusCoins: number;
+  missionRewardCoins: {
+    1: number;
+    2: number;
+    3: number;
+  };
+  itemOverrides: Record<string, NewYearItemOverride>;
+  updatedAt: string;
+}
+
+export interface NewYearMissionSpec {
+  day: 1 | 2 | 3;
+  id: string;
+  title: string;
+  description: string;
+  timed: boolean;
+  durationSeconds: number;
+  defaultRewardCoins: number;
+  unlockItemType: 'decoration' | 'effect';
+  unlockItemId: string;
+  unlockItemName: string;
+  accentColor: string;
+}
+
+export interface NewYearMissionProgress {
+  day: 1 | 2 | 3;
+  startedAt: string | null;
+  completedAt: string | null;
+  claimedAt: string | null;
+  rewardCoins: number;
+  unlockItemId: string;
+  unlockItemName: string;
+  unlockItemType: 'decoration' | 'effect';
+  title: string;
+  description: string;
+  durationSeconds: number;
+  accentColor: string;
+  status: 'locked' | 'available' | 'in_progress' | 'completed' | 'claimed' | 'expired';
+}
+
+export interface NewYearRewardRecord {
+  id: string;
+  userId: string;
+  rewardType: 'mission_reward' | 'daily_bonus' | 'decoration_unlock' | 'effect_unlock';
+  missionDay: number | null;
+  coinsAwarded: number;
+  unlockedItemType: 'decoration' | 'effect' | null;
+  unlockedItemId: string | null;
+  transactionId: string | null;
+  title: string;
+  createdAt: string;
+}
+
+export interface NewYearFestivalState {
+  config: NewYearFestivalConfig;
+  isActive: boolean;
+  isExpired: boolean;
+  currentDay: 0 | 1 | 2 | 3;
+  shouldShowPopup: boolean;
+  popupDismissedAt: string | null;
+  lastDailyBonusDate: string | null;
+  canClaimDailyBonusToday: boolean;
+  missions: NewYearMissionProgress[];
+  rewardHistory: NewYearRewardRecord[];
+  festivalCoinsEarned: number;
+  unlockedItemIds: string[];
+  balance: number;
+  migration060Applied: boolean;
+}
+
+export interface OwnerNewYearMetrics {
+  totalPurchases: number;
+  totalCoinsSpent: number;
+  completedMissionsCount: number;
+  claimedMissionsCount: number;
+  dailyChallenge2Completions: number;
+  itemBreakdown: Array<{
+    itemId: string;
+    itemType: 'decoration' | 'effect';
+    purchasesCount: number;
+    coinsVolume: number;
+  }>;
 }
 

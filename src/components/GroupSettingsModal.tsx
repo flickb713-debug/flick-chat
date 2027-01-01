@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
@@ -13,6 +13,7 @@ import {
   Bot,
   Check,
   ChevronRight,
+  Coins,
   Compass,
   Copy,
   Crown,
@@ -38,6 +39,7 @@ import {
   Sparkles,
   Sticker,
   Tag,
+  Terminal,
   Trash2,
   Upload,
   UserPlus,
@@ -67,6 +69,12 @@ import {
   WelcomeScreenPanel,
 } from './groupSettings/WelcomeAndPrefsPanel';
 import { GroupMessageSettingsPanel } from './groupSettings/GroupMessageSettingsPanel';
+const EconomySettingsPanel = React.lazy(() =>
+  import('./groupSettings/EconomySettingsPanel').then((m) => ({ default: m.EconomySettingsPanel }))
+);
+const CommandSettingsPanel = React.lazy(() =>
+  import('./groupSettings/CommandSettingsPanel').then((m) => ({ default: m.CommandSettingsPanel }))
+);
 import { renderRoleIcon } from './RoleBadge';
 import { RoleCreationWizard } from './RoleCreationWizard';
 import {
@@ -99,6 +107,8 @@ export type GroupSettingsSectionId =
   | 'menu'
   | 'overview'
   | 'messages'
+  | 'commands'
+  | 'economy'
   | 'personalization'
   | 'customization'
   | 'integrations'
@@ -732,6 +742,8 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
       items: [
         { id: 'overview', label: 'Overview', icon: <Settings className="w-5 h-5" />, visible: true },
         { id: 'messages', label: 'Messages', icon: <Megaphone className="w-5 h-5" />, visible: canEditCommunity },
+        { id: 'commands', label: 'Commands', icon: <Terminal className="w-5 h-5" />, visible: canEditCommunity },
+        { id: 'economy', label: 'Economy', icon: <Coins className="w-5 h-5" />, visible: canEditCommunity },
         {
           id: 'channels',
           label: 'Channels',
@@ -947,6 +959,8 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
     welcome_screen: 'Welcome Screen',
     discovery: 'Discovery',
     notifications: 'Notifications',
+    commands: 'Commands',
+    economy: 'Economy',
     privacy: 'Privacy',
     audit: 'Audit Log',
     danger: 'Danger Zone',
@@ -4824,6 +4838,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                     group={effectiveGroup}
                     channels={channelsList}
                     canManage={canEditCommunity}
+                    currentUserProfile={myMember?.profile ?? null}
                     onNotice={(msg) => {
                       setBannerError(null);
                       setBannerNotice(msg);
@@ -4836,6 +4851,42 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
                       if (effectiveGroup?.id) await loadWorkspace(effectiveGroup.id);
                     }}
                   />
+                )}
+
+                {/* COMMAND SETUP */}
+                {section === 'commands' && (
+                  <Suspense
+                    fallback={
+                      <div className="space-y-3 animate-pulse">
+                        <div className="h-10 w-48 rounded-xl bg-white/10" />
+                        <div className="h-44 rounded-2xl bg-white/5" />
+                      </div>
+                    }
+                  >
+                    <CommandSettingsPanel
+                      groupId={effectiveGroup.id}
+                      roles={rolesList}
+                      channels={channelsList}
+                    />
+                  </Suspense>
+                )}
+
+                {/* SERVER ECONOMY SETTINGS */}
+                {section === 'economy' && (
+                  <Suspense
+                    fallback={
+                      <div className="space-y-3 animate-pulse">
+                        <div className="h-10 w-48 rounded-xl bg-white/10" />
+                        <div className="h-44 rounded-2xl bg-white/5" />
+                      </div>
+                    }
+                  >
+                    <EconomySettingsPanel
+                      groupId={effectiveGroup.id}
+                      roles={rolesList}
+                      channels={channelsList}
+                    />
+                  </Suspense>
                 )}
 
                 {/* WELCOME SCREEN */}

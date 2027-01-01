@@ -623,6 +623,74 @@ export const OwnerUserModerationControls: React.FC<{
             </div>
           </div>
         )}
+
+        {isOwner && canBan && (
+          <div className={`${INNER_CARD} space-y-2.5 border-amber-400/40 bg-amber-950/10`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold uppercase text-amber-200 flex items-center gap-1.5">
+                <Ban className="w-3.5 h-3.5" /> Account-Only Shard Ban
+              </span>
+              <span className="px-2 py-0.5 rounded-[8px] bg-amber-400 text-black text-[9px] font-black uppercase">
+                Single Account Scope
+              </span>
+            </div>
+            <p className="text-[11px] text-amber-100/80">
+              Restricts Shards checkout ONLY for <strong>{user?.display_name || user?.username || 'this account'}</strong>{' '}
+              (<code className="font-mono">{String(user?.id || '').slice(0, 12)}...</code>). Never affects other accounts.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  onConfirmDialog({
+                    title: 'Apply Account-Only Shard Ban',
+                    message: `Restrict Shards access ONLY for ${user?.display_name || user?.username || 'User'} (@${user?.username || 'user'}, ID: ${user?.id})? Other accounts will NOT be affected.`,
+                    confirmLabel: 'Shard Ban This Account',
+                    onConfirm: async () => {
+                      setBusy(true);
+                      try {
+                        await ownerApi.shardBanUser(user.id, {
+                          reason: modReason || 'Account-level Shard restriction',
+                        });
+                        onToast(`Shard ban applied only to @${user?.username || user?.id.slice(0, 8)}.`);
+                        await onRefreshUser();
+                      } catch (err) {
+                        onError(err instanceof Error ? err.message : 'Unable to apply shard ban.');
+                      } finally {
+                        setBusy(false);
+                      }
+                    },
+                  })
+                }
+                className={BTN_PRIMARY}
+              >
+                Shard Ban Account
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await ownerApi.shardUnbanUser(user.id, {
+                      reason: modReason || 'Shard ban revoked by owner',
+                    });
+                    onToast(`Shard ban lifted for @${user?.username || user?.id.slice(0, 8)}.`);
+                    await onRefreshUser();
+                  } catch (err) {
+                    onError(err instanceof Error ? err.message : 'Unable to revoke shard ban.');
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className={BTN_OUTLINE}
+              >
+                Lift Shard Ban
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -895,75 +963,130 @@ export const OwnerMessagesSection: React.FC<{
 
 export const OwnerBansSection: React.FC<{
   bans: any[];
+  shardRestrictions?: any[];
   activeOnly: boolean;
   onToggleActiveOnly: (val: boolean) => void;
   onUnban: (userId: string) => Promise<void>;
-}> = ({ bans, activeOnly, onToggleActiveOnly, onUnban }) => (
-  <div className={`${CARD} space-y-4`}>
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 className="font-display text-lg font-bold uppercase">
-          Ban Management ({bans.length})
-        </h2>
-        <p className="text-xs text-[#DADADA]">
-          Global server-enforced platform bans (permanent and temporary).
-        </p>
+  onShardUnban?: (userId: string) => Promise<void>;
+}> = ({ bans, shardRestrictions = [], activeOnly, onToggleActiveOnly, onUnban, onShardUnban }) => (
+  <div className="space-y-5">
+    <div className={`${CARD} space-y-4`}>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-lg font-bold uppercase">
+            Global Platform Bans ({bans.length})
+          </h2>
+          <p className="text-xs text-[#DADADA]">
+            Full account suspension enforced server-side (permanent and temporary). Separate from Account-Only Shard Bans below.
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => onToggleActiveOnly(true)}
+            className={activeOnly ? BTN_PRIMARY : BTN_OUTLINE}
+          >
+            Active Only
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleActiveOnly(false)}
+            className={!activeOnly ? BTN_PRIMARY : BTN_OUTLINE}
+          >
+            All History
+          </button>
+        </div>
       </div>
-      <div className="flex gap-2">
-        <button
-          type="button"
-          onClick={() => onToggleActiveOnly(true)}
-          className={activeOnly ? BTN_PRIMARY : BTN_OUTLINE}
-        >
-          Active Only
-        </button>
-        <button
-          type="button"
-          onClick={() => onToggleActiveOnly(false)}
-          className={!activeOnly ? BTN_PRIMARY : BTN_OUTLINE}
-        >
-          All History
-        </button>
-      </div>
+
+      {bans.length === 0 ? (
+        <p className="text-xs text-[#DADADA]">No platform ban records found.</p>
+      ) : (
+        <div className="space-y-2.5">
+          {dedupeById(bans).map((b) => (
+            <div key={b.id} className={`${INNER_CARD} flex flex-wrap items-center justify-between gap-3`}>
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-bold text-sm text-white">
+                    {b.target?.display_name || b.target?.username || b.user_id}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-[8px] bg-white text-black text-[10px] font-bold uppercase">
+                    GLOBAL · {b.ban_type || 'permanent'}
+                  </span>
+                  <span className="text-[10px] font-mono text-[#BDBDBD]">
+                    {b.is_active ? 'ACTIVE' : 'REVOKED'}
+                  </span>
+                </div>
+                <p className="text-xs text-[#DADADA]">Reason: {b.reason || '—'}</p>
+                <p className="text-[10px] font-mono text-[#BDBDBD]">
+                  Account ID: {b.user_id} · Issued: {fmtDate(b.created_at)}
+                  {b.expires_at ? ` · Expires: ${fmtDate(b.expires_at)}` : ' · Permanent'}
+                </p>
+              </div>
+              {b.is_active && (
+                <button
+                  type="button"
+                  onClick={() => void onUnban(b.user_id)}
+                  className={BTN_OUTLINE}
+                >
+                  Unban
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
 
-    {bans.length === 0 ? (
-      <p className="text-xs text-[#DADADA]">No platform ban records found.</p>
-    ) : (
-      <div className="space-y-2.5">
-        {dedupeById(bans).map((b) => (
-          <div key={b.id} className={`${INNER_CARD} flex flex-wrap items-center justify-between gap-3`}>
-            <div className="min-w-0 space-y-1">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-bold text-sm text-white">
-                  {b.target?.display_name || b.target?.username || b.user_id}
-                </span>
-                <span className="px-2 py-0.5 rounded-[8px] bg-white text-black text-[10px] font-bold uppercase">
-                  {b.ban_type || 'permanent'}
-                </span>
-                <span className="text-[10px] font-mono text-[#BDBDBD]">
-                  {b.is_active ? 'ACTIVE' : 'REVOKED'}
-                </span>
-              </div>
-              <p className="text-xs text-[#DADADA]">Reason: {b.reason || '—'}</p>
-              <p className="text-[10px] font-mono text-[#BDBDBD]">
-                Issued: {fmtDate(b.created_at)}
-                {b.expires_at ? ` · Expires: ${fmtDate(b.expires_at)}` : ' · Permanent'}
-              </p>
-            </div>
-            {b.is_active && (
-              <button
-                type="button"
-                onClick={() => void onUnban(b.user_id)}
-                className={BTN_OUTLINE}
-              >
-                Unban
-              </button>
-            )}
-          </div>
-        ))}
+    <div className={`${CARD} space-y-4 border-amber-400/50`}>
+      <div>
+        <h2 className="font-display text-lg font-bold uppercase text-amber-200">
+          Account-Scoped Shard Bans ({shardRestrictions.length})
+        </h2>
+        <p className="text-xs text-[#DADADA]">
+          Restricts Shards access strictly for the listed account UUID only. Never impacts other accounts.
+        </p>
       </div>
-    )}
+      {shardRestrictions.length === 0 ? (
+        <p className="text-xs text-[#DADADA]">No account-scoped Shard bans found.</p>
+      ) : (
+        <div className="space-y-2.5">
+          {dedupeById(shardRestrictions).map((r) => (
+            <div key={r.id} className={`${INNER_CARD} flex flex-wrap items-center justify-between gap-3 border-amber-400/35`}>
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-bold text-sm text-white">
+                    {r.target?.display_name || r.target?.username || r.user_id}
+                  </span>
+                  {r.target?.username && (
+                    <span className="text-xs text-[#BDBDBD]">@{r.target.username}</span>
+                  )}
+                  <span className="px-2 py-0.5 rounded-[8px] bg-amber-400 text-black text-[10px] font-black uppercase">
+                    ACCOUNT ONLY
+                  </span>
+                  <span className="text-[10px] font-mono text-[#BDBDBD]">
+                    {r.is_active ? 'ACTIVE' : 'REVOKED'}
+                  </span>
+                </div>
+                <p className="text-xs text-[#DADADA]">Reason: {r.reason || '—'}</p>
+                <p className="text-[10px] font-mono text-[#BDBDBD]">
+                  Account ID: {r.user_id} · Issued: {fmtDate(r.created_at)}
+                  {r.expires_at ? ` · Expires: ${fmtDate(r.expires_at)}` : ' · No expiry'}
+                </p>
+              </div>
+              {r.is_active && onShardUnban && (
+                <button
+                  type="button"
+                  onClick={() => void onShardUnban(r.user_id)}
+                  className={BTN_OUTLINE}
+                >
+                  Revoke Shard Ban
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   </div>
 );
 

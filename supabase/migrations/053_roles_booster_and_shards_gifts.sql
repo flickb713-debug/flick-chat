@@ -1,17 +1,33 @@
 -- ============================================================================
--- FLICK CHAT: Migration 053 — Advanced Roles, Special 3x Booster Role, &
---             Owner Panel Gift Shards Plan System
+-- FLICK CHAT: Migration 053 (FIXED) — Advanced Roles, Special 3x Booster Role,
+--             & Owner Panel Gift Shards Plan System
 -- ============================================================================
--- Safe & idempotent:
+-- Safe & idempotent (safe to re-run in Supabase SQL Editor):
 --   1. Extends public.group_roles with icon_url, is_booster_role, booster_owner_id
---      plus partial unique constraint (1 custom booster role per qualifying member/server).
---   2. Ensures public.shards_plans, public.user_subscriptions, public.shard_reward_plans,
---      and public.shard_transactions exist with shards_amount, duration_days, benefits.
+--      plus partial unique index (1 custom booster role per qualifying member/server).
+--   2. Ensures profiles.shards, profiles.shards_tier, shards_plans,
+--      user_subscriptions (incl. gifted_by + 'gifted' status), shard_reward_plans,
+--      shard_transactions, and notifications (metadata + 'gift_received' type)
+--      are upgraded safely if tables already existed from earlier migrations.
 --   3. Creates public.shards_plan_gifts ledger & audit trail with strict RLS.
---   4. Creates atomic SECURITY DEFINER RPCs:
---        public.owner_gift_shards_plan(...)
---        public.owner_revoke_shards_plan_gift(...)
+--   4. Creates/replaces atomic SECURITY DEFINER RPCs:
+--        public.owner_gift_shards_plan(...)   -- preserves higher active tier & plan_id
+--        public.owner_revoke_shards_plan_gift(...) -- won't wipe paid/other active subs
 -- ============================================================================
+
+-- 0. Guard required core tables
+do $$
+begin
+  if to_regclass('public.profiles') is null then
+    raise exception 'Table public.profiles does not exist. Run earlier migrations first.';
+  end if;
+  if to_regclass('public.group_roles') is null then
+    raise exception 'Table public.group_roles does not exist. Run earlier migrations first.';
+  end if;
+  if to_regclass('public.notifications') is null then
+    raise exception 'Table public.notifications does not exist. Run earlier migrations first.';
+  end if;
+end $$;
 
 -- 1. Extend public.group_roles for Custom Role Icons & Special 3x Booster Role
 alter table public.group_roles
@@ -23,9 +39,16 @@ create unique index if not exists idx_group_roles_booster_owner
   on public.group_roles (conversation_id, booster_owner_id)
   where is_booster_role = true and booster_owner_id is not null;
 
--- 2. Ensure profiles.shards & Shards Plan tables exist and support duration/shards/benefits
-alter table public.profiles add column if not exists shards integer not null default 0;
+-- 2. Ensure profiles columns exist
+alter table public.profiles
+  add column if not exists shards integer not null default 0,
+  add column if not exists shards_tier text not null default 'free';
 
+update public.profiles
+  set shards_tier = 'free'
+  where shards_tier is null or trim(shards_tier) = '';
+
+-- 3. Ensure Shards Plan tables exist and are upgraded safely
 create table if not exists public.shards_plans (
   plan_id text primary key check (
     plan_id in (
@@ -55,6 +78,11 @@ alter table public.shards_plans
   add column if not exists shards_amount integer not null default 0,
   add column if not exists duration_days integer not null default 30,
   add column if not exists benefits jsonb not null default '[]'::jsonb;
+
+update public.shards_plans
+  set shards_amount = coalesce(shards_amount, 0),
+      duration_days = case when duration_days is null or duration_days <= 0 then 30 else duration_days end,
+      benefits = case when benefits is null or jsonb_typeof(benefits) <> 'array' then '[]'::jsonb else benefits end;
 
 insert into public.shards_plans (
   plan_id, tier, billing_cycle, name, description, upload_limit_bytes, currency, amount_minor,
@@ -123,7 +151,7 @@ set shards_amount = case
       else public.shards_plans.duration_days
     end,
     benefits = case
-      when public.shards_plans.benefits is null or jsonb_array_length(public.shards_plans.benefits) = 0 then excluded.benefits
+      when public.shards_plans.benefits is null or jsonb_typeof(public.shards_plans.benefits) <> 'array' or jsonb_array_length(public.shards_plans.benefits) = 0 then excluded.benefits
       else public.shards_plans.benefits
     end;
 
@@ -142,6 +170,45 @@ create table if not exists public.user_subscriptions (
   gifted_by uuid references public.profiles(id) on delete set null,
   updated_at timestamptz not null default now()
 );
+
+-- Upgrade pre-existing user_subscriptions tables safely
+alter table public.user_subscriptions
+  add column if not exists gifted_by uuid references public.profiles(id) on delete set null,
+  add column if not exists provider text not null default 'none',
+  add column if not exists provider_subscription_id text,
+  add column if not exists renew_at timestamptz,
+  add column if not exists expires_at timestamptz,
+  add column if not exists updated_at timestamptz not null default now();
+
+do $$
+declare
+  v_con record;
+  v_vals text[];
+  v_list text;
+begin
+  for v_con in
+    select conname
+    from pg_constraint
+    where conrelid = 'public.user_subscriptions'::regclass
+      and contype = 'c'
+      and pg_get_constraintdef(oid) ilike '%status%'
+  loop
+    execute format('alter table public.user_subscriptions drop constraint if exists %I', v_con.conname);
+  end loop;
+
+  select array_agg(distinct s order by s) into v_vals
+  from (
+    select unnest(array['active', 'cancelled', 'expired', 'pending', 'gifted']) as s
+    union
+    select distinct status as s from public.user_subscriptions where status is not null
+  ) q;
+
+  select string_agg(quote_literal(s), ', ') into v_list from unnest(v_vals) as s;
+  execute format(
+    'alter table public.user_subscriptions add constraint user_subscriptions_status_check check (status in (%s))',
+    v_list
+  );
+end $$;
 
 create unique index if not exists idx_user_subscriptions_user_unique
   on public.user_subscriptions (user_id);
@@ -169,6 +236,26 @@ alter table public.shard_reward_plans
   add column if not exists duration_days integer,
   add column if not exists tier text not null default 'none',
   add column if not exists benefits jsonb not null default '[]'::jsonb;
+
+update public.shard_reward_plans
+  set tier = 'none'
+  where tier is null or tier not in ('none', 'basic', 'shards');
+
+update public.shard_reward_plans
+  set benefits = '[]'::jsonb
+  where benefits is null or jsonb_typeof(benefits) <> 'array';
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'public.shard_reward_plans'::regclass
+      and conname = 'shard_reward_plans_tier_check'
+  ) then
+    alter table public.shard_reward_plans
+      add constraint shard_reward_plans_tier_check check (tier in ('none', 'basic', 'shards'));
+  end if;
+end $$;
 
 create table if not exists public.shard_transactions (
   id uuid primary key default gen_random_uuid(),
@@ -198,7 +285,85 @@ create table if not exists public.shard_transactions (
   created_at timestamptz not null default now()
 );
 
--- 3. Owner Shards Plan Gift History Table
+-- Ensure pre-existing shard_transactions allows 'subscription_grant'
+do $$
+declare
+  v_con record;
+  v_types text[];
+  v_list text;
+begin
+  for v_con in
+    select conname
+    from pg_constraint
+    where conrelid = 'public.shard_transactions'::regclass
+      and contype = 'c'
+      and pg_get_constraintdef(oid) ilike '%tx_type%'
+  loop
+    execute format('alter table public.shard_transactions drop constraint if exists %I', v_con.conname);
+  end loop;
+
+  select array_agg(distinct t order by t) into v_types
+  from (
+    select unnest(array['admin_adjustment', 'plan_reward', 'subscription_grant', 'shop_purchase', 'shop_gift', 'refund']) as t
+    union
+    select distinct tx_type as t from public.shard_transactions where tx_type is not null
+  ) q;
+
+  select string_agg(quote_literal(t), ', ') into v_list from unnest(v_types) as t;
+  execute format(
+    'alter table public.shard_transactions add constraint shard_transactions_tx_type_check check (tx_type in (%s))',
+    v_list
+  );
+end $$;
+
+-- Ensure notifications supports metadata jsonb + 'gift_received' type
+alter table public.notifications
+  add column if not exists metadata jsonb not null default '{}'::jsonb;
+
+do $$
+declare
+  v_con record;
+  v_types text[];
+  v_list text;
+begin
+  for v_con in
+    select conname
+    from pg_constraint
+    where conrelid = 'public.notifications'::regclass
+      and contype = 'c'
+      and pg_get_constraintdef(oid) ilike '%type%'
+  loop
+    execute format('alter table public.notifications drop constraint if exists %I', v_con.conname);
+  end loop;
+
+  select array_agg(distinct t order by t) into v_types
+  from (
+    select unnest(array[
+      'dm_message',
+      'friend_request',
+      'friend_accepted',
+      'group_invite',
+      'mention',
+      'group_role',
+      'voice_started',
+      'system',
+      'gift_received',
+      'poll',
+      'poll_announcement',
+      'announcement'
+    ]) as t
+    union
+    select distinct type as t from public.notifications where type is not null
+  ) q;
+
+  select string_agg(quote_literal(t), ', ') into v_list from unnest(v_types) as t;
+  execute format(
+    'alter table public.notifications add constraint notifications_type_check check (type in (%s))',
+    v_list
+  );
+end $$;
+
+-- 4. Owner Shards Plan Gift History Table
 create table if not exists public.shards_plan_gifts (
   id uuid primary key default gen_random_uuid(),
   recipient_id uuid not null references public.profiles(id) on delete cascade,
@@ -239,7 +404,11 @@ create index if not exists idx_shards_plan_gifts_created_desc
 
 do $$
 begin
-  if exists (select 1 from pg_proc where proname = 'set_updated_at' and pronamespace = 'public'::regnamespace) then
+  if exists (
+    select 1 from pg_proc
+    where proname = 'set_updated_at'
+      and pronamespace = 'public'::regnamespace
+  ) then
     drop trigger if exists trg_shards_plan_gifts_updated_at on public.shards_plan_gifts;
     create trigger trg_shards_plan_gifts_updated_at
       before update on public.shards_plan_gifts
@@ -250,9 +419,16 @@ end $$;
 alter table public.shards_plan_gifts enable row level security;
 
 drop policy if exists "shards_plan_gifts_select_recipient" on public.shards_plan_gifts;
-create policy "shards_plan_gifts_select_recipient"
-  on public.shards_plan_gifts for select to authenticated
-  using (recipient_id = public.get_my_profile_id());
+do $$
+begin
+  if to_regprocedure('public.get_my_profile_id()') is not null then
+    execute $pol$
+      create policy "shards_plan_gifts_select_recipient"
+        on public.shards_plan_gifts for select to authenticated
+        using (recipient_id = public.get_my_profile_id())
+    $pol$;
+  end if;
+end $$;
 
 revoke all on public.shards_plan_gifts from public, anon, authenticated;
 grant select on public.shards_plan_gifts to authenticated;
@@ -270,7 +446,7 @@ begin
   end if;
 end $$;
 
--- 4. Atomic Owner Gift Shards Plan RPC (service_role ONLY)
+-- 5. Atomic Owner Gift Shards Plan RPC (service_role ONLY)
 create or replace function public.owner_gift_shards_plan(
   p_recipient_id uuid,
   p_plan_source text,
@@ -364,7 +540,10 @@ begin
     v_tier := v_sub_plan.tier;
     v_billing_cycle := v_sub_plan.billing_cycle;
     v_shards_qty := greatest(0, coalesce(v_sub_plan.shards_amount, 0));
-    v_duration_days := greatest(1, coalesce(v_sub_plan.duration_days, case when v_sub_plan.billing_cycle = 'yearly' then 365 else 30 end));
+    v_duration_days := greatest(
+      1,
+      coalesce(v_sub_plan.duration_days, case when v_sub_plan.billing_cycle = 'yearly' then 365 else 30 end)
+    );
     v_benefits := coalesce(v_sub_plan.benefits, '[]'::jsonb);
     v_status := 'active';
   else
@@ -391,7 +570,7 @@ begin
     v_shards_qty := greatest(0, coalesce(v_reward_plan.shards_amount, 0) + coalesce(v_reward_plan.bonus_shards, 0));
     v_duration_days := v_reward_plan.duration_days;
     v_benefits := coalesce(v_reward_plan.benefits, '[]'::jsonb);
-    if jsonb_array_length(v_benefits) = 0 then
+    if jsonb_typeof(v_benefits) <> 'array' or jsonb_array_length(v_benefits) = 0 then
       v_benefits := jsonb_build_array(format('%s Shards included', v_shards_qty));
     end if;
     v_status := case when v_duration_days is not null or v_tier <> 'none' then 'active' else 'successfully_gifted' end;
@@ -444,7 +623,10 @@ begin
     where user_id = p_recipient_id
     for update;
 
-    if found and v_existing_sub.expires_at is not null and v_existing_sub.expires_at > now() and v_existing_sub.status in ('active', 'gifted') then
+    if found
+       and v_existing_sub.expires_at is not null
+       and v_existing_sub.expires_at > now()
+       and v_existing_sub.status in ('active', 'gifted') then
       v_base_ts := v_existing_sub.expires_at;
     else
       v_base_ts := now();
@@ -474,15 +656,30 @@ begin
       now()
     )
     on conflict (user_id) do update
-    set plan_id = excluded.plan_id,
+    set plan_id = case
+          when public.user_subscriptions.tier = 'shards'
+               and excluded.tier = 'basic'
+               and public.user_subscriptions.expires_at > now()
+               and public.user_subscriptions.status in ('active', 'gifted')
+          then public.user_subscriptions.plan_id
+          else excluded.plan_id
+        end,
         tier = case
-          when public.user_subscriptions.tier = 'shards' and excluded.tier = 'basic'
+          when public.user_subscriptions.tier = 'shards'
+               and excluded.tier = 'basic'
                and public.user_subscriptions.expires_at > now()
                and public.user_subscriptions.status in ('active', 'gifted')
           then 'shards'
           else excluded.tier
         end,
-        billing_cycle = excluded.billing_cycle,
+        billing_cycle = case
+          when public.user_subscriptions.tier = 'shards'
+               and excluded.tier = 'basic'
+               and public.user_subscriptions.expires_at > now()
+               and public.user_subscriptions.status in ('active', 'gifted')
+          then public.user_subscriptions.billing_cycle
+          else excluded.billing_cycle
+        end,
         status = 'gifted',
         expires_at = greatest(coalesce(public.user_subscriptions.expires_at, now()), excluded.expires_at),
         provider = 'owner_gift',
@@ -492,9 +689,9 @@ begin
 
     update public.profiles
     set shards_tier = case
-      when coalesce(shards_tier, 'free') = 'shards' and v_tier = 'basic' then 'shards'
-      else v_tier
-    end,
+          when coalesce(shards_tier, 'free') = 'shards' and v_tier = 'basic' then 'shards'
+          else v_tier
+        end,
         updated_at = now()
     where id = p_recipient_id;
   end if;
@@ -599,7 +796,8 @@ begin
 end;
 $$;
 
--- 5. Atomic Revoke Gift RPC (service_role ONLY)
+-- 6. Atomic Revoke Gift RPC (service_role ONLY)
+-- Safe: does NOT wipe a paid subscription or another active gifted plan.
 create or replace function public.owner_revoke_shards_plan_gift(
   p_gift_id uuid,
   p_reason text,
@@ -614,6 +812,8 @@ as $$
 declare
   v_gift public.shards_plan_gifts%rowtype;
   v_clean_reason text;
+  v_other_active_gift public.shards_plan_gifts%rowtype;
+  v_sub_rows integer := 0;
 begin
   v_clean_reason := left(trim(coalesce(p_reason, 'Revoked by owner')), 300);
 
@@ -640,19 +840,51 @@ begin
   returning * into v_gift;
 
   if v_gift.tier in ('basic', 'shards') then
-    update public.user_subscriptions
-    set status = 'cancelled',
-        tier = 'free',
-        expires_at = now(),
-        updated_at = now()
-    where user_id = v_gift.recipient_id
-      and provider = 'owner_gift';
+    -- Check if the recipient still has another non-expired gifted plan
+    select * into v_other_active_gift
+    from public.shards_plan_gifts
+    where recipient_id = v_gift.recipient_id
+      and id <> v_gift.id
+      and status = 'active'
+      and tier in ('basic', 'shards')
+      and (expires_at is null or expires_at > now())
+    order by case when tier = 'shards' then 2 else 1 end desc, expires_at desc nulls last
+    limit 1;
 
-    perform set_config('app.economy_bypass', 'on', true);
-    update public.profiles
-    set shards_tier = 'free',
-        updated_at = now()
-    where id = v_gift.recipient_id;
+    if found then
+      update public.user_subscriptions
+      set tier = v_other_active_gift.tier,
+          expires_at = v_other_active_gift.expires_at,
+          updated_at = now()
+      where user_id = v_gift.recipient_id
+        and provider = 'owner_gift';
+
+      get diagnostics v_sub_rows = row_count;
+      if v_sub_rows > 0 then
+        perform set_config('app.economy_bypass', 'on', true);
+        update public.profiles
+        set shards_tier = v_other_active_gift.tier,
+            updated_at = now()
+        where id = v_gift.recipient_id;
+      end if;
+    else
+      update public.user_subscriptions
+      set status = 'cancelled',
+          tier = 'free',
+          expires_at = now(),
+          updated_at = now()
+      where user_id = v_gift.recipient_id
+        and provider = 'owner_gift';
+
+      get diagnostics v_sub_rows = row_count;
+      if v_sub_rows > 0 then
+        perform set_config('app.economy_bypass', 'on', true);
+        update public.profiles
+        set shards_tier = 'free',
+            updated_at = now()
+        where id = v_gift.recipient_id;
+      end if;
+    end if;
   end if;
 
   if to_regclass('public.admin_audit_logs') is not null then

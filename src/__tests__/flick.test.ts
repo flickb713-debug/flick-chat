@@ -4678,9 +4678,10 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
     }
     expect(shopHomeHtml).not.toContain('Shadow King');
     expect(shopHomeHtml).toContain(player.avatar_url!);
-    expect(shopHomeHtml).toContain('Name Plate');
+    expect(shopHomeHtml).toContain('Nameplates');
     expect(shopHomeHtml).toContain('Obsidian Monolith');
-    expect(shopHomeHtml).toContain('Profile Decoration');
+    expect(shopHomeHtml).toContain('Banner Store');
+    expect(shopHomeHtml).toContain('Profile Effects');
     expect(shopHomeHtml).toContain('Celestial Stardust');
     expect(shopHomeHtml).toContain('See All');
     expect(shopHomeHtml).toContain('Coming Soon');
@@ -4993,7 +4994,7 @@ describe('FLICK CHAT Premium Shop & Animated Fire Aura System', () => {
         ownedDecorationIds: string[];
       };
       expect(stateJson.coins).toBe(5000);
-      expect(stateJson.catalog).toHaveLength(16);
+      expect(stateJson.catalog).toHaveLength(20);
       const inferno = stateJson.catalog.find((r) => r.id === 'inferno_aura');
       expect(inferno?.name).toBe('Inferno Aura');
       expect(inferno?.price_coins).toBe(3800);
@@ -5896,7 +5897,13 @@ describe('FLICK CHAT Voice Messages, Native Android Screen Sharing, and Profile 
         profileEffectsCatalog: Array<{ id: string }>;
         ownedProfileEffectIds: string[];
       };
-      expect(stateJson.profileEffectsCatalog.map((e) => e.id)).toEqual(['1481391006199971951']);
+      expect(stateJson.profileEffectsCatalog.map((e) => e.id)).toEqual([
+        '1481391006199971951',
+        'ny2027_fx_fireworks',
+        'ny2027_fx_starfall',
+        'ny2027_fx_neon_galaxy',
+        'ny2027_fx_royal_sparkle',
+      ]);
       expect(stateJson.ownedProfileEffectIds).toEqual([]);
 
       // Unowned equip blocked (403)

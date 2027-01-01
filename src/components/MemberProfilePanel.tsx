@@ -23,9 +23,12 @@ import {
 import { Avatar } from './Avatar';
 import { EditMemberModal } from './EditMemberModal';
 import { ReportModal } from './ReportModal';
+import { ProfileEffectOverlay } from './ProfileEffectOverlay';
+import { NewYear2027FireworksOverlay } from './NewYear2027FireworksOverlay';
 import { ProfileTagBadge } from './ProfileTagBadge';
 import { RoleBadge, StaffTeamBadge, VerifiedMemberBadge } from './RoleBadge';
 import { callManager } from '../lib/callManager';
+import { loadProfileEffectDurationSec } from '../lib/profileEffectPrefs';
 import { useI18n } from '../lib/i18n';
 import * as api from '../services/flickApi';
 import type {
@@ -44,6 +47,7 @@ export interface MemberProfilePanelProps {
   onOpenConversation?: (conversationId: string) => void;
   onSendFriendRequest?: (userId: string) => Promise<void>;
   onMemberUpdated?: () => Promise<void> | void;
+  profileOpeningFireworksEnabled?: boolean;
 }
 
 type InlineModConfirm = null | 'timeout' | 'kick' | 'ban';
@@ -67,6 +71,7 @@ export const MemberProfilePanel: React.FC<MemberProfilePanelProps> = ({
   onOpenConversation,
   onSendFriendRequest,
   onMemberUpdated,
+  profileOpeningFireworksEnabled = true,
 }) => {
   const { t, formatDate } = useI18n();
   const [data, setData] = useState<MemberDetailProfileResponse | null>(null);
@@ -80,6 +85,7 @@ export const MemberProfilePanel: React.FC<MemberProfilePanelProps> = ({
   const [timeoutMinutes, setTimeoutMinutes] = useState(10);
   const [modReason, setModReason] = useState('');
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [nyFireworksOpen, setNyFireworksOpen] = useState(false);
 
   const loadMember = useCallback(async () => {
     if (!open || !groupId || !userId) return;
@@ -100,11 +106,17 @@ export const MemberProfilePanel: React.FC<MemberProfilePanelProps> = ({
       setModConfirm(null);
       setFeedback(null);
       setCopiedId(false);
+      if (profileOpeningFireworksEnabled && userId && userId !== currentUser.id) {
+        setNyFireworksOpen(true);
+      } else {
+        setNyFireworksOpen(false);
+      }
       void loadMember();
     } else {
       setEditOpen(false);
+      setNyFireworksOpen(false);
     }
-  }, [open, loadMember]);
+  }, [open, userId, currentUser.id, profileOpeningFireworksEnabled, loadMember]);
 
   const member = data?.member;
   const profile = member?.profile;
@@ -278,8 +290,24 @@ export const MemberProfilePanel: React.FC<MemberProfilePanelProps> = ({
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={reducedMotion ? undefined : { opacity: 0, y: 20, scale: 0.98 }}
               transition={{ duration: reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}
-              className="w-full sm:max-w-md max-h-[90vh] flex flex-col bg-[#0a0a0a] light:bg-zinc-50 border border-[#262626] light:border-zinc-200 rounded-t-[28px] sm:rounded-[28px] overflow-hidden shadow-2xl"
+              className="relative w-full sm:max-w-md max-h-[90vh] flex flex-col bg-[#0a0a0a] light:bg-zinc-50 border border-[#262626] light:border-zinc-200 rounded-t-[28px] sm:rounded-[28px] overflow-hidden shadow-2xl"
             >
+              <ProfileEffectOverlay
+                effectId={profile?.equipped_profile_effect_id}
+                animated={!reducedMotion}
+                active={open && !editOpen}
+                playOnce={true}
+                durationSec={loadProfileEffectDurationSec(currentUser.id)}
+                replayKey={`${userId}-${open ? 'open' : 'closed'}`}
+                className="z-[5]"
+              />
+              <NewYear2027FireworksOverlay
+                open={nyFireworksOpen}
+                userName={profile?.display_name || member?.nickname || 'Friend'}
+                reducedMotion={reducedMotion}
+                durationMs={3000}
+                onComplete={() => setNyFireworksOpen(false)}
+              />
               {/* Subtle top handle for mobile */}
               <div className="sm:hidden pt-2.5 flex justify-center shrink-0">
                 <div className="w-10 h-1 rounded-full bg-zinc-700 light:bg-zinc-300" />
@@ -306,7 +334,7 @@ export const MemberProfilePanel: React.FC<MemberProfilePanelProps> = ({
                 </button>
               </div>
 
-              <div className="flex-1 overflow-y-auto smooth-scroll-y px-4 pb-5 -mt-10 space-y-4">
+              <div className="relative z-10 flex-1 overflow-y-auto smooth-scroll-y px-4 pb-5 -mt-10 space-y-4">
                 {loading && !data ? (
                   <div className="pt-12 space-y-4">
                     <div className="h-6 w-40 rounded-xl fc-skeleton" />

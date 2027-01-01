@@ -585,7 +585,7 @@ describe('FLICK CHAT Complete Upgrade Verification Suite', () => {
       </div>
     );
     expect(extraHtml).toContain('Staff Team Management');
-    expect(extraHtml).toContain('Ban Management');
+    expect(extraHtml).toContain('Global Platform Bans');
     expect(extraHtml).toContain('Mute Management');
     expect(extraHtml).toContain('Media Management');
     expect(extraHtml).toContain('Performance Monitoring');

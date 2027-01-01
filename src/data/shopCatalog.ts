@@ -1,4 +1,5 @@
 import type { AvatarDecoration, DecorationRarity, ProfileEffect } from '../types/flick.ts';
+import { NEW_YEAR_2027_DECORATIONS, NEW_YEAR_2027_EFFECTS } from './newYear2027Catalog.ts';
 
 export const FLICK_AVATAR_PRESETS: Array<{
   id: string;
@@ -257,8 +258,13 @@ export const DEFAULT_AVATAR_DECORATIONS: AvatarDecoration[] = [
   },
 ];
 
+export const ALL_AVATAR_DECORATIONS: AvatarDecoration[] = [
+  ...DEFAULT_AVATAR_DECORATIONS,
+  ...NEW_YEAR_2027_DECORATIONS,
+];
+
 export const DECORATION_BY_ID = new Map<string, AvatarDecoration>(
-  DEFAULT_AVATAR_DECORATIONS.map((item) => [item.id, item])
+  ALL_AVATAR_DECORATIONS.map((item) => [item.id, item])
 );
 
 export function getDecorationMeta(decorationId: string | null | undefined): AvatarDecoration | null {
@@ -289,8 +295,13 @@ export const DEFAULT_PROFILE_EFFECTS: ProfileEffect[] = [
   },
 ];
 
+export const ALL_PROFILE_EFFECTS: ProfileEffect[] = [
+  ...DEFAULT_PROFILE_EFFECTS,
+  ...NEW_YEAR_2027_EFFECTS,
+];
+
 export const PROFILE_EFFECT_BY_ID = new Map<string, ProfileEffect>(
-  DEFAULT_PROFILE_EFFECTS.map((item) => [item.id, item])
+  ALL_PROFILE_EFFECTS.map((item) => [item.id, item])
 );
 
 export function getProfileEffectMeta(

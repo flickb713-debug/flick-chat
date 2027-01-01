@@ -1,9 +1,17 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  ALL_AVATAR_DECORATIONS,
+  ALL_PROFILE_EFFECTS,
   DEFAULT_AVATAR_DECORATIONS,
   DEFAULT_PROFILE_EFFECTS,
 } from '../src/data/shopCatalog.ts';
+import {
+  applyNewYearConfigToDecorations,
+  applyNewYearConfigToEffects,
+  isNewYear2027ItemId,
+} from '../src/data/newYear2027Catalog.ts';
+import { loadNewYearFestivalConfig } from './festivalRouter.ts';
 import type {
   AvatarDecoration,
   ProfileEffect,
@@ -36,10 +44,8 @@ export interface ShopAuthenticatedRequest extends Request {
 
 const DAILY_COIN_REWARD = DAILY_LOGIN_REWARD_COINS; // 50 Coins per UTC day
 const INITIAL_STARTER_COINS = SHARED_INITIAL_STARTER_COINS; // 0 Coins for new accounts
-const ALLOWED_DECORATION_IDS = new Set(DEFAULT_AVATAR_DECORATIONS.map((d) => d.id));
-const ALLOWED_PROFILE_EFFECT_IDS = new Set([
-  '1481391006199971951',
-]);
+const ALLOWED_DECORATION_IDS = new Set(ALL_AVATAR_DECORATIONS.map((d) => d.id));
+const ALLOWED_PROFILE_EFFECT_IDS = new Set(ALL_PROFILE_EFFECTS.map((e) => e.id));
 
 interface FallbackShopBlob {
   coins: number;
@@ -274,7 +280,7 @@ export function createShopRouter(deps: {
         }
       }
 
-      const missingOrOutdated = DEFAULT_AVATAR_DECORATIONS.filter((defItem) => {
+      const missingOrOutdated = ALL_AVATAR_DECORATIONS.filter((defItem) => {
         if (!existingIds.has(defItem.id)) return true;
         const dbRow = existingRows.find((r) => r.id === defItem.id);
         return (
@@ -307,25 +313,29 @@ export function createShopRouter(deps: {
       }
 
       const byId = new Map(existingRows.map((item) => [item.id, item]));
+      const { config: festivalConfig } = await loadNewYearFestivalConfig(supabaseAdmin);
 
-      const mergedCatalog = DEFAULT_AVATAR_DECORATIONS.map((defItem) => {
-        const dbRow = byId.get(defItem.id);
-        return dbRow
-          ? {
-              ...dbRow,
-              name: defItem.name,
-              description: defItem.description,
-              category: defItem.category,
-              price_coins: defItem.price_coins,
-              rarity: defItem.rarity,
-              is_available: true,
-              is_trending: defItem.is_trending,
-              sort_order: defItem.sort_order,
-              accent_color: defItem.accent_color,
-              image_url: defItem.image_url,
-            }
-          : defItem;
-      });
+      const mergedCatalog = applyNewYearConfigToDecorations(
+        ALL_AVATAR_DECORATIONS.map((defItem) => {
+          const dbRow = byId.get(defItem.id);
+          return dbRow
+            ? {
+                ...dbRow,
+                name: defItem.name,
+                description: defItem.description,
+                category: defItem.category,
+                price_coins: defItem.price_coins,
+                rarity: defItem.rarity,
+                is_available: true,
+                is_trending: defItem.is_trending,
+                sort_order: defItem.sort_order,
+                accent_color: defItem.accent_color,
+                image_url: defItem.image_url,
+              }
+            : defItem;
+        }),
+        festivalConfig
+      );
 
       return {
         catalog: mergedCatalog,
@@ -337,8 +347,9 @@ export function createShopRouter(deps: {
       throw res.error;
     }
 
+    const { config: festivalConfig } = await loadNewYearFestivalConfig(supabaseAdmin);
     return {
-      catalog: DEFAULT_AVATAR_DECORATIONS,
+      catalog: applyNewYearConfigToDecorations(ALL_AVATAR_DECORATIONS, festivalConfig),
       hasCatalogTable: false,
     };
   }
@@ -352,12 +363,56 @@ export function createShopRouter(deps: {
       .select('*')
       .order('sort_order', { ascending: true });
 
+    const { config: festivalConfig } = await loadNewYearFestivalConfig(supabaseAdmin);
+
     if (!res.error && Array.isArray(res.data) && res.data.length > 0) {
-      const filtered = (res.data as ProfileEffect[]).filter((item) =>
-        ALLOWED_PROFILE_EFFECT_IDS.has(item.id)
+      const existingRows = res.data as ProfileEffect[];
+      const existingIds = new Set(existingRows.map((r) => r.id));
+      const missingEffects = ALL_PROFILE_EFFECTS.filter((fx) => !existingIds.has(fx.id));
+
+      if (
+        missingEffects.length > 0 &&
+        typeof supabaseAdmin.from('profile_effects').upsert === 'function'
+      ) {
+        const upRes = await supabaseAdmin
+          .from('profile_effects')
+          .upsert(missingEffects, { onConflict: 'id' });
+        if (upRes.error) {
+          const compatFx = missingEffects.map((fx) => ({
+            ...fx,
+            rarity: fx.rarity === 'exclusive' ? 'mythic' : fx.rarity,
+          }));
+          await supabaseAdmin
+            .from('profile_effects')
+            .upsert(compatFx, { onConflict: 'id' });
+        }
+      }
+
+      const byId = new Map(existingRows.map((item) => [item.id, item]));
+      const mergedEffects = applyNewYearConfigToEffects(
+        ALL_PROFILE_EFFECTS.map((defItem) => {
+          const dbRow = byId.get(defItem.id);
+          return dbRow
+            ? {
+                ...dbRow,
+                name: defItem.name,
+                description: defItem.description,
+                category: defItem.category,
+                price_coins: defItem.price_coins,
+                rarity: defItem.rarity,
+                badge: defItem.badge,
+                accent_color: defItem.accent_color,
+                preview_key: defItem.preview_key,
+                is_available: true,
+                sort_order: defItem.sort_order,
+              }
+            : defItem;
+        }),
+        festivalConfig
       );
+
       return {
-        profileEffectsCatalog: filtered.length > 0 ? filtered : DEFAULT_PROFILE_EFFECTS,
+        profileEffectsCatalog: mergedEffects.length > 0 ? mergedEffects : DEFAULT_PROFILE_EFFECTS,
         hasEffectsTable: true,
       };
     }
@@ -367,7 +422,7 @@ export function createShopRouter(deps: {
     }
 
     return {
-      profileEffectsCatalog: DEFAULT_PROFILE_EFFECTS,
+      profileEffectsCatalog: applyNewYearConfigToEffects(ALL_PROFILE_EFFECTS, festivalConfig),
       hasEffectsTable: false,
     };
   }
@@ -645,6 +700,20 @@ export function createShopRouter(deps: {
               return;
             }
             throw insertInv.error;
+          }
+
+          if (isNewYear2027ItemId(decorationId) && price > 0) {
+            await supabaseAdmin.from('coin_transactions').insert({
+              user_id: userId,
+              amount: -price,
+              balance_before: currentCoins,
+              balance_after: nextCoins,
+              tx_type: 'shop_purchase',
+              source_type: 'new_year_2027_shop',
+              source_id: decorationId,
+              idempotency_key: `ny2027_buy_dec_${userId}_${decorationId}`,
+              metadata: { itemType: 'decoration', itemId: decorationId, name: item.name },
+            });
           }
 
           const allOwnedRes = await supabaseAdmin
@@ -1022,6 +1091,20 @@ export function createShopRouter(deps: {
               return;
             }
             throw insertInv.error;
+          }
+
+          if (isNewYear2027ItemId(effectId) && price > 0) {
+            await supabaseAdmin.from('coin_transactions').insert({
+              user_id: userId,
+              amount: -price,
+              balance_before: currentCoins,
+              balance_after: nextCoins,
+              tx_type: 'shop_purchase',
+              source_type: 'new_year_2027_shop',
+              source_id: effectId,
+              idempotency_key: `ny2027_buy_fx_${userId}_${effectId}`,
+              metadata: { itemType: 'profile_effect', itemId: effectId, name: item.name },
+            });
           }
 
           const allOwnedRes = await supabaseAdmin

@@ -5,6 +5,7 @@ import {
   Ban,
   BarChart3,
   Bell,
+  Bot,
   ChevronRight,
   Coins,
   Cpu,
@@ -50,10 +51,14 @@ import {
 } from '../../lib/ownerSettingsSchema';
 import * as ownerApi from '../../services/ownerApi';
 import type {
+  AvatarDecoration,
   CoinReportSummary,
   CustomTagPreset,
+  NewYearFestivalConfig,
+  OwnerNewYearMetrics,
   OwnerSettingsHistoryEntry,
   Profile,
+  ProfileEffect,
 } from '../../types/flick';
 import { ProfileTagBadge } from '../ProfileTagBadge';
 import { StaffTeamBadge } from '../RoleBadge';
@@ -93,6 +98,10 @@ import { GiftShardsPlanModal, type GiftShardsTargetUser } from './GiftShardsPlan
 import { OwnerGiftHistorySection } from './OwnerGiftHistorySection';
 import { OwnerPollsSection } from './OwnerPollsSection';
 import { OwnerBoostsSection } from './OwnerBoostsSection';
+import { OwnerBotActivitySection } from './OwnerBotActivitySection';
+import { OwnerNewYearEventSection } from './OwnerNewYearEventSection';
+import { OwnerOfficialBoardSection } from './OwnerOfficialBoardSection';
+import type { OfficialBoardConfig } from '../../lib/officialBoard';
 
 interface OwnerPanelDashboardProps {
   profile: Profile;
@@ -130,11 +139,14 @@ type OwnerSection =
   | 'security_settings'
   | 'app_mgmt'
   | 'feature_flags'
+  | 'new_year_event'
+  | 'official_board'
   | 'announcements'
   | 'polls'
   | 'notifications'
   | 'panels'
   | 'activity_logs'
+  | 'bot_activity'
   | 'audit'
   | 'app_logs'
   | 'security_logs'
@@ -149,6 +161,8 @@ const OWNER_ONLY_UI_SECTIONS = new Set<OwnerSection>([
   'transactions',
   'owner_settings',
   'security_settings',
+  'bot_activity',
+  'official_board',
 ]);
 
 type NavCategory =
@@ -207,12 +221,15 @@ const OWNER_SECTIONS: Array<{
   { id: 'security_settings', label: 'Security Settings', category: 'Platform & Settings', Icon: Shield },
   { id: 'app_mgmt', label: 'App Management', category: 'Platform & Settings', Icon: Sliders },
   { id: 'feature_flags', label: 'Feature Flags', category: 'Platform & Settings', Icon: Flag },
+  { id: 'new_year_event', label: 'New Year 2027 Event', category: 'Platform & Settings', Icon: Sparkles },
+  { id: 'official_board', label: 'Official Board', category: 'Platform & Settings', Icon: Layers },
   { id: 'announcements', label: 'Announcements', category: 'Platform & Settings', Icon: Megaphone },
   { id: 'polls', label: 'Poll Management', category: 'Platform & Settings', Icon: BarChart3 },
   { id: 'notifications', label: 'Notifications', category: 'Platform & Settings', Icon: Bell },
   { id: 'panels', label: 'Panel Management', category: 'Platform & Settings', Icon: Layers },
 
   { id: 'activity_logs', label: 'Activity Logs', category: 'Logs & Infrastructure', Icon: Activity },
+  { id: 'bot_activity', label: 'Official Bot Activity', category: 'Logs & Infrastructure', Icon: Bot },
   { id: 'audit', label: 'Audit Logs', category: 'Logs & Infrastructure', Icon: FileText },
   { id: 'app_logs', label: 'App Logs', category: 'Logs & Infrastructure', Icon: Terminal },
   { id: 'security_logs', label: 'Security Logs', category: 'Logs & Infrastructure', Icon: Lock },
@@ -292,6 +309,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
 
   const [staffList, setStaffList] = useState<any[]>([]);
   const [bans, setBans] = useState<any[]>([]);
+  const [shardRestrictions, setShardRestrictions] = useState<any[]>([]);
   const [bansActiveOnly, setBansActiveOnly] = useState(true);
   const [mutes, setMutes] = useState<any[]>([]);
   const [mutesActiveOnly, setMutesActiveOnly] = useState(true);
@@ -363,6 +381,26 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
   const [dbTables, setDbTables] = useState<any[]>([]);
   const [backups, setBackups] = useState<any[]>([]);
   const [ownerSettings, setOwnerSettings] = useState<any>(null);
+  const [nyEventState, setNyEventState] = useState<{
+    config: NewYearFestivalConfig | null;
+    metrics: OwnerNewYearMetrics | null;
+    migration060Applied: boolean;
+    catalogDecorations: AvatarDecoration[];
+    catalogEffects: ProfileEffect[];
+  }>({
+    config: null,
+    metrics: null,
+    migration060Applied: true,
+    catalogDecorations: [],
+    catalogEffects: [],
+  });
+  const [officialBoardState, setOfficialBoardState] = useState<{
+    config: OfficialBoardConfig | null;
+    previousConfig: OfficialBoardConfig | null;
+  }>({
+    config: null,
+    previousConfig: null,
+  });
   const [migration033Missing, setMigration033Missing] = useState(false);
   const [migration038Missing, setMigration038Missing] = useState(false);
 
@@ -460,8 +498,12 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             break;
           }
           case 'bans': {
-            const d = await ownerApi.fetchBans(bansActiveOnly);
+            const [d, s] = await Promise.all([
+              ownerApi.fetchBans(bansActiveOnly),
+              ownerApi.fetchOwnerShardRestrictions(bansActiveOnly).catch(() => ({ restrictions: [] })),
+            ]);
             setBans(dedupeById(d.bans ?? []));
+            setShardRestrictions(dedupeById(s.restrictions ?? []));
             break;
           }
           case 'mutes': {
@@ -562,6 +604,25 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             if (d.migration033Applied === false) setMigration033Missing(true);
             break;
           }
+          case 'new_year_event': {
+            const res = await ownerApi.fetchOwnerNewYearConfig();
+            setNyEventState({
+              config: res.config,
+              metrics: res.metrics,
+              migration060Applied: res.migration060Applied,
+              catalogDecorations: res.catalogDecorations ?? [],
+              catalogEffects: res.catalogEffects ?? [],
+            });
+            break;
+          }
+          case 'official_board': {
+            const res = await ownerApi.fetchOwnerOfficialBoard();
+            setOfficialBoardState({
+              config: res.config ?? null,
+              previousConfig: res.previousConfig ?? null,
+            });
+            break;
+          }
           case 'notifications':
             break;
           case 'app_logs': {
@@ -582,6 +643,13 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             const d = await ownerApi.fetchOwnerSecurityLogs();
             setSecurityLogs(dedupeById(d.events ?? []));
             if (d.migration033Applied === false) setMigration033Missing(true);
+            break;
+          }
+          case 'bot_activity': {
+            if (groups.length === 0) {
+              const g = await ownerApi.fetchOwnerGroups().catch(() => ({ groups: [] }));
+              setGroups(dedupeById(g.groups ?? []));
+            }
             break;
           }
           case 'audit': {
@@ -1580,6 +1648,7 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
             {activeSection === 'bans' && (
               <OwnerBansSection
                 bans={bans}
+                shardRestrictions={shardRestrictions}
                 activeOnly={bansActiveOnly}
                 onToggleActiveOnly={(val) => {
                   setBansActiveOnly(val);
@@ -1587,6 +1656,11 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                 onUnban={async (userId) => {
                   await ownerApi.unbanUser(userId, { reason: 'Lifted from Ban Management' });
                   showToast('User unbanned.');
+                  await loadSection('bans');
+                }}
+                onShardUnban={async (userId) => {
+                  await ownerApi.shardUnbanUser(userId, { reason: 'Revoked from Ban Management' });
+                  showToast('Account-only Shard ban revoked.');
                   await loadSection('bans');
                 }}
               />
@@ -2111,6 +2185,47 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
               />
             )}
 
+            {activeSection === 'new_year_event' && (
+              <OwnerNewYearEventSection
+                config={nyEventState.config}
+                metrics={nyEventState.metrics}
+                migration060Applied={nyEventState.migration060Applied}
+                catalogDecorations={nyEventState.catalogDecorations}
+                catalogEffects={nyEventState.catalogEffects}
+                loading={loading}
+                onRefresh={() => loadSection('new_year_event')}
+                onSave={async (patch) => {
+                  try {
+                    const updated = await ownerApi.updateOwnerNewYearConfig(patch);
+                    setNyEventState((prev) => ({
+                      ...prev,
+                      config: updated.config,
+                      metrics: updated.metrics,
+                      migration060Applied: updated.migration060Applied,
+                    }));
+                    showToast('New Year 2027 Event configuration saved.');
+                  } catch (err) {
+                    setErrorMsg(
+                      err instanceof Error
+                        ? err.message
+                        : 'Unable to save New Year 2027 Event configuration.'
+                    );
+                  }
+                }}
+              />
+            )}
+
+            {activeSection === 'official_board' && (
+              <OwnerOfficialBoardSection
+                config={officialBoardState.config}
+                previousConfig={officialBoardState.previousConfig}
+                loading={loading}
+                onUpdated={setOfficialBoardState}
+                onToast={showToast}
+                onError={setErrorMsg}
+              />
+            )}
+
             {activeSection === 'notifications' && (
               <div className={`${CARD} space-y-4`}>
                 <h2 className="font-display text-lg font-bold uppercase">Notification Broadcast</h2>
@@ -2219,6 +2334,14 @@ export const OwnerPanelDashboard: React.FC<OwnerPanelDashboardProps> = ({
                   ))
                 )}
               </div>
+            )}
+
+            {activeSection === 'bot_activity' && (
+              <OwnerBotActivitySection
+                groups={groups}
+                onToast={showToast}
+                onError={setErrorMsg}
+              />
             )}
 
             {activeSection === 'audit' && (
