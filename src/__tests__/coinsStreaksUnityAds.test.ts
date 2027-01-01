@@ -868,8 +868,8 @@ describe('Coins, Daily Tasks, Unity Rewarded Ads & Mutual Chat Streaks', () => {
     // CI workflows must configure JDK 21 + Android SDK, output Flick-chat.apk, verify com.flickchat.app, and omit secrets
     for (const wf of [debugWorkflow, releaseWorkflow]) {
       expect(wf).toContain("java-version: '21'");
-      expect(wf).toContain('platforms;android-37.2');
-      expect(wf).toContain('build-tools;37.0.0');
+      expect(wf).toContain('platforms;android-36');
+      expect(wf).toContain('build-tools;36.0.0');
       expect(wf).toContain('Flick-chat.apk');
       expect(wf).toContain("package: name='com.flickchat.app'");
       expect(wf).not.toContain('UNITY_ADS_S2S_SECRET');
