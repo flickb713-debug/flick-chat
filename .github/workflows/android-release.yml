@@ -209,16 +209,36 @@ jobs:
           "$BUILD_TOOLS/zipalign" -c 4 release-apk/Flick-chat.apk
           CERT_OUT=$("$BUILD_TOOLS/apksigner" verify --verbose --print-certs release-apk/Flick-chat.apk)
           echo "$CERT_OUT"
-          echo "$CERT_OUT" | grep -qi "CN=Android Debug" && { echo "::error::Signed with Debug cert!"; exit 1; }
-          echo "$CERT_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" || { echo "::error::Missing v2 signature!"; exit 1; }
-          jarsigner -verify -verbose:summary release-bundle/Flick-chat.aab | tail -n 15 | grep -qi "jar verified" || { echo "::error::AAB verify failed!"; exit 1; }
+          if grep -qi "CN=Android Debug" <<<"$CERT_OUT"; then
+            echo "::error::Signed with Debug cert!"
+            exit 1
+          fi
+          if ! grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" <<<"$CERT_OUT"; then
+            echo "::error::Missing v2 signature!"
+            exit 1
+          fi
+          AAB_SIGN_OUT=$(jarsigner -verify -verbose:summary release-bundle/Flick-chat.aab 2>&1 || true)
+          echo "$AAB_SIGN_OUT" | tail -n 20
+          if ! grep -qi "jar verified" <<<"$AAB_SIGN_OUT"; then
+            echo "::error::AAB verify failed!"
+            exit 1
+          fi
           if [ -x "$BUILD_TOOLS/aapt2" ]; then
             BADGING=$("$BUILD_TOOLS/aapt2" dump badging release-apk/Flick-chat.apk)
-            echo "$BADGING" | grep -q "package: name='com.flickchat.app'" || { echo "::error::Package mismatch"; exit 1; }
-            echo "$BADGING" | grep -qE "application-debuggable|testOnly" && { echo "::error::APK must not be debuggable or testOnly"; exit 1; }
+            if ! grep -q "package: name='com.flickchat.app'" <<<"$BADGING"; then
+              echo "::error::Package mismatch"
+              exit 1
+            fi
+            if grep -qE "^(application-debuggable|testOnly)" <<<"$BADGING"; then
+              echo "::error::APK must not be debuggable or testOnly"
+              exit 1
+            fi
           fi
           REMAINING_APKS=$(find . -type f -name "*.apk" -not -path "./node_modules/*" | wc -l)
-          [ "$REMAINING_APKS" -eq 1 ] || { echo "::error::Expected 1 APK, found $REMAINING_APKS"; exit 1; }
+          if [ "$REMAINING_APKS" -ne 1 ]; then
+            echo "::error::Expected 1 APK, found $REMAINING_APKS"
+            exit 1
+          fi
           ls -lh release-apk/Flick-chat.apk release-bundle/Flick-chat.aab
           sha256sum release-apk/Flick-chat.apk release-bundle/Flick-chat.aab
 
