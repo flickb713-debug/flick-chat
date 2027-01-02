@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
@@ -13,8 +14,10 @@ import {
   DEFAULT_FESTIVAL_END_ISO,
   getCurrentFestivalDay,
   getDefaultNewYearFestivalConfig,
+  getFestivalMissionUnlockMs,
   isFestivalActive,
   isFestivalExpired,
+  isFestivalMissionUnlocked,
   isWithinNewYearPopupWindow,
 } from '../src/data/newYear2027Catalog.ts';
 import type {
@@ -25,6 +28,14 @@ import type {
   OwnerNewYearMetrics,
 } from '../src/types/flick.ts';
 import { getUtcDateKey } from '../src/lib/dailyLoginReward.ts';
+import {
+  UNITY_ANDROID_GAME_ID,
+  UNITY_REWARDED_PLACEMENT_ID,
+  isUnityLiveMonetizationEnabled,
+  isUnityTestModeEnabled,
+  signAdSessionToken,
+  verifyAdSessionToken,
+} from './coinsRouter.ts';
 
 export interface FestivalVerifiedUser {
   uid: string;
@@ -43,6 +54,9 @@ interface StoredMissionState {
   startedAt: string | null;
   completedAt: string | null;
   claimedAt: string | null;
+  adSessionId?: string | null;
+  adNonce?: string | null;
+  adExpiresAt?: string | null;
 }
 
 interface FallbackFestivalBlob {
@@ -381,6 +395,9 @@ function readFallbackFestivalBlob(prefs: unknown): FallbackFestivalBlob {
       startedAt: typeof m.startedAt === 'string' ? m.startedAt : null,
       completedAt: typeof m.completedAt === 'string' ? m.completedAt : null,
       claimedAt: typeof m.claimedAt === 'string' ? m.claimedAt : null,
+      adSessionId: typeof m.adSessionId === 'string' ? m.adSessionId : null,
+      adNonce: typeof m.adNonce === 'string' ? m.adNonce : null,
+      adExpiresAt: typeof m.adExpiresAt === 'string' ? m.adExpiresAt : null,
     };
   }
 
@@ -403,7 +420,6 @@ function buildMissionProgressList(
 ): NewYearMissionProgress[] {
   const active = isFestivalActive(config, now);
   const expired = isFestivalExpired(config, now);
-  const currentDay = getCurrentFestivalDay(config, now);
 
   return NEW_YEAR_2027_MISSIONS.map((spec) => {
     const m = storedMissions[String(spec.day)] ?? {
@@ -413,17 +429,19 @@ function buildMissionProgressList(
     };
 
     const rewardCoins = config.missionRewardCoins[spec.day] ?? spec.defaultRewardCoins;
+    const unlockMs = getFestivalMissionUnlockMs(config, spec);
+    const unlocked = isFestivalMissionUnlocked(config, spec, now);
     let status: NewYearMissionProgress['status'] = 'locked';
 
     if (m.claimedAt) {
       status = 'claimed';
     } else if (expired) {
       status = 'expired';
-    } else if (!active || currentDay < spec.day) {
+    } else if (!active || !unlocked) {
       status = 'locked';
     } else if (m.completedAt) {
       status = 'completed';
-    } else if (m.startedAt) {
+    } else if (!spec.requiresAd && m.startedAt) {
       status = 'in_progress';
     } else {
       status = 'available';
@@ -434,6 +452,9 @@ function buildMissionProgressList(
       startedAt: m.startedAt,
       completedAt: m.completedAt,
       claimedAt: m.claimedAt,
+      unlockMode: spec.unlockMode,
+      requiresAd: spec.requiresAd,
+      unlocksAt: new Date(unlockMs).toISOString(),
       rewardCoins,
       unlockItemId: spec.unlockItemId,
       unlockItemName: spec.unlockItemName,
@@ -535,6 +556,9 @@ export function createFestivalRouter(deps: {
         startedAt: typeof m.startedAt === 'string' ? m.startedAt : blob.missions[day]?.startedAt ?? null,
         completedAt: typeof m.completedAt === 'string' ? m.completedAt : blob.missions[day]?.completedAt ?? null,
         claimedAt: typeof m.claimedAt === 'string' ? m.claimedAt : blob.missions[day]?.claimedAt ?? null,
+        adSessionId: typeof m.adSessionId === 'string' ? m.adSessionId : blob.missions[day]?.adSessionId ?? null,
+        adNonce: typeof m.adNonce === 'string' ? m.adNonce : blob.missions[day]?.adNonce ?? null,
+        adExpiresAt: typeof m.adExpiresAt === 'string' ? m.adExpiresAt : blob.missions[day]?.adExpiresAt ?? null,
       };
     }
 
@@ -783,8 +807,13 @@ export function createFestivalRouter(deps: {
       return;
     }
     const day = Number(req.params.day);
-    if (day !== 1 && day !== 2 && day !== 3) {
-      res.status(400).json({ error: 'Mission day must be 1, 2, or 3.' });
+    const spec = NEW_YEAR_2027_MISSIONS.find((m) => m.day === day);
+    if (!spec) {
+      res.status(400).json({ error: 'This festival mission is not active.' });
+      return;
+    }
+    if (spec.requiresAd) {
+      res.status(400).json({ error: 'Watch a full rewarded video ad on Android to unlock this mission.' });
       return;
     }
 
@@ -802,9 +831,8 @@ export function createFestivalRouter(deps: {
         res.status(400).json({ error: 'Flick Chat New Year Festival 2027 is not currently active.' });
         return;
       }
-      const currentDay = getCurrentFestivalDay(config, now);
-      if (currentDay < day) {
-        res.status(400).json({ error: `Day ${day} mission unlocks on Day ${day} of the festival.` });
+      if (!isFestivalMissionUnlocked(config, spec, now)) {
+        res.status(400).json({ error: `Day ${day} mission unlocks tomorrow.` });
         return;
       }
 
@@ -828,6 +856,221 @@ export function createFestivalRouter(deps: {
     }
   });
 
+  router.post('/missions/:day/ad-session', async (req: FestivalAuthenticatedRequest, res) => {
+    const supabaseAdmin = deps.resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const day = Number(req.params.day);
+    const spec = NEW_YEAR_2027_MISSIONS.find((m) => m.day === day);
+    if (!spec) {
+      res.status(404).json({ error: 'Festival mission not found.' });
+      return;
+    }
+    if (!spec.requiresAd) {
+      res.status(400).json({ error: 'This festival mission does not require a rewarded ad.' });
+      return;
+    }
+
+    const platform = typeof req.body?.platform === 'string' ? req.body.platform.trim() : 'android';
+    if (platform !== 'android') {
+      res.status(422).json({
+        error: 'Unity Rewarded Ads require the native FLICK CHAT Android app.',
+        code: 'UNSUPPORTED_PLATFORM',
+      });
+      return;
+    }
+
+    try {
+      const [{ config, migration060Applied }, { row: profileRow }] = await Promise.all([
+        loadNewYearFestivalConfig(supabaseAdmin),
+        resolveProfile(supabaseAdmin, req.firebaseUser!.uid),
+      ]);
+      if (!profileRow || typeof profileRow.id !== 'string') {
+        res.status(404).json({ error: 'Player profile not found.' });
+        return;
+      }
+
+      const now = new Date();
+      if (!isFestivalActive(config, now)) {
+        res.status(400).json({ error: 'Flick Chat New Year Festival 2027 is not currently active.' });
+        return;
+      }
+      if (!isFestivalMissionUnlocked(config, spec, now)) {
+        res.status(400).json({
+          error: 'This decoration mission unlocks tomorrow (Jan 3).',
+          code: 'MISSION_LOCKED_UNTIL_TOMORROW',
+        });
+        return;
+      }
+
+      const userId = profileRow.id;
+      const prog = await loadUserProgress(supabaseAdmin, userId, profileRow.notification_prefs, migration060Applied);
+      const currentMission = prog.missions[String(day)] ?? { startedAt: null, completedAt: null, claimedAt: null };
+      if (currentMission.claimedAt) {
+        res.status(409).json({ error: 'Mission reward has already been claimed.', code: 'ALREADY_CLAIMED' });
+        return;
+      }
+      if (currentMission.completedAt) {
+        res.status(409).json({ error: 'Mission ad already verified — tap Claim Reward.', code: 'ALREADY_COMPLETED' });
+        return;
+      }
+
+      const sessionId = crypto.randomUUID();
+      const nonce = crypto.randomBytes(16).toString('hex');
+      const expiresAt = new Date(now.getTime() + 5 * 60 * 1000).toISOString();
+      const sessionToken = signAdSessionToken({
+        sessionId,
+        userId,
+        taskId: spec.id,
+        nonce,
+        expiresAt,
+      });
+
+      prog.missions[String(day)] = {
+        ...currentMission,
+        startedAt: currentMission.startedAt || now.toISOString(),
+        adSessionId: sessionId,
+        adNonce: nonce,
+        adExpiresAt: expiresAt,
+      };
+      await saveUserProgress(supabaseAdmin, userId, profileRow.notification_prefs, prog, prog.usingTable);
+
+      res.status(201).json({
+        sessionId,
+        taskId: spec.id,
+        provider: 'unity_ads',
+        gameId: UNITY_ANDROID_GAME_ID,
+        placementId: UNITY_REWARDED_PLACEMENT_ID,
+        testMode: isUnityTestModeEnabled(),
+        liveMonetizationEnabled: isUnityLiveMonetizationEnabled(),
+        expiresAt,
+        sessionToken,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to start festival ad session.',
+      });
+    }
+  });
+
+  router.post('/missions/:day/ad-complete', async (req: FestivalAuthenticatedRequest, res) => {
+    const supabaseAdmin = deps.resolveSupabaseAdmin();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Database service unavailable.' });
+      return;
+    }
+    const day = Number(req.params.day);
+    const spec = NEW_YEAR_2027_MISSIONS.find((m) => m.day === day);
+    if (!spec || !spec.requiresAd) {
+      res.status(400).json({ error: 'Rewarded ad verification is not valid for this mission.' });
+      return;
+    }
+
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+    const sessionToken = typeof req.body?.sessionToken === 'string' ? req.body.sessionToken.trim() : '';
+    const completionState = String(req.body?.completionState ?? '').trim().toUpperCase();
+    const placementId = typeof req.body?.placementId === 'string' ? req.body.placementId.trim() : '';
+
+    if (!sessionId || !sessionToken) {
+      res.status(400).json({ error: 'Valid ad session credentials are required.', rewardEligible: false });
+      return;
+    }
+
+    try {
+      const [{ config, migration060Applied }, { row: profileRow }] = await Promise.all([
+        loadNewYearFestivalConfig(supabaseAdmin),
+        resolveProfile(supabaseAdmin, req.firebaseUser!.uid),
+      ]);
+      if (!profileRow || typeof profileRow.id !== 'string') {
+        res.status(404).json({ error: 'Player profile not found.' });
+        return;
+      }
+
+      const now = new Date();
+      if (!isFestivalActive(config, now)) {
+        res.status(400).json({ error: 'Festival has ended.', rewardEligible: false });
+        return;
+      }
+
+      const userId = profileRow.id;
+      const prog = await loadUserProgress(supabaseAdmin, userId, profileRow.notification_prefs, migration060Applied);
+      const currentMission = prog.missions[String(day)] ?? { startedAt: null, completedAt: null, claimedAt: null };
+
+      if (currentMission.claimedAt || currentMission.completedAt) {
+        const state = await buildStateForUser(supabaseAdmin, req.firebaseUser!.uid);
+        res.json({ ok: true, rewardEligible: true, state });
+        return;
+      }
+
+      if (
+        !currentMission.adSessionId ||
+        currentMission.adSessionId !== sessionId ||
+        !currentMission.adNonce ||
+        !currentMission.adExpiresAt
+      ) {
+        res.status(404).json({ error: 'Festival ad session not found.', rewardEligible: false });
+        return;
+      }
+
+      const validToken = verifyAdSessionToken(
+        {
+          sessionId,
+          userId,
+          taskId: spec.id,
+          nonce: currentMission.adNonce,
+          expiresAt: currentMission.adExpiresAt,
+        },
+        sessionToken
+      );
+      if (!validToken) {
+        res.status(403).json({ error: 'Invalid ad session verification token.', rewardEligible: false });
+        return;
+      }
+
+      if (Date.parse(currentMission.adExpiresAt) <= now.getTime()) {
+        res.status(410).json({ error: 'Ad session expired. Please watch the ad again.', rewardEligible: false });
+        return;
+      }
+
+      if (placementId && placementId !== UNITY_REWARDED_PLACEMENT_ID) {
+        res.status(400).json({ error: 'Placement mismatch.', rewardEligible: false });
+        return;
+      }
+
+      if (completionState !== 'COMPLETED') {
+        prog.missions[String(day)] = {
+          ...currentMission,
+          adSessionId: null,
+          adNonce: null,
+          adExpiresAt: null,
+        };
+        await saveUserProgress(supabaseAdmin, userId, profileRow.notification_prefs, prog, prog.usingTable);
+        res.json({
+          ok: true,
+          rewardEligible: false,
+          message: 'Advertisement was closed before completion. Watch the full ad to unlock Diamond Blue 2027.',
+        });
+        return;
+      }
+
+      prog.missions[String(day)] = {
+        ...currentMission,
+        completedAt: now.toISOString(),
+        adNonce: null,
+      };
+      await saveUserProgress(supabaseAdmin, userId, profileRow.notification_prefs, prog, prog.usingTable);
+
+      const state = await buildStateForUser(supabaseAdmin, req.firebaseUser!.uid);
+      res.json({ ok: true, rewardEligible: true, state });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to verify festival ad completion.',
+      });
+    }
+  });
+
   router.post('/missions/:day/complete', async (req: FestivalAuthenticatedRequest, res) => {
     const supabaseAdmin = deps.resolveSupabaseAdmin();
     if (!supabaseAdmin) {
@@ -835,8 +1078,13 @@ export function createFestivalRouter(deps: {
       return;
     }
     const day = Number(req.params.day);
-    if (day !== 1 && day !== 2 && day !== 3) {
-      res.status(400).json({ error: 'Mission day must be 1, 2, or 3.' });
+    const spec = NEW_YEAR_2027_MISSIONS.find((m) => m.day === day);
+    if (!spec) {
+      res.status(404).json({ error: 'Mission specification not found.' });
+      return;
+    }
+    if (spec.requiresAd) {
+      res.status(400).json({ error: 'Watch and complete the rewarded video ad on Android first.' });
       return;
     }
 
@@ -852,11 +1100,6 @@ export function createFestivalRouter(deps: {
       const now = new Date();
       if (!isFestivalActive(config, now)) {
         res.status(400).json({ error: 'Festival has ended.' });
-        return;
-      }
-      const spec = NEW_YEAR_2027_MISSIONS.find((m) => m.day === day);
-      if (!spec) {
-        res.status(404).json({ error: 'Mission specification not found.' });
         return;
       }
 
@@ -908,8 +1151,9 @@ export function createFestivalRouter(deps: {
       return;
     }
     const day = Number(req.params.day) as 1 | 2 | 3;
-    if (day !== 1 && day !== 2 && day !== 3) {
-      res.status(400).json({ error: 'Mission day must be 1, 2, or 3.' });
+    const spec = NEW_YEAR_2027_MISSIONS.find((m) => m.day === day);
+    if (!spec) {
+      res.status(400).json({ error: 'This festival mission is not active.' });
       return;
     }
 
@@ -927,7 +1171,6 @@ export function createFestivalRouter(deps: {
         res.status(400).json({ error: 'Festival rewards are disabled because the festival is not active.' });
         return;
       }
-      const spec = NEW_YEAR_2027_MISSIONS.find((m) => m.day === day)!;
       const userId = profileRow.id;
       const prog = await loadUserProgress(supabaseAdmin, userId, profileRow.notification_prefs, migration060Applied);
       const currentMission = prog.missions[String(day)] ?? { startedAt: null, completedAt: null, claimedAt: null };

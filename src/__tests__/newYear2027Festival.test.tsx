@@ -213,8 +213,12 @@ describe('Flick Chat New Year 2027 Mega Event & Profile Fireworks Festival', () 
     expect(NEW_YEAR_2027_EFFECTS).toHaveLength(4);
     expect(ALL_AVATAR_DECORATIONS).toHaveLength(20);
     expect(ALL_PROFILE_EFFECTS).toHaveLength(5);
-    expect(NEW_YEAR_2027_MISSIONS).toHaveLength(3);
-    expect(NEW_YEAR_2027_MISSIONS.every((m) => m.timed && m.durationSeconds === 90)).toBe(true);
+    expect(NEW_YEAR_2027_MISSIONS).toHaveLength(2);
+    expect(NEW_YEAR_2027_MISSIONS[0].timed).toBe(true);
+    expect(NEW_YEAR_2027_MISSIONS[0].durationSeconds).toBe(90);
+    expect(NEW_YEAR_2027_MISSIONS[0].requiresAd).toBe(false);
+    expect(NEW_YEAR_2027_MISSIONS[1].requiresAd).toBe(true);
+    expect(NEW_YEAR_2027_MISSIONS[1].unlockOffsetDays).toBe(2);
   });
 
   it('removes the group channel header toolbar icons (Boost, Search, Events, Pin, Broadcast, Notification, Settings) cleanly from ChatThread', () => {
@@ -384,6 +388,9 @@ describe('Flick Chat New Year 2027 Mega Event & Profile Fireworks Festival', () 
         startedAt: null,
         completedAt: null,
         claimedAt: null,
+        unlockMode: m.unlockMode,
+        requiresAd: m.requiresAd,
+        unlocksAt: '2027-01-03T00:00:00.000Z',
         rewardCoins: m.defaultRewardCoins,
         unlockItemId: m.unlockItemId,
         unlockItemName: m.unlockItemName,
@@ -493,7 +500,8 @@ describe('Flick Chat New Year 2027 Mega Event & Profile Fireworks Festival', () 
     );
     expect(panelHtml).toContain('Golden Fireworks 2027');
     expect(panelHtml).toContain('Diamond Blue 2027');
-    expect(panelHtml).toContain('Purple Galaxy 2027');
+    expect(panelHtml).not.toContain('Purple Galaxy 2027');
+    expect(panelHtml).toContain('Unlocks Tomorrow (Jan 3)');
   });
 
   it('renders OwnerNewYearEventSection controls and live metrics', () => {
@@ -845,5 +853,146 @@ describe('Flick Chat New Year 2027 Mega Event & Profile Fireworks Festival', () 
     const loaded = await loadNewYearFestivalConfig(legacyDb as any);
     expect(loaded.config.endDate).toBe('2027-01-06T23:59:59.999Z');
     expect(isFestivalActive(loaded.config, jan6End)).toBe(true);
+  });
+
+  it('locks the 2nd decoration until tomorrow and unlocks Diamond Blue 2027 only after a verified rewarded ad', async () => {
+    const db = createMockSupabase({
+      profiles: [
+        {
+          id: 'p-ad-1',
+          firebase_uid: 'fb-ad-1',
+          display_name: 'AdPlayer',
+          coins: 500,
+          shards: 0,
+          notification_prefs: {},
+        },
+      ],
+      new_year_festival_config: [
+        {
+          id: 'ny_2027',
+          enabled: true,
+          event_name: 'Flick Chat New Year Festival 2027',
+          start_date: '2027-01-01T00:00:00.000Z',
+          end_date: '2099-01-06T23:59:59.999Z',
+          popup_enabled: true,
+          popup_start_date: '2027-01-01T00:00:00.000Z',
+          popup_end_date: '2099-01-06T23:59:59.999Z',
+          force_show_popup: false,
+          profile_opening_fireworks_enabled: true,
+          daily_bonus_coins: 150,
+          mission_reward_coins: { '1': 300, '2': 400 },
+          item_overrides: getDefaultNewYearFestivalConfig().itemOverrides,
+          updated_by: 'p-owner-1',
+          updated_at: '2027-01-01T00:00:00.000Z',
+        },
+      ],
+      new_year_festival_progress: [],
+      new_year_reward_history: [],
+      user_decorations: [],
+      coin_transactions: [],
+    });
+
+    await withTestServer(
+      (app) => {
+        app.use(
+          '/api/festival',
+          createFestivalRouter({
+            authMiddleware: async (req: FestivalAuthenticatedRequest, _res, next) => {
+              req.firebaseUser = {
+                uid: 'fb-ad-1',
+                email: 'ad@example.com',
+                emailVerified: true,
+                name: 'AdPlayer',
+                picture: null,
+                role: 'user',
+              };
+              next();
+            },
+            resolveSupabaseAdmin: () => db as any,
+            isVerifiedPlatformAdmin: () => false,
+          })
+        );
+      },
+      async (baseUrl) => {
+        // Set start_date to now (simulating today is Day 1 so Mission 2 unlocks +2 days = tomorrow)
+        const cfgRow = db._tables.get('new_year_festival_config')![0];
+        cfgRow.start_date = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+        const lockedState = await (await fetch(`${baseUrl}/api/festival/state`)).json();
+        expect(lockedState.missions).toHaveLength(2);
+        expect(lockedState.missions[0].status).toBe('available');
+        expect(lockedState.missions[1].status).toBe('locked');
+        expect(lockedState.missions[1].requiresAd).toBe(true);
+
+        const lockedAdRes = await fetch(`${baseUrl}/api/festival/missions/2/ad-session`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ platform: 'android' }),
+        });
+        expect(lockedAdRes.status).toBe(400);
+
+        // Advance start_date so Mission 2 is now unlocked (tomorrow arrived)
+        cfgRow.start_date = new Date(Date.now() - 49 * 60 * 60 * 1000).toISOString();
+
+        // /start cannot bypass rewarded ad on Mission 2
+        const bypassRes = await fetch(`${baseUrl}/api/festival/missions/2/start`, { method: 'POST' });
+        expect(bypassRes.status).toBe(400);
+
+        // Start rewarded ad session -> skip rejects -> full completion allows claim
+        const adStartSkip = await (
+          await fetch(`${baseUrl}/api/festival/missions/2/ad-session`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ platform: 'android' }),
+          })
+        ).json();
+        expect(adStartSkip.sessionId).toBeTruthy();
+
+        const skipComplete = await (
+          await fetch(`${baseUrl}/api/festival/missions/2/ad-complete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sessionId: adStartSkip.sessionId,
+              sessionToken: adStartSkip.sessionToken,
+              completionState: 'SKIPPED',
+              placementId: adStartSkip.placementId,
+            }),
+          })
+        ).json();
+        expect(skipComplete.rewardEligible).toBe(false);
+
+        const adStartOk = await (
+          await fetch(`${baseUrl}/api/festival/missions/2/ad-session`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ platform: 'android' }),
+          })
+        ).json();
+
+        const okComplete = await (
+          await fetch(`${baseUrl}/api/festival/missions/2/ad-complete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sessionId: adStartOk.sessionId,
+              sessionToken: adStartOk.sessionToken,
+              completionState: 'COMPLETED',
+              placementId: adStartOk.placementId,
+            }),
+          })
+        ).json();
+        expect(okComplete.rewardEligible).toBe(true);
+        expect(okComplete.state.missions[1].status).toBe('completed');
+
+        const claimRes = await fetch(`${baseUrl}/api/festival/missions/2/claim`, { method: 'POST' });
+        expect(claimRes.status).toBe(200);
+        const claimData = await claimRes.json();
+        expect(claimData.rewardCoins).toBe(400);
+        expect(claimData.unlockedItemId).toBe('ny2027_diamond_blue');
+        expect(claimData.state.balance).toBe(900);
+        expect(claimData.state.unlockedItemIds).toContain('ny2027_diamond_blue');
+      }
+    );
   });
 });

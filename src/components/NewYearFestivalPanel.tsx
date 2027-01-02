@@ -13,6 +13,12 @@ import {
 } from 'lucide-react';
 import { formatCoins } from '../data/shopCatalog';
 import * as api from '../services/flickApi';
+import {
+  UNITY_ADS_DEFAULTS,
+  getUnityAdsNativeStatus,
+  isNativeAndroid,
+  playUnityRewardedAdOnAndroid,
+} from '../lib/capacitorBridge';
 import type { NewYearFestivalState, NewYearMissionProgress } from '../types/flick';
 import { AnimatedAvatarDecoration } from './AnimatedAvatarDecoration';
 
@@ -160,6 +166,81 @@ export const NewYearFestivalPanel: React.FC<NewYearFestivalPanelProps> = ({
     }
   };
 
+  const handleWatchMissionAd = async (mission: NewYearMissionProgress) => {
+    setActionMessage(null);
+    if (!isNativeAndroid()) {
+      setActionMessage({
+        type: 'error',
+        text: `Unity Rewarded Ads (Game ID ${UNITY_ADS_DEFAULTS.androidGameId}) only run inside the native FLICK CHAT Android app. Open FLICK CHAT on Android to watch the ad and unlock ${mission.unlockItemName}.`,
+      });
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setActionMessage({
+        type: 'error',
+        text: 'Connect to the internet to load and watch a Unity rewarded video.',
+      });
+      return;
+    }
+
+    setBusyKey(`ad:${mission.day}`);
+    try {
+      const nativeStatus = await getUnityAdsNativeStatus();
+      if (!nativeStatus.isOnline) {
+        setActionMessage({
+          type: 'error',
+          text: 'Unity Ads requires an active internet connection.',
+        });
+        return;
+      }
+      if (nativeStatus.isLoading || nativeStatus.isShowing) {
+        setActionMessage({
+          type: 'error',
+          text: 'Another rewarded advertisement is already active.',
+        });
+        return;
+      }
+
+      const session = await api.startFestivalMissionAdSession(mission.day);
+      const showResult = await playUnityRewardedAdOnAndroid({
+        gameId: session.gameId,
+        placementId: session.placementId,
+        testMode: session.testMode,
+        sessionId: session.sessionId,
+      });
+
+      const verifyRes = await api.completeFestivalMissionAdSession(mission.day, {
+        sessionId: session.sessionId,
+        sessionToken: session.sessionToken,
+        completionState: showResult.completionState || 'SKIPPED',
+        placementId: showResult.placementId,
+      });
+
+      if (!verifyRes.rewardEligible || !verifyRes.state) {
+        setActionMessage({
+          type: 'error',
+          text:
+            verifyRes.message ||
+            `Watch the full rewarded ad without skipping to unlock ${mission.unlockItemName}.`,
+        });
+        return;
+      }
+
+      onStateUpdated(verifyRes.state);
+      setActionMessage({
+        type: 'success',
+        text: `Rewarded ad verified! Tap Claim Reward to collect +${mission.rewardCoins} Coins & ${mission.unlockItemName}.`,
+      });
+    } catch (err) {
+      setActionMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to load rewarded video right now.',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleClaimDailyBonus = async () => {
     setActionMessage(null);
     setBusyKey('daily-bonus');
@@ -196,14 +277,18 @@ export const NewYearFestivalPanel: React.FC<NewYearFestivalPanelProps> = ({
               <span>6-Day Festival</span>
             </span>
             <span className="text-[11px] font-mono-tabular text-amber-200">
-              {isExpired ? 'Event Ended' : isActive ? `Mission ${currentDay || 1} of 3 · Ends Jan 6` : 'Scheduled'}
+              {isExpired
+                ? 'Event Ended'
+                : isActive
+                ? `Mission ${Math.min(missions.length, currentDay || 1)} of ${missions.length} · Ends Jan 6`
+                : 'Scheduled'}
             </span>
           </div>
           <h2 className="font-display text-lg sm:text-xl font-bold text-white">
             {config.eventName}
           </h2>
           <p className="text-xs text-[#D6D3D1]">
-            Complete daily 1m 30s festival missions (no ads required) to unlock exclusive New Year 2027 profile decorations and bonus Coins.
+            Unlock 2 exclusive New Year 2027 profile decorations: 1st today with the 1m 30s mission, and 2nd tomorrow (Jan 3) by watching a rewarded video ad.
           </p>
         </div>
 
@@ -374,14 +459,16 @@ export const NewYearFestivalPanel: React.FC<NewYearFestivalPanelProps> = ({
                     {mission.description}
                   </p>
 
-                  {/* Timed progress bar & 1m 30s countdown */}
+                  {/* Progress bar & timed / rewarded ad status */}
                   <div className="pt-1 space-y-1">
                     <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[#D4D4D8]">
                       <span>
                         {mission.status === 'claimed'
                           ? 'Claimed & Unlocked'
                           : mission.status === 'completed'
-                          ? 'Verified — Ready to Claim'
+                          ? mission.requiresAd
+                            ? 'Ad Verified — Ready to Claim'
+                            : 'Verified — Ready to Claim'
                           : mission.status === 'in_progress'
                           ? remainingSec <= 0
                             ? 'Timer complete — tap Verify'
@@ -389,7 +476,11 @@ export const NewYearFestivalPanel: React.FC<NewYearFestivalPanelProps> = ({
                           : mission.status === 'expired'
                           ? 'Expired (previously unlocked items preserved)'
                           : mission.status === 'locked'
-                          ? `Unlocks on Festival Day ${mission.day}`
+                          ? mission.requiresAd
+                            ? 'Unlocks Tomorrow (Jan 3) · Watch 1 Rewarded Ad'
+                            : `Unlocks on Festival Day ${mission.day}`
+                          : mission.requiresAd
+                          ? 'Rewarded Video Ad · Watch 1 Ad'
                           : 'Timed Mission: 01:30'}
                       </span>
                       <span>{pct}%</span>
@@ -427,7 +518,7 @@ export const NewYearFestivalPanel: React.FC<NewYearFestivalPanelProps> = ({
                     )}
                     <span>Claim Reward</span>
                   </button>
-                ) : mission.status === 'in_progress' ? (
+                ) : mission.status === 'in_progress' && !mission.requiresAd ? (
                   remainingSec <= 0 ? (
                     <button
                       type="button"
@@ -449,23 +540,45 @@ export const NewYearFestivalPanel: React.FC<NewYearFestivalPanelProps> = ({
                     </div>
                   )
                 ) : mission.status === 'available' ? (
-                  <button
-                    type="button"
-                    disabled={busyKey === `start:${mission.day}`}
-                    onClick={() => void handleStartMission(mission)}
-                    className="w-full sm:w-auto min-h-[44px] px-4 rounded-xl bg-white hover:bg-[#E5E5E5] text-black text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer press-scale"
-                  >
-                    {busyKey === `start:${mission.day}` ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Play className="w-3.5 h-3.5 fill-current" />
-                    )}
-                    <span>Start 1m 30s</span>
-                  </button>
+                  mission.requiresAd ? (
+                    <button
+                      type="button"
+                      disabled={busyKey === `ad:${mission.day}`}
+                      onClick={() => void handleWatchMissionAd(mission)}
+                      className="w-full sm:w-auto min-h-[44px] px-4 rounded-xl bg-amber-300 hover:bg-amber-200 text-black text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer press-scale"
+                    >
+                      {busyKey === `ad:${mission.day}` ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                      )}
+                      <span>Watch Ad &amp; Unlock</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busyKey === `start:${mission.day}`}
+                      onClick={() => void handleStartMission(mission)}
+                      className="w-full sm:w-auto min-h-[44px] px-4 rounded-xl bg-white hover:bg-[#E5E5E5] text-black text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer press-scale"
+                    >
+                      {busyKey === `start:${mission.day}` ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                      )}
+                      <span>Start 1m 30s</span>
+                    </button>
+                  )
                 ) : (
                   <div className="min-h-[42px] px-4 rounded-xl bg-black/50 border border-white/10 text-white/55 text-xs font-semibold inline-flex items-center justify-center gap-1.5">
                     <Lock className="w-3.5 h-3.5" />
-                    <span>{mission.status === 'expired' ? 'Ended' : `Day ${mission.day}`}</span>
+                    <span>
+                      {mission.status === 'expired'
+                        ? 'Ended'
+                        : mission.requiresAd
+                        ? 'Tomorrow (Jan 3)'
+                        : `Day ${mission.day}`}
+                    </span>
                   </div>
                 )}
               </div>

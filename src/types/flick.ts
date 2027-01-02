@@ -1637,6 +1637,9 @@ export interface NewYearMissionSpec {
   id: string;
   title: string;
   description: string;
+  unlockMode: 'timed' | 'rewarded_ad';
+  requiresAd: boolean;
+  unlockOffsetDays: number;
   timed: boolean;
   durationSeconds: number;
   defaultRewardCoins: number;
@@ -1651,6 +1654,9 @@ export interface NewYearMissionProgress {
   startedAt: string | null;
   completedAt: string | null;
   claimedAt: string | null;
+  unlockMode: 'timed' | 'rewarded_ad';
+  requiresAd: boolean;
+  unlocksAt: string;
   rewardCoins: number;
   unlockItemId: string;
   unlockItemName: string;

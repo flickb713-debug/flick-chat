@@ -6673,6 +6673,44 @@ export async function claimFestivalMission(day: 1 | 2 | 3): Promise<{
   return fetchAuthedJsonApi('/api/festival', `/missions/${day}/claim`, { method: 'POST' });
 }
 
+export async function startFestivalMissionAdSession(day: 1 | 2 | 3): Promise<{
+  sessionId: string;
+  taskId: string;
+  provider: 'unity_ads';
+  gameId: string;
+  placementId: string;
+  testMode: boolean;
+  liveMonetizationEnabled: boolean;
+  expiresAt: string;
+  sessionToken: string;
+}> {
+  return fetchAuthedJsonApi('/api/festival', `/missions/${day}/ad-session`, {
+    method: 'POST',
+    body: JSON.stringify({ platform: 'android' }),
+  });
+}
+
+export async function completeFestivalMissionAdSession(
+  day: 1 | 2 | 3,
+  payload: {
+    sessionId: string;
+    sessionToken: string;
+    completionState: string;
+    placementId?: string;
+    errorMessage?: string;
+  }
+): Promise<{
+  ok: boolean;
+  rewardEligible: boolean;
+  message?: string;
+  state?: import('../types/flick').NewYearFestivalState;
+}> {
+  return fetchAuthedJsonApi('/api/festival', `/missions/${day}/ad-complete`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function claimFestivalDailyBonus(): Promise<{
   ok: boolean;
   bonusCoins: number;

@@ -147,7 +147,10 @@ export const NEW_YEAR_2027_MISSIONS: NewYearMissionSpec[] = [
     id: 'ny2027_mission_day1',
     title: 'Day 1 — Midnight Fireworks Salute',
     description:
-      'Stay active in the New Year Festival Lounge for 1 minute 30 seconds to verify Day 1 attendance and unlock Golden Fireworks 2027.',
+      'Stay active in the New Year Festival Lounge for 1 minute 30 seconds today to unlock Golden Fireworks 2027.',
+    unlockMode: 'timed',
+    requiresAd: false,
+    unlockOffsetDays: 0,
     timed: true,
     durationSeconds: 90,
     defaultRewardCoins: 300,
@@ -161,28 +164,17 @@ export const NEW_YEAR_2027_MISSIONS: NewYearMissionSpec[] = [
     id: 'ny2027_mission_day2',
     title: 'Day 2 — Sapphire Horizon Pledge',
     description:
-      'Complete the 1 minute 30 seconds Day 2 festival countdown without leaving the celebration to unlock Diamond Blue 2027.',
-    timed: true,
-    durationSeconds: 90,
+      'Unlocks tomorrow (Jan 3). Watch 1 full rewarded video ad in the FLICK CHAT Android app to unlock Diamond Blue 2027.',
+    unlockMode: 'rewarded_ad',
+    requiresAd: true,
+    unlockOffsetDays: 2,
+    timed: false,
+    durationSeconds: 0,
     defaultRewardCoins: 400,
     unlockItemType: 'decoration',
     unlockItemId: 'ny2027_diamond_blue',
     unlockItemName: 'Diamond Blue 2027',
     accentColor: '#38BDF8',
-  },
-  {
-    day: 3,
-    id: 'ny2027_mission_day3',
-    title: 'Day 3 — Cosmic Finale Coronation',
-    description:
-      'Finish the final 1 minute 30 seconds New Year Finale meditation on Day 3 to unlock Purple Galaxy 2027 plus the grand festival bonus.',
-    timed: true,
-    durationSeconds: 90,
-    defaultRewardCoins: 550,
-    unlockItemType: 'decoration',
-    unlockItemId: 'ny2027_purple_galaxy',
-    unlockItemName: 'Purple Galaxy 2027',
-    accentColor: '#A855F7',
   },
 ];
 
@@ -318,6 +310,25 @@ export function isWithinNewYearPopupWindow(
   return true;
 }
 
+export function getFestivalMissionUnlockMs(
+  config: NewYearFestivalConfig,
+  spec: Pick<NewYearMissionSpec, 'unlockOffsetDays' | 'day'>
+): number {
+  const startMs = Date.parse(config.startDate);
+  const safeStartMs = Number.isFinite(startMs) ? startMs : Date.parse(DEFAULT_FESTIVAL_START_ISO);
+  const offsetDays = Math.max(0, spec.unlockOffsetDays ?? Math.max(0, spec.day - 1));
+  return safeStartMs + offsetDays * 86_400_000;
+}
+
+export function isFestivalMissionUnlocked(
+  config: NewYearFestivalConfig,
+  spec: Pick<NewYearMissionSpec, 'unlockOffsetDays' | 'day'>,
+  now: Date = new Date()
+): boolean {
+  if (!isFestivalActive(config, now)) return false;
+  return now.getTime() >= getFestivalMissionUnlockMs(config, spec);
+}
+
 export function getCurrentFestivalDay(
   config: NewYearFestivalConfig,
   now: Date = new Date()
@@ -328,10 +339,11 @@ export function getCurrentFestivalDay(
   const nowMs = now.getTime();
   if (!Number.isFinite(startMs) || nowMs < startMs) return 0;
   if (Number.isFinite(endMs) && nowMs > endMs) return 0;
-  const dayOffset = Math.floor((nowMs - startMs) / 86_400_000) + 1;
-  if (dayOffset <= 1) return 1;
-  if (dayOffset === 2) return 2;
-  return 3;
+  const day2Spec = NEW_YEAR_2027_MISSIONS.find((m) => m.day === 2);
+  if (day2Spec && nowMs >= getFestivalMissionUnlockMs(config, day2Spec)) {
+    return 2;
+  }
+  return 1;
 }
 
 export function applyNewYearConfigToDecorations(
