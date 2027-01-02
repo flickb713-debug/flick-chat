@@ -10,6 +10,7 @@ import {
   NEW_YEAR_2027_EFFECTS,
   NEW_YEAR_2027_EFFECT_IDS,
   NEW_YEAR_2027_MISSIONS,
+  DEFAULT_FESTIVAL_END_ISO,
   getCurrentFestivalDay,
   getDefaultNewYearFestivalConfig,
   isFestivalActive,
@@ -196,8 +197,19 @@ export async function loadNewYearFestivalConfig(supabaseAdmin: SupabaseClient): 
 
     if (!res.error) {
       if (res.data) {
+        const row = { ...(res.data as Record<string, unknown>) };
+        const LEGACY_JAN3_END_MS = Date.parse('2027-01-03T23:59:59.999Z');
+        const rowEndMs = typeof row.end_date === 'string' ? Date.parse(row.end_date) : NaN;
+        if (row.updated_by == null && rowEndMs === LEGACY_JAN3_END_MS) {
+          row.end_date = DEFAULT_FESTIVAL_END_ISO;
+          void supabaseAdmin
+            .from('new_year_festival_config')
+            .update({ end_date: DEFAULT_FESTIVAL_END_ISO })
+            .eq('id', DEFAULT_CONFIG_ID)
+            .is('updated_by', null);
+        }
         return {
-          config: normalizeConfigRow(res.data as Record<string, unknown>),
+          config: normalizeConfigRow(row),
           migration060Applied: true,
         };
       }
@@ -221,8 +233,15 @@ export async function loadNewYearFestivalConfig(supabaseAdmin: SupabaseClient): 
     if (!appCfg.error && appCfg.data && typeof appCfg.data.feature_flags === 'object') {
       const ff = appCfg.data.feature_flags as Record<string, unknown>;
       if (ff?.newYear2027Config && typeof ff.newYear2027Config === 'object') {
+        const rawCfg = { ...(ff.newYear2027Config as Record<string, unknown>) };
+        if (
+          rawCfg.endDate === '2027-01-03T23:59:59.999Z' &&
+          rawCfg.updatedAt === '2027-01-01T00:00:00.000Z'
+        ) {
+          rawCfg.endDate = DEFAULT_FESTIVAL_END_ISO;
+        }
         return {
-          config: normalizeConfigRow(ff.newYear2027Config as Record<string, unknown>),
+          config: normalizeConfigRow(rawCfg),
           migration060Applied: false,
         };
       }

@@ -234,7 +234,7 @@ export const OwnerNewYearEventSection: React.FC<OwnerNewYearEventSectionProps> =
             {
               key: 'enabled' as const,
               title: 'Festival Active',
-              desc: 'Master toggle for the 3-day festival hub, timed missions, and 2027 shop availability.',
+              desc: 'Master toggle for the 6-day (Jan 1–6) festival hub, timed missions, and 2027 shop availability.',
             },
             {
               key: 'popupEnabled' as const,

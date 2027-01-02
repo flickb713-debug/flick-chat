@@ -1248,7 +1248,7 @@ export const CoinCenterView: React.FC<CoinCenterViewProps> = ({
             </section>
           )}
 
-          {/* New Year 2027 3-Day Festival & Daily Profile Decoration Missions */}
+          {/* New Year 2027 6-Day Festival & Daily Profile Decoration Missions */}
           <NewYearFestivalPanel
             festivalState={localFestivalState}
             loading={festivalLoading}

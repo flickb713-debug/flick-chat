@@ -285,7 +285,7 @@ CREATE TABLE IF NOT EXISTS public.new_year_festival_config (
   enabled boolean NOT NULL DEFAULT true,
   event_name text NOT NULL DEFAULT 'Flick Chat New Year Festival 2027',
   start_date timestamptz NOT NULL DEFAULT '2027-01-01T00:00:00.000Z',
-  end_date timestamptz NOT NULL DEFAULT '2027-01-03T23:59:59.999Z',
+  end_date timestamptz NOT NULL DEFAULT '2027-01-06T23:59:59.999Z',
   popup_enabled boolean NOT NULL DEFAULT true,
   popup_start_date timestamptz NOT NULL DEFAULT '2027-01-01T00:00:00.000Z',
   popup_end_date timestamptz NOT NULL DEFAULT '2027-01-06T23:59:59.999Z',

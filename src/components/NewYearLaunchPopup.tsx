@@ -382,7 +382,7 @@ export const NewYearLaunchPopup: React.FC<NewYearLaunchPopupProps> = ({
                 Happy New Year, {cleanHandle ? `@${cleanHandle}` : cleanName}!
               </p>
               <p className="text-sm text-neutral-300 max-w-md mx-auto leading-relaxed pt-1">
-                Join the 3-day celebration to unlock exclusive photorealistic 2027 profile decorations, HDR profile effects, and daily coin rewards.
+                Join the 6-day celebration (Jan 1 – Jan 6) to unlock exclusive photorealistic 2027 profile decorations, HDR profile effects, and daily coin rewards.
               </p>
 
               <div className="pt-6 flex flex-col sm:flex-row items-center justify-center gap-3 w-full">

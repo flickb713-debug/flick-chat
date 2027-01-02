@@ -193,10 +193,10 @@ export const NewYearFestivalPanel: React.FC<NewYearFestivalPanelProps> = ({
           <div className="flex items-center gap-2">
             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-300 text-black font-display text-[10px] font-bold uppercase tracking-[0.14em]">
               <Sparkles className="w-3 h-3" />
-              <span>3-Day Festival</span>
+              <span>6-Day Festival</span>
             </span>
             <span className="text-[11px] font-mono-tabular text-amber-200">
-              {isExpired ? 'Event Ended' : isActive ? `Day ${currentDay || 1} of 3` : 'Scheduled'}
+              {isExpired ? 'Event Ended' : isActive ? `Mission ${currentDay || 1} of 3 · Ends Jan 6` : 'Scheduled'}
             </span>
           </div>
           <h2 className="font-display text-lg sm:text-xl font-bold text-white">

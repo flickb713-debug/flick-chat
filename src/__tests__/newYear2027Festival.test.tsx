@@ -12,12 +12,15 @@ import {
   DEFAULT_PROFILE_EFFECTS,
 } from '../data/shopCatalog';
 import {
+  DEFAULT_FESTIVAL_END_ISO,
   NEW_YEAR_2027_DECORATIONS,
   NEW_YEAR_2027_DECORATION_IDS,
   NEW_YEAR_2027_EFFECTS,
   NEW_YEAR_2027_EFFECT_IDS,
   NEW_YEAR_2027_MISSIONS,
   getDefaultNewYearFestivalConfig,
+  isFestivalActive,
+  isFestivalExpired,
 } from '../data/newYear2027Catalog';
 import { AnimatedAvatarDecoration } from '../components/AnimatedAvatarDecoration';
 import { ProfileEffectOverlay } from '../components/ProfileEffectOverlay';
@@ -28,7 +31,11 @@ import { ShopView } from '../components/ShopView';
 import { CoinCenterView } from '../components/CoinCenterView';
 import { OwnerNewYearEventSection } from '../components/OwnerPanel/OwnerNewYearEventSection';
 import { createShopRouter, type ShopAuthenticatedRequest } from '../../server/shopRouter';
-import { createFestivalRouter, type FestivalAuthenticatedRequest } from '../../server/festivalRouter';
+import {
+  createFestivalRouter,
+  loadNewYearFestivalConfig,
+  type FestivalAuthenticatedRequest,
+} from '../../server/festivalRouter';
 import type { NewYearFestivalState, Profile } from '../types/flick';
 
 function createMockSupabase(seed: Record<string, any[]> = {}) {
@@ -130,6 +137,10 @@ function createMockSupabase(seed: Record<string, any[]> = {}) {
       },
       eq: (k: string, v: any) => {
         filters.push((row) => row[k] === v);
+        return builder;
+      },
+      is: (k: string, v: any) => {
+        filters.push((row) => (v === null ? row[k] === null || row[k] === undefined : row[k] === v));
         return builder;
       },
       gte: (k: string, v: any) => {
@@ -791,5 +802,48 @@ describe('Flick Chat New Year 2027 Mega Event & Profile Fireworks Festival', () 
         expect(ownerUpdateData.config.dailyBonusCoins).toBe(225);
       }
     );
+  });
+
+  it('keeps the 2027 festival active through January 6, 2027 and upgrades untouched legacy Jan 3 rows', async () => {
+    expect(DEFAULT_FESTIVAL_END_ISO).toBe('2027-01-06T23:59:59.999Z');
+    const cfg = getDefaultNewYearFestivalConfig();
+    expect(cfg.endDate).toBe('2027-01-06T23:59:59.999Z');
+
+    const jan4 = new Date('2027-01-04T12:00:00.000Z');
+    const jan6End = new Date('2027-01-06T23:59:59.000Z');
+    const jan7 = new Date('2027-01-07T00:00:00.000Z');
+
+    expect(isFestivalActive(cfg, jan4)).toBe(true);
+    expect(isFestivalExpired(cfg, jan4)).toBe(false);
+    expect(isFestivalActive(cfg, jan6End)).toBe(true);
+    expect(isFestivalExpired(cfg, jan6End)).toBe(false);
+    expect(isFestivalActive(cfg, jan7)).toBe(false);
+    expect(isFestivalExpired(cfg, jan7)).toBe(true);
+
+    const legacyDb = createMockSupabase({
+      new_year_festival_config: [
+        {
+          id: 'ny_2027',
+          enabled: true,
+          event_name: 'Flick Chat New Year Festival 2027',
+          start_date: '2027-01-01T00:00:00.000Z',
+          end_date: '2027-01-03T23:59:59.999Z',
+          popup_enabled: true,
+          popup_start_date: '2027-01-01T00:00:00.000Z',
+          popup_end_date: '2027-01-06T23:59:59.999Z',
+          force_show_popup: false,
+          profile_opening_fireworks_enabled: true,
+          daily_bonus_coins: 150,
+          mission_reward_coins: { '1': 300, '2': 400, '3': 550 },
+          item_overrides: {},
+          updated_by: null,
+          updated_at: '2027-01-01T00:00:00.000Z',
+        },
+      ],
+    });
+
+    const loaded = await loadNewYearFestivalConfig(legacyDb as any);
+    expect(loaded.config.endDate).toBe('2027-01-06T23:59:59.999Z');
+    expect(isFestivalActive(loaded.config, jan6End)).toBe(true);
   });
 });
