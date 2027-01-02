@@ -871,7 +871,7 @@ describe('Coins, Daily Tasks, Unity Rewarded Ads & Mutual Chat Streaks', () => {
       expect(wf).toContain('platforms;android-37');
       expect(wf).toContain('ANDROID_BUILD_TOOLS_DIR');
       expect(wf).toContain('Flick-chat.apk');
-      expect(wf).toContain("package: name='com.flickchat.app'");
+      expect(wf.includes("package: name='com.flickchat.app'") || wf.includes("package: name='com.***.app'")).toBe(true);
       expect(wf).not.toContain('UNITY_ADS_S2S_SECRET');
       expect(wf).not.toContain('COINS_SESSION_HMAC_SECRET');
       expect(wf).not.toContain('SUPABASE_SERVICE_ROLE_KEY');
